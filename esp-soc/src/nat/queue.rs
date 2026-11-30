@@ -146,6 +146,7 @@ pub struct HostQueue {
     /// data bytes in `ops`
     out_bytes: usize,
     tcp: HashMap<FlowId, TcpFlow>,
+    incoming: VecDeque<(FlowId, [u8; 4], u16)>,
     udp: HashMap<FlowId, UdpFlow>,
     pending: VecDeque<u32>,
     resolved: VecDeque<(u32, Resolve)>,
@@ -158,7 +159,7 @@ pub struct HostQueue {
 
 impl HostQueue {
     fn new(resolve_names: bool) -> Self {
-        HostQueue { ops: Vec::new(), count: 0, out_bytes: 0, tcp: HashMap::new(), udp: HashMap::new(),
+        HostQueue { ops: Vec::new(), count: 0, out_bytes: 0, tcp: HashMap::new(), incoming: VecDeque::new(), udp: HashMap::new(),
             pending: VecDeque::new(), resolved: VecDeque::new(), next_id: 0, next_qid: 0, resolve_names, stats: QueueStats::default() }
     }
 
@@ -299,6 +300,20 @@ impl QueueHandle {
     /// has forgotten), `UdpData` 1 taken or 0 dropped, the rest 1 applied or 0 ignored.
     pub fn event(&self, ev: HostEvent<'_>) -> u32 { lock(&self.0).event(ev) }
 
+    /// Offer an already-open host peer for the NAT to connect to the guest.
+    pub fn tcp_forward(&self, guest: SocketAddrV4, window: u32) -> Option<FlowId> {
+        let mut q = lock(&self.0);
+        if guest.port() == 0 || q.tcp_live() >= MAX_TCP_FLOWS || q.incoming.len() >= MAX_TCP_FLOWS {
+            return None;
+        }
+        let id = q.new_id();
+        q.tcp.insert(id, TcpFlow {
+            state: TcpState::Open, rx: VecDeque::new(), credit: u64::from(window), eof: false,
+        });
+        q.incoming.push_back((id, guest.ip().octets(), guest.port()));
+        Some(id)
+    }
+
     pub fn stats(&self) -> QueueStats { lock(&self.0).stats }
 
     /// TCP flows connecting or open.
@@ -313,6 +328,17 @@ impl NatTransport for QueueTransport {
         q.tcp.insert(id, TcpFlow { state: TcpState::Connecting, rx: VecDeque::new(), credit: 0, eof: false });
         q.push(op::TCP_CONNECT, 0, dst.port(), id, &dst.ip().octets());
         Some(id)
+    }
+
+    fn tcp_accept(&mut self) -> Option<(FlowId, [u8; 4], u16)> {
+        let mut q = self.q();
+        while let Some((id, address, port)) = q.incoming.pop_front() {
+            if q.tcp.get(&id).is_some_and(|flow| flow.state == TcpState::Open) {
+                return Some((id, address, port));
+            }
+            q.tcp.remove(&id);
+        }
+        None
     }
 
     fn tcp_state(&mut self, id: FlowId) -> Connect {
@@ -461,6 +487,26 @@ mod tests {
         assert_eq!(h.event(HostEvent::Connected { id, window }), 1);
         records(h);
         id
+    }
+
+    #[test]
+    fn forwarded_peer_shares_the_existing_tcp_data_plane() {
+        let (mut t, h) = QueueTransport::new();
+        let guest = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 15), 8001);
+        let abandoned = h.tcp_forward(guest, 4).unwrap();
+        assert_eq!(h.event(HostEvent::TcpReset { id: abandoned }), 1);
+        let id = h.tcp_forward(guest, 4).unwrap();
+        assert_eq!(h.event(HostEvent::TcpData { id, data: b"hello" }), 5);
+        assert!(records(&h).is_empty());
+        assert_eq!(t.tcp_accept(), Some((id, guest.ip().octets(), 8001)));
+        assert_eq!(t.tcp_accept(), None);
+        let mut buffer = [0; 5];
+        assert_eq!(t.tcp_read(id, &mut buffer).unwrap(), 5);
+        assert_eq!(&buffer, b"hello");
+        assert_eq!(t.tcp_write(id, b"back").unwrap(), 4);
+        assert_eq!(records(&h), [(op::TCP_DATA, 0, 0, id, b"back".to_vec())]);
+        t.tcp_close(id, false);
+        assert_eq!(records(&h), [(op::TCP_CLOSE, 0, 0, id, Vec::new())]);
     }
 
     #[test]

@@ -189,6 +189,18 @@ HID interrupt IN endpoint and returns its report in `reportHex`. An idle
 poll has an empty report. `detach` turns off VBUS and releases the host.
 Each operation is limited to the current emulated CoreS3.
 
+## CoreS3 restricted TCP server peer
+
+In the browser TCP Server preset, the Worker receives `review-server`
+before boot to configure a local virtual Wi-Fi network and restrict the NAT
+to the modeled example peer. After the original server is running,
+`{"op":"review-server-send","payload":"M5-IN-A"}` opens or reuses the
+modeled TCP stream and queues 1–64 printable ASCII bytes. The guest
+listener receives the data through its real socket. A second send is
+accepted after the original echoes the preceding message.
+`review-server-state` reports the echo count, last payload, pending state
+and restricted-network rejection count.
+
 
 ## Cardputer-ADV browser radio peers
 

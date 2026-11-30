@@ -6,6 +6,7 @@
 use super::{bytes, log, Emu};
 use esp_soc::nat::queue::{op, OUT_MAX, RECORD_HEADER};
 use esp_soc::nat::{HostEvent, Nat, QueueTransport};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Carry the network behind the access point (`esp32sim_wifi`, call it first and again after
 /// each new one) through the page. `flags` bit 0: on (TCP and UDP past the gateway become records);
@@ -106,6 +107,18 @@ pub unsafe extern "C" fn esp32sim_nat_event(e: *mut Emu, kind: u32, id: u32, arg
     let data = unsafe { bytes(ptr, len) };
     let (Some(h), Some(ev)) = (&e.nat, HostEvent::from_abi(kind, id, arg, data)) else { return 0 };
     h.event(ev)
+}
+
+/// Queue a local host peer for the guest's listening TCP socket on this NAT.
+/// `address` is an IPv4 address in network order. Returns the host flow id,
+/// or zero if the peer could not be queued.
+/// # Safety
+/// `e` must be a live emulator with exclusive access during this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_nat_tcp_forward(e: *mut Emu, address: u32, port: u16, window: u32) -> u32 {
+    let e = unsafe { &mut *e };
+    let guest = SocketAddrV4::new(Ipv4Addr::from(address), port);
+    e.nat.as_ref().and_then(|relay| relay.tcp_forward(guest, window)).unwrap_or(0)
 }
 
 #[cfg(test)]
