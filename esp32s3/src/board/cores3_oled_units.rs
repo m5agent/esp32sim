@@ -215,7 +215,11 @@ impl OledUnit {
                     let column = base + bit;
                     let lit = match &self.panel {
                         Panel::Glass(panel) => panel.pixel(column, row),
-                        Panel::Ssd(panel) => panel.pixel(column + if self.kind == Kind::MiniOled { 28 } else { 0 }, row),
+                        Panel::Ssd(panel) => {
+                            // Both SSD panels mount with the opposite scan corner from GLASS.
+                            let offset = if self.kind == Kind::MiniOled { 28 } else { 0 };
+                            panel.pixel(offset + width - 1 - column, height - 1 - row)
+                        }
                         Panel::Sh(panel) => panel.pixel(column + 32, row) != 0,
                     };
                     if lit { byte |= 1 << bit; }
