@@ -90,6 +90,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+cardkb" => Some(Box::new(Cores3::new().with_cardkb())),
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "m5stack-cores3+acssr-rtu" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::Acssr))),
+        "m5stack-cores3+hall-effect" => Some(Box::new(Cores3::new().with_hall_effect())),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),

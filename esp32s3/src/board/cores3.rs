@@ -188,6 +188,7 @@ pub struct Cores3 {
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
     rui3: Option<Box<Rui3Module>>,
+    hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
 }
@@ -208,7 +209,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, hall_magnet: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -221,6 +222,11 @@ impl Cores3 {
         self
     }
 
+    pub(super) fn with_hall_effect(mut self) -> Self {
+        self.hall_magnet = Some(false);
+        self.edges.push(BoardEdge { cycle: self.cycle, pin: 8, level: true });
+        self
+    }
     pub(super) fn with_rui3(mut self) -> Self {
         self.rui3 = Some(Box::default());
         self
@@ -579,6 +585,7 @@ impl BoardModel for Cores3 {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
+            || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (self.mini_scales.is_some() && matches!(verb, "mini-scales-adc" | "unit-example-state"))
@@ -612,6 +619,15 @@ impl BoardModel for Cores3 {
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("mini-scales-adc", [value]) => self.mini_scales.as_ref().is_some_and(|unit| unit.borrow_mut().sample(value)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
+            ("hall-magnet", ["present" | "remove"]) => {
+                let Some(previous) = &mut self.hall_magnet else { return false; };
+                let present = args[0] == "present";
+                if *previous != present {
+                    *previous = present;
+                    self.edges.push(BoardEdge { cycle, pin: 8, level: !present });
+                }
+                true
+            }
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -713,6 +729,9 @@ impl BoardModel for Cores3 {
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
+        if let Some(present) = self.hall_magnet {
+            nodes.push(("hall-effect", Json::object([("output-high", Json::Bool(!present))])));
+        }
         if let Some(keyboard) = &self.cardkb { nodes.push(("cardkb", keyboard.borrow().state())); }
         if let Some(sensor) = &self.fingerprint2 { nodes.push(("fingerprint2", sensor.state())); }
         if let Some(base) = &self.stackchan {
