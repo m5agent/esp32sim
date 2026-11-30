@@ -14,6 +14,7 @@
 //!   AUX bus), 0x51 BM8563, 0x23 LTR553, 0x36 AW88298, 0x40 ES7210, 0x21 GC0308 (SCCB).
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
+use super::cores3_dual_kmeter::DualKmeter;
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
@@ -67,6 +68,7 @@ pub struct Cores3Hw {
     amp: Aw88298,
     mic: Es7210,
     pub others: Vec<(u8, Box<dyn I2cDevice>)>,
+    dual_kmeter: Option<DualKmeter>,
     sd: Option<Box<SpiSdCard>>,
     lcd_in_reset: bool,
     lcd_id_offset: Option<usize>,
@@ -116,6 +118,7 @@ impl Cores3Hw {
             Es7210::ADDRESS => Some(&mut self.mic),
             AXP2101_ADDRESS => Some(&mut self.pmic),
             BM8563_ADDRESS => Some(&mut self.rtc),
+            DualKmeter::ADDRESS => self.dual_kmeter.as_mut().map(|meter| meter as &mut dyn I2cDevice),
             a => self.others.iter_mut().find(|(o, _)| *o == a).map(|(_, d)| &mut **d as &mut dyn I2cDevice),
         }
     }
@@ -175,7 +178,7 @@ impl Cores3 {
             panel: DcsPanel::new(CORES3_LCD_W, CORES3_LCD_H), aw9523: Aw9523::new(), touch: Ft5x06::new(points.clone()),
             bmi270: Bmi270::new(imu.clone(), crate::periph::CPU_HZ).with_aux_bmm150(Bmm150::new(Default::default())),
             ltr553: Ltr553::new(),
-            points, others, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
+            points, others, dual_kmeter: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
@@ -190,9 +193,15 @@ impl Cores3 {
         board
     }
 
+    pub fn with_dual_kmeter(self) -> Self {
+        self.hw.borrow_mut().dual_kmeter = Some(DualKmeter::default());
+        self
+    }
+
     fn addresses(&self) -> Vec<u8> {
         let hw = self.hw.borrow_mut();
         let mut v = vec![Aw9523::ADDRESS, FT5X06_ADDRESS, BMI270_ADDRESS, LTR553_ADDRESS, AXP2101_ADDRESS, BM8563_ADDRESS, Gc0308::ADDRESS, Aw88298::ADDRESS, Es7210::ADDRESS];
+        if hw.dual_kmeter.is_some() { v.push(DualKmeter::ADDRESS); }
         v.extend(hw.others.iter().map(|(a, _)| *a));
         v
     }
@@ -448,9 +457,10 @@ impl BoardModel for Cores3 {
         self.update_int();
     }
     fn accepts_command(&self, verb: &str) -> bool {
-        matches!(verb, "pwrkey" | "battery" | "imu" | "als") ||
-            (self.stackchan.is_none() && verb == "module-llm") ||
-            (self.stackchan.is_some() && StackChan::accepts_command(verb))
+        matches!(verb, "pwrkey" | "battery" | "imu" | "als")
+            || (self.stackchan.is_none() && verb == "module-llm")
+            || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
+            || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
         self.advance_to(cycle);
@@ -468,6 +478,7 @@ impl BoardModel for Cores3 {
         let mut hw = self.hw.borrow_mut();
         let flag = |s: &str| match s { "0" => Some(false), "1" => Some(true), _ => None };
         match (verb, args) {
+            ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
             ("battery", [mv, percent, charging] | [mv, percent, charging, _]) => {
                 let (Ok(mv), Ok(percent), Some(charging)) = (mv.parse(), percent.parse(), flag(charging)) else { return false; };
@@ -518,6 +529,8 @@ impl BoardModel for Cores3 {
         match (path, property) {
             ("/board/imu" | "/board/magnetometer", _) => hw.bmi270.set_service_axis(property, value),
             ("/board/pmic", _) => hw.pmic.set_supply_property(property, value),
+            ("/board/dual-kmeter", "temperature-centi-c") =>
+                hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("/board/rtc", "unix-time") => hw.rtc.set_unix_time(value),
             ("/board/ltr553", _) => hw.ltr553.set_service_property(property, value),
             ("/board/aw9523", "input-bits") => match value.parse() {
@@ -542,6 +555,7 @@ impl BoardModel for Cores3 {
             ("panel/controller", Json::object([("pixels_written", Json::counter(hw.panel.pixels_written)),
                                               ("backlight", Json::Bool(hw.backlight)), ("reset", Json::Bool(hw.lcd_in_reset))])),
         ];
+        if let Some(meter) = &hw.dual_kmeter { nodes.push(("dual-kmeter", meter.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }

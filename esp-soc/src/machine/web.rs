@@ -192,6 +192,13 @@ impl<S: Soc> Machine<S> {
                         self.bus.board_command("head-touch", &[&zone, &level]);
                     }
                 }
+                "dual-kmeter-temperature" if self.bus.board_ref().accepts_command("dual-kmeter-temperature") => {
+                    if let Some(value) = field("centi_c") {
+                        let ok = self.bus.board_command("dual-kmeter-temperature", &[&value]);
+                        w.send_text(if ok { r#"{"t":"dual-kmeter-temperature","ok":true}"# }
+                                    else { r#"{"t":"dual-kmeter-temperature","ok":false}"# });
+                    }
+                }
                 "camera-pattern" => {
                     if let Some(enabled @ ("0" | "1")) = field("enabled").as_deref() {
                         self.bus.board().set_camera_auto_increment(enabled == "1");

@@ -129,3 +129,16 @@ and `0x01`. Its disconnected-cell fixture shows `READ0=0x00` and
 it treats the charger as active even with its battery-absent sentinel.
 The IP5306 defines bit 3 as charge in progress.
 [Injoinic register manual](https://m5stack.oss-cn-shenzhen.aliyuncs.com/resource/docs/datasheet/core/IIC_IP5306_REG_V1.4_cn.pdf)
+
+## CoreS3 Dual Kmeter example fixture
+
+Create a CoreS3 with board name `m5stack-cores3+dual-kmeter` to attach the
+example's temperature device at address `0x11` on the MBUS GPIO12/GPIO11 pair.
+The default CoreS3 keeps that address open. The fixture models the
+example's data-ready and signed thermocouple temperature registers. Use
+`state-set /board/dual-kmeter temperature-centi-c VALUE` to set a sample.
+The browser WebSocket transport accepts
+`{"t":"dual-kmeter-temperature","centi_c":-1234}` and acknowledges with a
+matching message type and an `ok` boolean. Sample limits are -20,000 to
+135,000 centi-Celsius. Read bursts latch the sample on the I2C read address
+phase. Native state receipts include addressed transactions and bytes read.

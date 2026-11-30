@@ -22,6 +22,7 @@ pub mod cardputer_adv;
 mod cardputer_adv_ir;
 mod cardputer_adv_cap;
 pub mod cores3;
+mod cores3_dual_kmeter;
 mod module_llm;
 mod dial;
 mod i2c_wiring;
@@ -73,6 +74,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "stackchan" | "m5stack-stackchan" => Some(Box::new(Cores3::stackchan())),
         "stamplc" | "m5stack-stamplc" => Some(Box::new(stamplc::StamPlc::new())),
         "cores3" | "m5stack-cores3" => Some(Box::new(Cores3::new())),
+        "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "waveshare-cam" | "waveshare" => Some(Box::new(WaveshareCam::new())),
         "waveshare-lcd4b" | "lcd4b" => Some(Box::new(WaveshareLcd4b::new())),
         "waveshare-amoled18-v2" | "amoled18-v2" => Some(Box::new(WaveshareAmoled18V2::new())),
