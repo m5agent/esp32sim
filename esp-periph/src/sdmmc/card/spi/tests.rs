@@ -83,6 +83,34 @@ fn idle_crc_and_card_registers() {
 }
 
 #[test]
+fn send_scr_requires_app_cmd_and_returns_a_register_packet() {
+    let mut card = make_card();
+    initialize(&mut card);
+    assert_eq!(transaction(&mut card, 51, 0), ILLEGAL);
+    assert_eq!(transaction(&mut card, 55, 0), 0);
+    assert_eq!(command(&mut card, 51, 0), 0);
+    assert_eq!(read_packet(&mut card, 8), card.card.scr());
+    card.deselect();
+    assert_eq!(transaction(&mut card, 51, 0), ILLEGAL);
+    assert_eq!(card.read_stats.completed_blocks, 0);
+}
+
+#[test]
+fn sd_status_follows_r2_without_consuming_the_write_status() {
+    let mut card = make_card();
+    initialize(&mut card);
+    card.write_status = 0x04;
+    assert_eq!(transaction(&mut card, 55, 0), 0);
+    assert_eq!(command(&mut card, 13, 0), 0);
+    assert_eq!(clock(&mut card), 0);
+    assert_eq!(read_packet(&mut card, 64), card.card.ssr());
+    card.deselect();
+    assert_eq!(command(&mut card, 13, 0), 0);
+    assert_eq!(clock(&mut card), 0x04);
+    assert_eq!(card.read_stats.completed_blocks, 0);
+}
+
+#[test]
 fn single_write_checks_crc_and_keeps_programming_across_cs() {
     let mut card = make_card();
     initialize(&mut card);
