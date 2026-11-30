@@ -32,6 +32,10 @@ impl Cc1101 {
     pub fn gdo0(&self) -> bool {
         self.packet_ready && !self.rx.is_empty() && self.registers[2] & 0x3f == 1
     }
+    /// Synchronized packet indication on IOCFG2 (TI SWRS061I, table 41).
+    pub fn gdo2(&self) -> bool {
+        self.registers[0] & 0x3f == 0x06 && self.state == TX
+    }
     pub fn channel(&self) -> [u8; 10] {
         // Frequency, modem format/rate, and sync word.
         let r = &self.registers;

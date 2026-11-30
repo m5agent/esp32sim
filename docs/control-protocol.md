@@ -322,3 +322,11 @@ to set the simulated sensor input. The original guest firmware reads the
 registers and applies its own compensation and orientation calculation.
 `unit-example-state` with `unit:"dof"` returns the selected sample and
 per-chip I²C read counts.
+
+### CoreS3 M-Bus radio Module fixtures
+
+`m5stack-cores3+cc1101` and `m5stack-cores3+lora868-v12` share the existing
+session-local radio peer frame format. CoreS3 uses M-Bus SPI pins SCLK36,
+MOSI37 and MISO35. CC1101 uses CS5, GDO0 on GPIO7 and GDO2 on GPIO10.
+LoRa868 V1.2 uses CS1, reset on GPIO5, BUSY on GPIO2 and DIO1 on GPIO10.
+The peer checks the channel and receiver state before accepting a frame.

@@ -11,16 +11,31 @@ use esp_soc::uart::UartInput;
 
 use crate::periph::CPU_HZ;
 
-const SPI_CLK: u64 = 1 << 40;
-const SPI_MOSI: u64 = 1 << 14;
-const SPI_MISO: u8 = 39;
-const RADIO_CS: u8 = 5;
 const NFC_CS: u8 = 6;
-const RESET_OR_POWER: u8 = 3;
-const LORA_BUSY: u8 = 6;
-const LORA_DIO1: u8 = 4;
 const NFC_IRQ: u8 = 4;
-const CC1101_GDO0: u8 = 15;
+
+struct RadioWiring {
+    spi_clock: u8,
+    spi_mosi: u8,
+    spi_miso: u8,
+    select: u8,
+    reset_or_power: Option<u8>,
+    signal_0: u8,
+    signal_1: u8,
+    other_selects: u64,
+}
+
+const ADV: RadioWiring = RadioWiring {
+    spi_clock: 40, spi_mosi: 14, spi_miso: 39, select: 5,
+    reset_or_power: Some(3), signal_0: 15, signal_1: NFC_IRQ, other_selects: 1 << 12,
+};
+const CORES3: RadioWiring = RadioWiring {
+    spi_clock: 36, spi_mosi: 37, spi_miso: 35, select: 5,
+    reset_or_power: None, signal_0: 7, signal_1: 10, other_selects: (1 << 3) | (1 << 4),
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum CoreS3Radio { Cc1101, LoRa868V12 }
 const GPS_RX: u8 = 15;
 const GPS_BAUD: u32 = 115_200;
 const GPS_BYTE_CYCLES: u64 = (CPU_HZ * 10).div_ceil(GPS_BAUD as u64);
@@ -53,6 +68,7 @@ impl WebRadioPeer {
 }
 
 pub(super) struct Cap {
+    wiring: RadioWiring,
     name: &'static str,
     radio: Radio,
     nfc: Option<St25r3916>,
@@ -80,16 +96,40 @@ impl Cap {
         };
         let peer = ports.map(|ports| RadioPeer::connect(ports, US))
             .transpose().map_err(|err| format!("--cap-peer: {err}"))?;
-        Ok(Self { name, radio, nfc, peer, web_peer: None, gps: None, selected: 0, powered: false,
-                  reset: false, driven: 0, spi_bytes: 0, tx: 0, linked_tx: 0, rx: 0, gps_bytes: 0 })
+        let mut cap = Self::attached(name, radio, nfc, ADV, peer);
+        if cap.uses_uart() {
+            cap.wiring.signal_0 = 6; // BUSY on ADV LoRa CAPs
+            cap.wiring.signal_1 = 4; // DIO1
+        }
+        Ok(cap)
+    }
+
+    fn attached(name: &'static str, radio: Radio, nfc: Option<St25r3916>, wiring: RadioWiring, peer: Option<RadioPeer>) -> Self {
+        Self { name, radio, nfc, peer, web_peer: None, gps: None, selected: 0,
+            powered: wiring.reset_or_power.is_none(), wiring, reset: false, driven: 0, spi_bytes: 0,
+            tx: 0, linked_tx: 0, rx: 0, gps_bytes: 0 }
+    }
+
+    pub fn with_cores3_wiring(kind: CoreS3Radio) -> Self {
+        // CoreS3 M-Bus routes from UIFlow2 v2.5.3 module/mbus.py and the
+        // official CC1101 and LoRa868 V1.2 example's constructor pins.
+        let (name, radio, wiring) = match kind {
+            CoreS3Radio::Cc1101 => ("cc1101", Radio::SubGhz(Cc1101::default()), CORES3),
+            CoreS3Radio::LoRa868V12 => ("lora868", Radio::LoRa(Box::default()), RadioWiring {
+                select: 1, reset_or_power: Some(5), signal_0: 2, signal_1: 10, ..CORES3
+            }),
+        };
+        let mut module = Self::attached(name, radio, None, wiring, None);
+        module.enable_web_peer();
+        module
     }
     pub fn enable_web_peer(&mut self) { self.web_peer = Some(WebRadioPeer::default()); }
     pub fn has_web_peer(&self) -> bool { self.web_peer.is_some() }
     pub fn uses_uart(&self) -> bool { matches!(self.radio, Radio::LoRa(_)) }
     fn active(&self) -> bool { if self.uses_uart() { !self.reset } else { self.powered } }
     pub fn gpio(&mut self, now: u64, routes: &PinRoutes<'_>) {
-        let reset_or_power = routes.software_pad_output(RESET_OR_POWER);
-        let selected = [RADIO_CS, NFC_CS].into_iter().filter(|&pin| routes.software_pad_output(pin) == Some(false))
+        let reset_or_power = self.wiring.reset_or_power.and_then(|pin| routes.software_pad_output(pin));
+        let selected = [self.wiring.select, NFC_CS].into_iter().filter(|&pin| routes.software_pad_output(pin) == Some(false))
             .fold(0, |mask, pin| mask | 1 << pin);
         let deselected = self.selected & !selected;
         self.selected = selected;
@@ -101,17 +141,17 @@ impl Cap {
                     if let Some(peer) = &mut self.web_peer { peer.reset(); }
                 }
                 self.reset = reset;
-                if !reset && deselected & (1 << RADIO_CS) != 0 { radio.deselect(now, US); }
+                if !reset && deselected & (1 << self.wiring.select) != 0 { radio.deselect(now, US); }
             }
             Radio::SubGhz(radio) => {
-                let power = reset_or_power == Some(true);
+                let power = self.wiring.reset_or_power.is_none() || reset_or_power == Some(true);
                 if power != self.powered {
                     *radio = Cc1101::default();
                     if let Some(peer) = &mut self.web_peer { peer.reset(); }
                     if let Some(nfc) = &mut self.nfc { nfc.reset(); }
                 }
                 self.powered = power;
-                if deselected & (1 << RADIO_CS) != 0 { radio.deselect(); }
+                if deselected & (1 << self.wiring.select) != 0 { radio.deselect(); }
                 if deselected & (1 << NFC_CS) != 0 {
                     if let Some(nfc) = &mut self.nfc { nfc.deselect(); }
                 }
@@ -120,14 +160,14 @@ impl Cap {
     }
     pub fn spi(&mut self, now: u64, pins: SpiPins, tx: &[u8], rx_len: usize) -> Option<Vec<u8>> {
         let nfc_mask = if self.nfc.is_some() { 1 << NFC_CS } else { 0 };
-        let sel = pins.cs & ((1 << RADIO_CS) | nfc_mask);
-        if pins.sclk & SPI_CLK == 0 || sel == 0 { return None; }
+        let sel = pins.cs & ((1 << self.wiring.select) | nfc_mask);
+        if pins.sclk & (1 << self.wiring.spi_clock) == 0 || sel == 0 { return None; }
         let mut rx = vec![0xff; rx_len];
-        if !self.active() || sel.count_ones() != 1 || pins.cs & (1 << 12) != 0 { return Some(rx); }
+        if !self.active() || sel.count_ones() != 1 || pins.cs & self.wiring.other_selects != 0 { return Some(rx); }
         let clocked = tx.len().max(rx_len);
         self.spi_bytes += clocked as u64;
         for i in 0..clocked {
-            let input = if pins.mosi & SPI_MOSI != 0 { tx.get(i).copied().unwrap_or(0xff) } else { 0xff };
+            let input = if pins.mosi & (1 << self.wiring.spi_mosi) != 0 { tx.get(i).copied().unwrap_or(0xff) } else { 0xff };
             let out = if sel == 1 << NFC_CS {
                 self.nfc.as_mut().map_or(0xff, |nfc| nfc.exchange(input, now, US))
             } else {
@@ -136,7 +176,7 @@ impl Cap {
                     Radio::SubGhz(radio) => radio.exchange(input, now, MS),
                 }
             };
-            if pins.miso == Some(SPI_MISO) {
+            if pins.miso == Some(self.wiring.spi_miso) {
                 if let Some(byte) = rx.get_mut(i) { *byte = out; }
             }
         }
@@ -145,7 +185,7 @@ impl Cap {
         if self.selected & sel == 0 {
             match &mut self.radio {
                 Radio::LoRa(radio) => radio.deselect(now, US),
-                Radio::SubGhz(radio) if sel == 1 << RADIO_CS => radio.deselect(),
+                Radio::SubGhz(radio) if sel == 1 << self.wiring.select => radio.deselect(),
                 _ => if let Some(nfc) = &mut self.nfc { nfc.deselect(); },
             }
         }
@@ -226,9 +266,10 @@ impl Cap {
     }
     pub fn levels(&self, now: u64) -> [(u8, bool); 2] {
         match &self.radio {
-            Radio::LoRa(radio) => [(LORA_BUSY, self.reset || radio.busy(now)), (LORA_DIO1, radio.dio1())],
-            Radio::SubGhz(radio) => [(CC1101_GDO0, self.powered && radio.gdo0()),
-                                    (NFC_IRQ, self.powered && self.nfc.as_ref().is_some_and(St25r3916::irq))],
+            Radio::LoRa(radio) => [(self.wiring.signal_0, self.reset || radio.busy(now)),
+                                    (self.wiring.signal_1, radio.dio1())],
+            Radio::SubGhz(radio) => [(self.wiring.signal_0, self.powered && radio.gdo0()),
+                                    (self.wiring.signal_1, self.powered && self.nfc.as_ref().map_or_else(|| radio.gdo2(), St25r3916::irq))],
         }
     }
     pub fn edges(&mut self, now: u64, edges: &mut Vec<BoardEdge>) {
