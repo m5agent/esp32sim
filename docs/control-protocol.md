@@ -302,3 +302,13 @@ demonstration destination before accepting a flow. A decimal counter
 receives its value prefixed by `fixture:`. Other TCP destinations are
 refused and DNS and UDP have no external transport. Query
 `review-tcp-state` for the connection, exchange and refusal counters.
+
+### CoreS3 Audio Module
+
+The optional `m5stack-cores3+audio-module` profile attaches ES8388 at
+M-Bus I²C address `0x10` and its expander at `0x33`. The original examples
+program a duplex I²S0 connection with BCK7, WS6, MCLK0, DOUT13 and DIN14.
+The model uses the codec power, microphone enable and mute register states
+to gate PCM from and to the existing I²S controller. Use
+`unit-example-state` with `unit:"audio-module"` to inspect these gates.
+The controls exercise the digital route and codec registers.

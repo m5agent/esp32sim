@@ -14,6 +14,7 @@
 //!   AUX bus), 0x51 BM8563, 0x23 LTR553, 0x36 AW88298, 0x40 ES7210, 0x21 GC0308 (SCCB).
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
+use super::cores3_audio_module::{self, AudioModule};
 use super::cores3_dual_kmeter::DualKmeter;
 use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
@@ -79,6 +80,7 @@ pub struct Cores3Hw {
     pub others: Vec<(u8, Box<dyn I2cDevice>)>,
     dual_kmeter: Option<DualKmeter>,
     qrcode: Option<QrCodeModule>,
+    audio_module: Option<AudioModule>,
     faces: Option<Faces>,
     sd: Option<Box<SpiSdCard>>,
     lcd_in_reset: bool,
@@ -131,6 +133,10 @@ impl Cores3Hw {
             AXP2101_ADDRESS => Some(&mut self.pmic),
             BM8563_ADDRESS => Some(&mut self.rtc),
             DualKmeter::ADDRESS => self.dual_kmeter.as_mut().map(|meter| meter as &mut dyn I2cDevice),
+            cores3_audio_module::DAC_ADDRESS if self.audio_module.is_some() =>
+                self.audio_module.as_mut().map(|module| &mut module.codec as &mut dyn I2cDevice),
+            cores3_audio_module::EXPANDER_ADDRESS if self.audio_module.is_some() =>
+                self.audio_module.as_mut().map(|module| &mut module.expander as &mut dyn I2cDevice),
             cores3_qrcode::ADDRESS if self.qrcode.is_some() =>
                 self.qrcode.as_mut().map(|module| &mut module.expander as &mut dyn I2cDevice),
             cores3_faces::ADDRESS if self.faces.is_some() =>
@@ -205,7 +211,7 @@ impl Cores3 {
             panel: DcsPanel::new(CORES3_LCD_W, CORES3_LCD_H), aw9523: Aw9523::new(), touch: Ft5x06::new(points.clone()),
             bmi270: Bmi270::new(imu.clone(), crate::periph::CPU_HZ).with_aux_bmm150(Bmm150::new(Default::default())),
             ltr553: Ltr553::new(),
-            points, others, dual_kmeter: None, qrcode: None, faces: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
+            points, others, dual_kmeter: None, qrcode: None, audio_module: None, faces: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
@@ -272,6 +278,10 @@ impl Cores3 {
         self.mini_scales = Some(Rc::default());
         self
     }
+    pub(super) fn with_audio_module(self) -> Self {
+        self.hw.borrow_mut().audio_module = Some(AudioModule::default());
+        self
+    }
 
     pub(super) fn with_qrcode_module(self) -> Self {
         self.hw.borrow_mut().qrcode = Some(QrCodeModule::default());
@@ -290,6 +300,9 @@ impl Cores3 {
         if hw.dual_kmeter.is_some() { v.push(DualKmeter::ADDRESS); }
         if hw.qrcode.is_some() { v.push(cores3_qrcode::ADDRESS); }
         if hw.faces.is_some() { v.push(cores3_faces::ADDRESS); }
+        if hw.audio_module.is_some() {
+            v.extend([cores3_audio_module::DAC_ADDRESS, cores3_audio_module::EXPANDER_ADDRESS]);
+        }
         v.extend(hw.others.iter().map(|(a, _)| *a));
         v
     }
@@ -509,6 +522,7 @@ impl BoardModel for Cores3 {
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
         let hw = self.hw.borrow();
+        if let Some(audio) = &hw.audio_module { return Some(audio.i2s()); }
         // CoreS3 K128 schematic v1.0 and M5Unified 0.3.0 CoreS3 mic_cfg/spk_cfg.
         Some(I2sCodecs { port: 1, mic_port: 1, bck: 34, ws: 33, mck: Some(0), dout: 13, din: 14,
                          speaker_gain: hw.amp.gain(), mic_lanes: hw.mic.lanes() })
@@ -568,6 +582,7 @@ impl BoardModel for Cores3 {
             hw.aw9523.reset();
             if let Some(module) = &mut hw.qrcode { *module = QrCodeModule::default(); }
             if let Some(faces) = &mut hw.faces { faces.reset(); }
+            if let Some(module) = &mut hw.audio_module { *module = AudioModule::default(); }
             hw.panel.reset();
             hw.panel.gram.fill(0);
             let transactions = self.soft.transactions;
@@ -593,6 +608,7 @@ impl BoardModel for Cores3 {
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
+            || (verb == "unit-example-state" && self.hw.borrow().audio_module.is_some())
             || (matches!(verb, "env-sample" | "unit-example-state") && self.env.is_some())
             || (matches!(verb, "rtu-peer" | "unit-example-state") && self.modbus.is_some())
             || (matches!(verb, "cardkb-key" | "unit-example-state") && self.cardkb.is_some())
@@ -734,6 +750,7 @@ impl BoardModel for Cores3 {
         }
         if let Some(keyboard) = &self.cardkb { nodes.push(("cardkb", keyboard.borrow().state())); }
         if let Some(sensor) = &self.fingerprint2 { nodes.push(("fingerprint2", sensor.state())); }
+        if let Some(module) = &hw.audio_module { nodes.push(("audio-module", module.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }
