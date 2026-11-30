@@ -24,7 +24,7 @@ use super::cores3_cardkb;
 use super::cores3_fingerprint2::Fingerprint2;
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
-use super::cores3_modbus;
+use super::{cores3_modbus, cores3_rui3::Rui3Module};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -187,6 +187,7 @@ pub struct Cores3 {
     relay: Option<Relay>,
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
+    rui3: Option<Box<Rui3Module>>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
 }
@@ -207,7 +208,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -220,6 +221,10 @@ impl Cores3 {
         self
     }
 
+    pub(super) fn with_rui3(mut self) -> Self {
+        self.rui3 = Some(Box::default());
+        self
+    }
     pub(super) fn with_modbus(mut self, role: cores3_modbus::Role) -> Self {
         self.modbus = Some(Box::new(cores3_modbus::Peer::new(role)));
         self
@@ -331,12 +336,13 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.modbus.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
         }
         if let Some(peer) = &mut self.modbus { peer.transmit(cycle, route, byte); }
+        if let Some(peer) = &mut self.rui3 { peer.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.fingerprint2 { sensor.transmit(cycle, route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
         if let Some(module) = &mut self.module_llm {
@@ -348,6 +354,7 @@ impl BoardModel for Cores3 {
     fn uart_rx(&mut self, cycle: u64) -> Vec<esp_soc::uart::UartInput> {
         if let Some(module) = &mut self.hw.borrow_mut().qrcode { return module.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.modbus { return peer.receive(cycle).into_iter().collect(); }
+        if let Some(peer) = &mut self.rui3 { return peer.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
@@ -534,6 +541,7 @@ impl BoardModel for Cores3 {
             .chain(hw.qrcode.as_ref().and_then(QrCodeModule::deadline))
             .chain(self.module_llm.as_ref().and_then(|module| module.deadline()))
             .chain(self.modbus.as_ref().and_then(|peer| peer.deadline()))
+            .chain(self.rui3.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -569,7 +577,8 @@ impl BoardModel for Cores3 {
     }
     fn accepts_command(&self, verb: &str) -> bool {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
-            || (self.stackchan.is_none() && verb == "module-llm")
+            || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
+            || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (self.mini_scales.is_some() && matches!(verb, "mini-scales-adc" | "unit-example-state"))
@@ -585,7 +594,7 @@ impl BoardModel for Cores3 {
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
         self.advance_to(cycle);
-        if verb == "module-llm" && self.stackchan.is_none() {
+        if verb == "module-llm" && self.stackchan.is_none() && self.rui3.is_none() {
             return match args {
                 ["attach"] => { self.module_llm.get_or_insert_with(Default::default); true }
                 ["detach"] => { self.module_llm = None; true }
@@ -603,6 +612,7 @@ impl BoardModel for Cores3 {
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("mini-scales-adc", [value]) => self.mini_scales.as_ref().is_some_and(|unit| unit.borrow_mut().sample(value)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
+            ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
                 _ => peer.request(action, cycle),
@@ -702,6 +712,7 @@ impl BoardModel for Cores3 {
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
+        if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
         if let Some(keyboard) = &self.cardkb { nodes.push(("cardkb", keyboard.borrow().state())); }
         if let Some(sensor) = &self.fingerprint2 { nodes.push(("fingerprint2", sensor.state())); }
         if let Some(base) = &self.stackchan {

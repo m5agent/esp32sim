@@ -29,6 +29,7 @@ mod cores3_8servos;
 mod cores3_mini_scales;
 mod cores3_qrcode;
 mod cores3_modbus;
+mod cores3_rui3;
 mod cores3_unit_examples;
 mod module_llm;
 mod dial;
@@ -89,6 +90,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+cardkb" => Some(Box::new(Cores3::new().with_cardkb())),
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "m5stack-cores3+acssr-rtu" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::Acssr))),
+        "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),
