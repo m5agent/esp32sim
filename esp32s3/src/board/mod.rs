@@ -31,6 +31,7 @@ mod cores3_8servos;
 mod cores3_mini_scales;
 mod cores3_pwm_units;
 mod cores3_port_b_units;
+mod cores3_thermal;
 mod cores3_qrcode;
 mod cores3_modbus;
 mod cores3_rui3;
@@ -121,6 +122,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+watering-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Watering))),
         "m5stack-cores3+grove2grove-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Grove2Grove))),
         "m5stack-cores3+catch-unit" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Catch))),
+        "m5stack-cores3+thermal-unit" => Some(Box::new(Cores3::new().with_thermal())),
         "m5stack-cores3+servo180" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo180))),
         "m5stack-cores3+servo360" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo360))),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),

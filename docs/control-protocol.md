@@ -411,3 +411,16 @@ The `catch-unit` profile reports the LEDC waveform routed to GPIO9 using
 the same frequency and pulse-width fields as the Servo Units. These
 fixtures observe data through ADC, GPIO and LEDC. They carry no pump,
 current draw or clamp mechanics model.
+
+### CoreS3 Thermal Unit
+
+`m5stack-cores3+thermal-unit` exposes an MLX90640 at I²C address `0x33`
+on Port A. The guest reads synthetic EEPROM calibration and alternating
+RAM subpages through the bus. Register `0x800d` sets the refresh rate and
+the guest clears the ready bit of `0x8000` after each subpage.
+
+`{"t":"thermal-scene","scene":"left"}` or `"right"` selects a generated
+heat pattern at the next pair boundary. `unit-example-state` with
+`unit:"thermal-unit"` reports the active scene, subpage count, refresh
+register and RAM/EEPROM transfer counts. The fixture supplies raw words
+for the guest's existing temperature algorithm.
