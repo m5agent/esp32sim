@@ -278,7 +278,9 @@ impl Dwc2 {
         self.notify_pullup();
     }
 
-    fn host_mode(&self) -> bool { self.cfg.high_speed && self.gusbcfg & gusbcfg::FHMOD != 0 }
+    // The full-speed core has the same force-host selector (ESP-IDF v4.4.7
+    // usb_dwc_hal.c set_defaults). PHY speed is independent of the selected role.
+    fn host_mode(&self) -> bool { self.gusbcfg & gusbcfg::FHMOD != 0 }
     pub fn attach_hid(&mut self, now: u64, gamepad: bool) -> bool {
         if !self.cfg.high_speed || self.link.is_some() { return false; }
         self.now = now;
@@ -770,7 +772,7 @@ impl Device for Dwc2 {
     fn read(&mut self, off: u32) -> u32 {
         use reg::*;
         if self.host_mode() && (0x400..0x700).contains(&off) {
-            return self.host.as_ref().map_or(0, |host| host.read(off, self.now / (self.cfg.hz / 8000).max(1)));
+            return self.host.as_ref().map_or(0, |host| host.read(off, self.now / (self.cfg.hz / if self.cfg.high_speed { 8000 } else { 1000 }).max(1)));
         }
         if let Some((n, out, r)) = Self::ep_regs(off) {
             if n >= if out { self.cfg.eps } else { self.cfg.in_eps } { return 0; }

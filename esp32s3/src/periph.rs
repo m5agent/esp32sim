@@ -256,6 +256,42 @@ impl Device for FeIq {
 }
 
 // ------------------------------------------------------------------ all together
+// RWIP link-controller registers. The ESP32-S3 BLE library compiled with IDF
+// v5.5.4 reads the baseband version after reset and waits for bit 31 to clear
+// after issuing a link-controller reset.
+const RWIP_CONTROL: u32 = 0x6003_1000;
+const RWIP_RESET: u32 = 1 << 31;
+const RWIP_VERSION: u32 = 0x6003_1004;
+const RWIP_VERSION_VALUE: u32 = 0x0900_1b00;
+// ESP32-S3 rev0 ROM r_rwip_time_get latches the 28-bit half-slot counter and
+// the remaining 0.5 µs ticks in that slot with one write to bit 31.
+const RWIP_SAMPLE: u32 = 0x6003_101c;
+const RWIP_FINE: u32 = 0x6003_1020;
+const RWIP_SAMPLE_REQUEST: u32 = 1 << 31;
+const RWIP_HALF_SLOT_TICKS: u64 = 625;
+const RWIP_HALF_SLOT_CYCLES: u64 = RWIP_HALF_SLOT_TICKS * (CPU_HZ / 2_000_000);
+// ROM r_rwip_sleep requests low-power mode. The controller task polls the
+// acknowledgement before recording that it is asleep.
+const BT_POWER: u32 = 0x6004_2000;
+const BT_POWER_REQUEST: u32 = 1 << 31;
+const BT_POWER_READY: u32 = 1 << 15;
+const BT_POWER_SW_WAKE: u32 = 1 << 4;
+const BT_POWER_CORRECT_CLOCK: u32 = 1 << 3;
+const RWIP_IRQ_WAKE: u32 = 1 << 3;
+const RWIP_IRQ_CLOCK_CORRECTED: u32 = 1;
+// ESP-IDF v5.4.3 esp32s3 soc/interrupts.h, ETS_RWBLE_INTR_SOURCE.
+const SRC_RWBLE: usize = 8;
+const RWIP_IRQ_ENABLE: u32 = 0x6003_100c;
+const RWIP_IRQ_STATUS: u32 = 0x6003_1010;
+const RWIP_IRQ_RAW: u32 = 0x6003_1014;
+const RWIP_IRQ_ACK: u32 = 0x6003_1018;
+const RWIP_IRQ_AGGREGATE: u32 = 0x6003_12d8;
+const RWIP_AGGREGATE_ENABLE: u32 = 1 << 31;
+const RWIP_AGGREGATE_PENDING: u32 = 1 << 5;
+const RWIP_AGGREGATE_EVENTS: u32 = 0x7fff_fc00;
+const RWIP_AGGREGATE_CONFIG: u32 = RWIP_AGGREGATE_ENABLE | 0x1e;
+const BT_SLEEP_ELAPSED: u32 = 0x6004_2008;
+
 pub struct Peripherals {
     pub usb: UsbSerialJtag,
     pub uart: [Uart; 3],
@@ -308,6 +344,13 @@ pub struct Peripherals {
     pub sdmmc: Box<Sdmmc>,
     /// CPU cycles before this peripheral set was built: the card's time runs on through a chip reset
     pub sd_cycle_base: u64,
+    rwip_time: u64,
+    bt_power: u32,
+    bt_sleep_start: u64,
+    rwip_irq_mask: u32,
+    rwip_irq_raw: u32,
+    rwip_irq_aggregate_config: u32,
+    rwip_correct_at: Option<u64>,
     pub(crate) twai: crate::twai::Twai,
 }
 
@@ -417,7 +460,15 @@ impl Peripherals {
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(), buzzer_dc: f32::from(i16::MIN),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
-            usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0, twai: Default::default(),
+            usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
+            rwip_time: 0,
+            bt_power: 0,
+            bt_sleep_start: 0,
+            rwip_irq_mask: 0,
+            rwip_irq_raw: 0,
+            rwip_irq_aggregate_config: 0,
+            rwip_correct_at: None,
+            twai: Default::default(),
         }
     }
 
@@ -520,13 +571,84 @@ impl Peripherals {
     pub fn read32(&mut self, addr: u32) -> u32 {
         let mut v = match self.usb_fifo_offset(addr) {
             Some(off) => self.usb_otg.read(off),
-            None => mmio::read32(self, addr),
+            None => match addr {
+                RWIP_VERSION => RWIP_VERSION_VALUE,
+                RWIP_SAMPLE => (self.rwip_time / RWIP_HALF_SLOT_TICKS) as u32 & 0x0fff_ffff,
+                RWIP_FINE => (RWIP_HALF_SLOT_TICKS - 1 - self.rwip_time % RWIP_HALF_SLOT_TICKS) as u32,
+                BT_POWER => self.bt_power,
+                BT_SLEEP_ELAPSED => {
+                    // Main-XTAL low-power clock mode uses one tick per microsecond.
+                    let cycles = self.clock.cycles().saturating_sub(self.bt_sleep_start);
+                    (cycles / (CPU_HZ / 1_000_000)) as u32
+                },
+                RWIP_IRQ_ENABLE => self.rwip_irq_mask,
+                RWIP_IRQ_STATUS => self.rwip_irq_raw & self.rwip_irq_mask,
+                RWIP_IRQ_RAW => self.rwip_irq_raw,
+                RWIP_IRQ_ACK => 0,
+                RWIP_IRQ_AGGREGATE => {
+                    let config = self.rwip_irq_aggregate_config;
+                    let pending = self.rwip_irq_raw & self.rwip_irq_mask;
+                    if config & RWIP_AGGREGATE_ENABLE != 0 && pending != 0 {
+                        config | RWIP_AGGREGATE_PENDING | ((pending << 10) & RWIP_AGGREGATE_EVENTS)
+                    } else {
+                        config
+                    }
+                },
+                _ => mmio::read32(self, addr),
+            },
         };
         if !self.fake_reads.is_empty() { if let Some(&(o, m)) = self.fake_reads.get(&addr) { v = (v & m) | o; } }
         v
     }
 
     pub fn write32(&mut self, addr: u32, v: u32) {
+        if addr == RWIP_CONTROL {
+            if v & RWIP_RESET != 0 {
+                // Link reset leaves the event aggregation configuration in place.
+                self.rwip_time = 0;
+                self.rwip_irq_mask = 0;
+                self.rwip_irq_raw = 0;
+                self.rwip_correct_at = None;
+            }
+            mmio::write32(self, addr, v & !RWIP_RESET);
+            return;
+        }
+        match addr {
+            RWIP_IRQ_ENABLE => { self.rwip_irq_mask = v; return; }
+            RWIP_IRQ_AGGREGATE => {
+                // The level reflects pending source status until RWIP_INTACK.
+                self.rwip_irq_aggregate_config = v & RWIP_AGGREGATE_CONFIG;
+                return;
+            }
+            RWIP_IRQ_ACK => { self.rwip_irq_raw &= !v; return; }
+            RWIP_IRQ_STATUS | RWIP_IRQ_RAW | RWIP_VERSION | RWIP_FINE => return,
+            _ => {}
+        }
+        if addr == BT_POWER {
+            // Complete the power transition synchronously. READY is read-only.
+            let rising = v & !self.bt_power;
+            if rising & BT_POWER_REQUEST != 0 {
+                self.bt_sleep_start = self.clock.cycles();
+            }
+            if rising & BT_POWER_SW_WAKE != 0 && self.bt_power & BT_POWER_READY != 0 {
+                self.rwip_irq_raw |= RWIP_IRQ_WAKE;
+            }
+            if rising & BT_POWER_CORRECT_CLOCK != 0 && v & BT_POWER_REQUEST == 0 {
+                // r_rwip_wakeup requests correction before clearing old
+                // interrupts. Signal the new slot only after the clock advances.
+                let now = self.clock.cycles();
+                self.rwip_correct_at = Some(now - now % RWIP_HALF_SLOT_CYCLES + RWIP_HALF_SLOT_CYCLES);
+            }
+            self.bt_power = v & !BT_POWER_READY;
+            if v & BT_POWER_REQUEST != 0 { self.bt_power |= BT_POWER_READY; }
+            return;
+        }
+        if addr == RWIP_SAMPLE {
+            if v & RWIP_SAMPLE_REQUEST != 0 {
+                self.rwip_time = self.clock.cycles() / (CPU_HZ / 2_000_000);
+            }
+            return;
+        }
         // RTC_CNTL_INT_CLR is W1C. The raw RTC bits are firmware-polled.
         if addr == 0x6000_804c {
             self.rtc.ram.write(0x44, self.rtc.ram.read(0x44) & !v);
@@ -622,6 +744,12 @@ impl Peripherals {
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
+        if self.rwip_correct_at.is_some_and(|at| self.clock.cycles() >= at) {
+            self.rwip_correct_at = None;
+            self.bt_power &= !BT_POWER_CORRECT_CLOCK;
+            self.rwip_irq_raw |= RWIP_IRQ_CLOCK_CORRECTED;
+            irq_changed |= self.rwip_irq_mask & RWIP_IRQ_CLOCK_CORRECTED != 0;
+        }
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
             self.pcnt.matrix_edges(&mut self.gpio);
@@ -631,14 +759,24 @@ impl Peripherals {
     }
 
     /// Raw per-source interrupt status (4 × 32 bits).
-    pub fn source_status(&self) -> [u32; 4] { Dispatch::source_status(self) }
+    pub fn source_status(&self) -> [u32; 4] {
+        let mut status = Dispatch::source_status(self);
+        if self.rwip_irq_raw & self.rwip_irq_mask != 0 {
+            status[0] |= 1 << SRC_RWBLE;
+        }
+        status
+    }
 
     /// The I2S controller carrying the board's audio output (whichever has played samples).
     pub fn audio(&self) -> &I2s { if self.i2s1.frames_out > self.i2s0.frames_out { &self.i2s1 } else { &self.i2s0 } }
 
-    /// Cycles until the next systimer or timer-group alarm can fire — the only device events
-    /// firmware times precisely. Slightly conservative (one device tick early), never late.
-    pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
+    /// Cycles until the next timer alarm or RWIP wake clock correction.
+    pub fn cycles_until_timer(&self) -> u32 {
+        let remaining = self.rwip_correct_at.map_or(u32::MAX, |at| {
+            at.saturating_sub(self.clock.cycles()).min(u32::MAX as u64) as u32
+        });
+        Dispatch::cycles_until_deadline(self).min(remaining)
+    }
     pub fn lines_dirty(&mut self) -> bool { let st = self.source_status(); if st != self.last_status { self.last_status = st; true } else { false } }
     /// Interrupt lines for both cores in one pass over the sources that are active.
     pub fn cpu_lines_both(&self) -> (u32, u32) {
@@ -667,4 +805,81 @@ impl Peripherals {
     }
     /// SYSTEM_CORE_1_CONTROL_0: (clkgate_en, reseting, runstall)
     pub fn core1_control(&self) -> (bool, bool, bool) { let v = self.system.ram.read(0); (v & 2 != 0, v & 4 != 0, v & 1 != 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt_wake_routes_masked_events_and_rearms_slot_correction() {
+        let mut periph = Peripherals::new([0; 6]);
+        periph.intmatrix.map[0][SRC_RWBLE] = 23;
+        periph.write32(RWIP_IRQ_AGGREGATE, RWIP_AGGREGATE_CONFIG);
+        periph.write32(RWIP_CONTROL, RWIP_RESET);
+        assert_eq!(periph.read32(RWIP_IRQ_AGGREGATE), RWIP_AGGREGATE_CONFIG);
+
+        for _ in 0..2 {
+            periph.write32(RWIP_IRQ_ENABLE, 0);
+            periph.write32(BT_POWER, BT_POWER_REQUEST);
+            periph.tick(CPU_HZ / 1_000_000);
+            assert_eq!(periph.read32(BT_SLEEP_ELAPSED), 1);
+            periph.write32(BT_POWER, BT_POWER_REQUEST | BT_POWER_SW_WAKE);
+            assert_eq!(periph.read32(RWIP_IRQ_RAW), RWIP_IRQ_WAKE);
+            assert_eq!(periph.read32(RWIP_IRQ_STATUS), 0);
+            assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
+
+            periph.write32(RWIP_IRQ_ENABLE, RWIP_IRQ_WAKE | RWIP_IRQ_CLOCK_CORRECTED);
+            assert_eq!(periph.cpu_lines(0) & (1 << 23), 1 << 23);
+            assert_eq!(
+                periph.read32(RWIP_IRQ_AGGREGATE),
+                RWIP_AGGREGATE_CONFIG | RWIP_AGGREGATE_PENDING | (RWIP_IRQ_WAKE << 10),
+            );
+            periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_WAKE);
+            assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
+
+            periph.write32(BT_POWER, BT_POWER_CORRECT_CLOCK);
+            let until_slot = RWIP_HALF_SLOT_CYCLES - periph.clock.cycles() % RWIP_HALF_SLOT_CYCLES;
+            periph.tick(until_slot - 1);
+            assert_eq!(periph.read32(RWIP_IRQ_STATUS), 0);
+            assert_eq!(periph.read32(BT_POWER) & BT_POWER_CORRECT_CLOCK, BT_POWER_CORRECT_CLOCK);
+            assert!(periph.tick(1));
+            assert_eq!(periph.read32(BT_POWER) & BT_POWER_CORRECT_CLOCK, 0);
+            assert_eq!(periph.read32(RWIP_IRQ_STATUS), RWIP_IRQ_CLOCK_CORRECTED);
+            periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_CLOCK_CORRECTED);
+            assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
+        }
+    }
+
+    #[test]
+    fn bt_power_ready_tracks_the_guest_request() {
+        let mut periph = Peripherals::new([0; 6]);
+        periph.write32(BT_POWER, BT_POWER_READY | 0x47);
+        assert_eq!(periph.read32(BT_POWER), 0x47);
+        periph.write32(BT_POWER, BT_POWER_REQUEST | 0x47);
+        assert_eq!(periph.read32(BT_POWER), BT_POWER_REQUEST | BT_POWER_READY | 0x47);
+        periph.write32(BT_POWER, 0x47);
+        assert_eq!(periph.read32(BT_POWER), 0x47);
+    }
+
+    #[test]
+    fn rwip_sample_latches_both_parts_of_the_clock() {
+        let mut periph = Peripherals::new([0; 6]);
+        periph.write32(RWIP_VERSION, 0);
+        assert_eq!(periph.read32(RWIP_VERSION), RWIP_VERSION_VALUE);
+        let half_us = CPU_HZ / 2_000_000;
+        periph.tick(700 * half_us);
+        periph.write32(RWIP_SAMPLE, RWIP_SAMPLE_REQUEST);
+        assert_eq!(periph.read32(RWIP_SAMPLE), 1);
+        assert_eq!(periph.read32(RWIP_FINE), 549);
+        periph.tick(550 * half_us);
+        assert_eq!(periph.read32(RWIP_SAMPLE), 1);
+        assert_eq!(periph.read32(RWIP_FINE), 549);
+        periph.write32(RWIP_SAMPLE, RWIP_SAMPLE_REQUEST);
+        assert_eq!(periph.read32(RWIP_SAMPLE), 2);
+        assert_eq!(periph.read32(RWIP_FINE), 624);
+        periph.write32(RWIP_CONTROL, RWIP_RESET | 0x101);
+        assert_eq!(periph.read32(RWIP_CONTROL), 0x101);
+        assert_eq!(periph.read32(RWIP_SAMPLE), 0);
+    }
 }

@@ -396,6 +396,8 @@ impl SocBus {
             crate::dsi::DW_DMA_BLOCK => self.schedule_dsi(),
             // IDF v5.4.1/v5.5.4 soc/reg_base.h, DR_REG_PPA_BASE / DR_REG_DMA2D_BASE.
             0x50087 | 0x50088 => self.run_dma2d(),
+            // AES can be triggered before or after the two AXI-GDMA links start.
+            0x5008a | 0x50090 if self.periph.aes.dma_pending => self.run_aes_dma(),
             _ => {}
         }
         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
@@ -581,6 +583,38 @@ impl SocBus {
         match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; } Err(_) => c.int_raw |= 1 << 2 }
         self.periph.spi2.complete_dma_tx(&data);
         self.irq_dirty = true;
+    }
+
+    /// AES0 uses AXI-GDMA trigger 4 (ESP-IDF v5.5.5 ESP32-P4 soc/gdma_channel.h).
+    /// Gather through the OUT link and publish the result through the IN link.
+    fn run_aes_dma(&mut self) {
+        const AES0: u32 = 4;
+        let dma = &mut self.periph.axi_dma.gdma;
+        let (Some(tx), Some(rx)) = (dma.out_channel_for(AES0), dma.in_channel_for(AES0)) else { return; };
+        let aes = &mut self.periph.aes;
+        aes.dma_pending = false;
+        let length = (aes.num_blocks as usize).saturating_mul(16);
+        let view = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        let mut memory = AxiOut { mem: view, channel: &mut dma.out[tx] };
+        let mut input = Vec::new();
+        let next = esp_periph::gdma::gather_out(&mut memory, length, &mut input);
+        let tx = &mut memory.channel;
+        tx.running = false;
+        tx.buf_pos = 0;
+        let Some(next) = next.ok().filter(|_| !input.is_empty() && input.len() == length) else {
+            tx.int_raw |= 1 << 2; // OUT_DSCR_ERR
+            aes.state = 0;
+            return;
+        };
+        tx.desc = next;
+        tx.int_raw |= 1 << 3; // OUT_TOTAL_EOF
+        let output = aes.transform_blocks(&input);
+        if dma.inp[rx].receive(&mut memory.mem, &output, Some(output.len() as u32), false, Self::is_periph, &mut self.irq_dirty) {
+            aes.state = 2;
+            aes.int_raw |= 1;
+        } else {
+            aes.state = 0;
+        }
     }
 
     /// GPIO edges, then a finished GP-SPI transaction, to the board.
@@ -857,6 +891,48 @@ impl Bus for SocBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p4_aes_dma_waits_for_both_links_and_writes_ciphertext() {
+        const AES: u32 = 0x5009_0000;
+        const IN: u32 = 0x5008_a000;
+        const OUT: u32 = IN + 0x138;
+        let mut bus = SocBus::new(0x1000, [0; 6], (1, 0));
+        let (source, destination, tx_desc, rx_desc) = (0x4ff0_1000, 0x4ff0_1100, 0x4ff0_1200, 0x4ff0_1300);
+        // FIPS-197 AES-128 example with DMA's little-endian word order.
+        let key = [0x0302_0100, 0x0706_0504, 0x0b0a_0908, 0x0f0e_0d0c];
+        let input = [0x3322_1100, 0x7766_5544, 0xbbaa_9988, 0xffee_ddcc];
+        for i in 0..4 {
+            let offset = 4 * i as u32;
+            bus.write32(AES + offset, key[i]).unwrap();
+            bus.write32(source + offset, input[i]).unwrap();
+        }
+        for (address, words) in [(tx_desc, [0xc001_0010, source, 0]), (rx_desc, [0x8000_0010, destination, 0])] {
+            for (i, word) in words.into_iter().enumerate() { bus.write32(address + 4 * i as u32, word).unwrap(); }
+        }
+        bus.write32(AES + 0x90, 1).unwrap();
+        bus.write32(AES + 0x98, 1).unwrap();
+        bus.write32(AES + 0xb0, 1).unwrap();
+        bus.write32(AES + 0x48, 1).unwrap();
+        assert_eq!(bus.read32(AES + 0x4c), Ok(1));
+        bus.write32(OUT + 0x44, 4).unwrap();
+        bus.write32(OUT + 0x24, tx_desc).unwrap();
+        bus.write32(OUT + 0x20, 1 << 1).unwrap();
+        assert_eq!(bus.read32(AES + 0x4c), Ok(1));
+        bus.write32(IN + 0x44, 4).unwrap();
+        bus.write32(IN + 0x24, rx_desc).unwrap();
+        bus.write32(IN + 0x20, 1 << 2).unwrap();
+        assert_eq!(bus.read32(AES + 0x4c), Ok(2));
+        assert_eq!([0, 4, 8, 12].map(|offset| bus.read32(destination + offset).unwrap()),
+                   [0xd8e0_c469, 0x3004_7b6a, 0x80b7_cdd8, 0x5ac5_b470]);
+        assert_eq!(bus.read32(rx_desc), Ok(0x4001_0010));
+        assert_ne!(bus.read32(IN).unwrap() & 2, 0);
+        assert!(bus.periph.aes.irq());
+        bus.write32(AES + 0xac, 1).unwrap();
+        bus.write32(AES + 0xb8, 1).unwrap();
+        assert_eq!(bus.read32(AES + 0x4c), Ok(0));
+        assert!(!bus.periph.aes.irq());
+    }
 
     #[test]
     fn i2s0_consumes_its_own_dma_chain_for_tab5_playback() {
