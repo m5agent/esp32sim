@@ -15,6 +15,7 @@
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::cores3_dual_kmeter::DualKmeter;
+use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
@@ -177,6 +178,7 @@ pub struct Cores3 {
     module_llm: Option<Box<ModuleLlm>>,
     ultrasonic: Option<Rc<RefCell<Ultrasonic>>>,
     relay: Option<Relay>,
+    env: Option<Env>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -195,11 +197,16 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
         self.ultrasonic = Some(Rc::default());
+        self
+    }
+
+    pub(super) fn with_env(mut self, kind: EnvKind) -> Self {
+        self.env = Some(Env::new(kind));
         self
     }
 
@@ -433,6 +440,11 @@ impl BoardModel for Cores3 {
         if let Some(sensor) = &self.ultrasonic {
             for bus in 0..2 { v.push((bus, ULTRASONIC_ADDRESS, Box::new(UltrasonicPort(sensor.clone())))); }
         }
+        if let Some(env) = &self.env {
+            for bus in 0..2 {
+                v.extend(env.ports().map(|(address, device)| (bus, address, device)));
+            }
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -514,6 +526,7 @@ impl BoardModel for Cores3 {
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
+            || (matches!(verb, "env-sample" | "unit-example-state") && self.env.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -532,6 +545,7 @@ impl BoardModel for Cores3 {
         let mut hw = self.hw.borrow_mut();
         let flag = |s: &str| match s { "0" => Some(false), "1" => Some(true), _ => None };
         match (verb, args) {
+            ("env-sample", [temperature, humidity]) => self.env.as_mut().is_some_and(|env| env.set_sample(temperature, humidity)),
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
@@ -623,6 +637,7 @@ impl BoardModel for Cores3 {
         if let Some(module) = &hw.faces { nodes.push(("faces-module", module.state())); }
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
+        if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }

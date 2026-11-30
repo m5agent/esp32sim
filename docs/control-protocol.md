@@ -213,3 +213,19 @@ variant ID, interrupt level, queue depth, register writes and consumed events.
 The model covers the original calculator, normal keyboard and gamepad
 examples. Keyboard Direct-mode packets, LED effects and auxiliary identity
 fields are outside these profiles' current coverage.
+
+### CoreS3 ENV examples
+
+The optional `m5stack-cores3+env-family`, `m5stack-cores3+env-iii`, and
+`m5stack-cores3+env-pro` profiles attach the appropriate sensors on Port A
+(GPIO2 SDA, GPIO1 SCL). The multi-Unit example shares the SHT30 and BMP280
+addresses across its three ENV instances. The chart uses SHT30 and QMP6988.
+The ENV Pro uses BME688 at 0x77 and supplies an inverted fixture ADC sample
+for the guest's normal temperature, humidity and barometric compensation.
+Pressure is fixed. The gas heater and IAQ path are outside the fixture.
+
+Send `{"t":"env-sample","temperature":3150,"humidity":7000}` with temperature
+in hundredths of a degree Celsius and humidity in hundredths of percent RH.
+Valid inputs are 0–6000 and 0–10000 respectively. The acknowledgement
+reports whether the sample was accepted. Use `unit-example-state` with
+`unit:"env"` to inspect the profile and the real I²C read-byte counter.
