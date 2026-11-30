@@ -33,6 +33,7 @@ pub struct SocBus {
     cycles: u64,
     last_fault: Option<(u32, bool)>,
     board: esp_soc::Board,
+    board_power: Option<bool>,
     debug: DebugFlags,
     gpio_events: Option<Vec<(u64, u8, bool)>>,
 }
@@ -45,12 +46,13 @@ impl SocBus {
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, Ordering::Relaxed); PSRAM_CODE + 1],
             periph: Peripherals::new(mac, flash_bytes, psram_bytes), irq_dirty: true,
             rf: RfStartup::default(), cycles: 0, last_fault: None, board: Box::new(esp_soc::NoBoard), debug: DebugFlags::default(),
-            gpio_events: None,
+            gpio_events: None, board_power: None,
         }
     }
 
     pub fn attach_board(&mut self, board: esp_soc::Board) {
         self.board = board;
+        self.board_power = self.board.soc_powered();
         self.connect_board();
     }
 
@@ -64,6 +66,14 @@ impl SocBus {
 
     fn board_edges(&mut self) {
         self.irq_dirty |= esp_soc::gpio::deliver_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles);
+        if self.board_power.is_some() {
+            let power = self.board.soc_powered();
+            if self.board_power == Some(false) && power == Some(true) {
+                self.periph.reset = Some(1); // RESET_REASON_CHIP_POWER_ON
+                self.irq_dirty = true;
+            }
+            self.board_power = power;
+        }
     }
 
     fn page_shift(&self) -> u32 { 16 - ((self.mmu_power >> 3) & 3) }
@@ -342,6 +352,8 @@ impl esp_soc::SocBus for SocBus {
         self.periph.reset_cause
     }
     fn sw_reset(&self) -> bool { self.periph.reset.is_some() }
+    fn has_board_power(&self) -> bool { self.board_power.is_some() }
+    fn soc_power_off(&self) -> bool { self.board_power == Some(false) }
     fn request_reset(&mut self, cause: u32) { self.periph.reset = Some(cause); }
     fn reset_cause(&self) -> u32 { self.periph.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
@@ -377,4 +389,33 @@ impl esp_soc::SocBus for SocBus {
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
     fn set_reset_cause(&mut self, v: u32) { self.periph.reset_cause = v; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esp_soc::SocBus as _;
+
+    #[test]
+    fn pm1_can_hold_c61_off_and_restart_it_with_a_power_key() {
+        let mac = [0; 6];
+        let mut bus = SocBus::new(mac, 4 * 1024 * 1024, 0);
+        bus.attach_board(Box::new(crate::board::CoreMatrix::new()));
+        let (_, _, mut pm1) = bus.board.i2c_devices().into_iter()
+            .find(|&(_, address, _)| address == esp_periph::i2c::m5::M5pm1::ADDRESS).unwrap();
+
+        assert!(pm1.start(false));
+        assert!(pm1.write(0x0c));
+        assert!(pm1.write(0xa1));
+        pm1.stop();
+        bus.tick(1);
+
+        assert!(bus.soc_power_off());
+        assert!(!bus.sw_reset());
+        assert!(bus.board_command("pwrkey", &["100"]));
+        assert!(!bus.soc_power_off());
+        assert!(bus.sw_reset());
+        assert_eq!(bus.reboot(mac), 1);
+        assert!(!bus.sw_reset());
+    }
 }

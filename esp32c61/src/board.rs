@@ -30,6 +30,7 @@ pub struct CoreMatrix {
     motion: Arc<ImuMotion>,
     matrix: Rc<RefCell<Matrix>>,
     power_release: Option<VirtualCycle>,
+    soc_was_on: bool,
     cycle: VirtualCycle,
     irq_high: bool,
     sd: Option<SpiSdCard>,
@@ -56,7 +57,7 @@ impl CoreMatrix {
             (M5pm1::ADDRESS, pm1.clone()), (M5ioe1::ADDRESS, ioe.clone()),
             (0x68, imu.clone()), (MATRIX_ADDRESS, matrix.clone()),
         ]);
-        Self { bus, pm1, power, ioe, outputs, imu, motion, matrix, power_release: None, cycle: 0, irq_high: true, sd: None, sd_cs_low: false, pcm: Vec::new(), phase: 0 }
+        Self { bus, pm1, power, ioe, outputs, imu, motion, matrix, power_release: None, soc_was_on: true, cycle: 0, irq_high: true, sd: None, sd_cs_low: false, pcm: Vec::new(), phase: 0 }
     }
     fn buzzer(&self) -> Option<(u16, u16)> {
         let ioe = self.ioe.borrow();
@@ -102,13 +103,27 @@ impl BoardModel for CoreMatrix {
             self.pm1.borrow_mut().set_power_key_pressed(false);
             self.power_release = None;
         }
-        let mut imu = self.imu.borrow_mut();
-        imu.advance_motion(cycle);
-        let mut power = self.power.lock().unwrap();
-        power.advance_power_timer(cycle);
-        power.gpio_input(4, imu.int1_drive().unwrap_or(false));
+        let motion_irq = {
+            let mut imu = self.imu.borrow_mut();
+            imu.advance_motion(cycle);
+            imu.int1_drive().unwrap_or(false)
+        };
+        let soc_on = {
+            let mut power = self.power.lock().unwrap();
+            power.advance_power_timer(cycle);
+            power.gpio_input(4, motion_irq);
+            !power.power_off_requested
+        };
+        if self.soc_was_on && !soc_on {
+            self.outputs.set(0);
+            *self.ioe.borrow_mut() = M5ioe1::new(Arc::default(), 0xc158).with_outputs(self.outputs.clone());
+            self.card_detect();
+            if let Some(card) = &mut self.sd { card.deselect(); }
+        }
+        self.soc_was_on = soc_on;
         self.matrix.borrow_mut().sync_power();
     }
+    fn soc_powered(&self) -> Option<bool> { Some(!self.power.lock().unwrap().power_off_requested) }
     fn take_edges(&mut self) -> Vec<BoardEdge> {
         let mut edges = self.bus.edges();
         let high = !self.pm1.borrow().drives_irq(3);
@@ -205,7 +220,7 @@ impl BoardModel for CoreMatrix {
         let power = self.power.lock().unwrap();
         vec![
             ("matrix", Json::object([("powered", Json::Bool(m.power)), ("frames", Json::counter(m.frames))])),
-            ("pmic", Json::object([("gpio_input_bits", Json::counter(u64::from(power.gpio.input_levels()))), ("irq", Json::Bool(!self.irq_high))])),
+            ("pmic", Json::object([("gpio_input_bits", Json::counter(u64::from(power.gpio.input_levels()))), ("irq", Json::Bool(!self.irq_high)), ("soc_powered", Json::Bool(!power.power_off_requested))])),
             ("ioe1", Json::object([("outputs", Json::counter(self.outputs.get().into()))])),
             ("imu", self.imu.borrow().service_state()),
         ]
