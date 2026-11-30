@@ -33,7 +33,7 @@ impl Scene {
     fn word(self, offset: u16) -> u16 {
         let (center, background, hot) = match self {
             Self::Left => (8, 20, 140),
-            Self::Right => (23, 45, 165),
+            Self::Right => (23, 20, 140),
         };
         match offset {
             0..=767 => {
