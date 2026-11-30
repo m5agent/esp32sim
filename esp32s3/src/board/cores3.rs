@@ -150,7 +150,6 @@ pub struct Cores3 {
     soft: SoftI2c,
     sda_release: bool,
     pub imu: Arc<ImuMotion>,
-    lcd_cs_low: bool,
     sd_cs_low: bool,
     cycle: VirtualCycle,
     int_level: bool,
@@ -176,7 +175,7 @@ impl Cores3 {
             points, others, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
-        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
+        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
                  edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None }
     }
 
@@ -263,10 +262,7 @@ impl BoardModel for Cores3 {
         for &(pin, level) in changes {
             self.gpio_events += 1;
             match pin {
-                PIN_CORES3_LCD_CS => {
-                    self.lcd_cs_low = !level;
-                    if level { hw.lcd_id_offset = None; }
-                }
+                PIN_CORES3_LCD_CS if level => hw.lcd_id_offset = None,
                 PIN_CORES3_LCD_DC => hw.panel.dc = level,
                 _ => {}
             }
@@ -293,33 +289,7 @@ impl BoardModel for Cores3 {
     }
     fn released_inputs(&mut self) -> Vec<u8> { if std::mem::take(&mut self.sda_release) { vec![PIN_CORES3_I2C_SDA] } else { Vec::new() } }
     fn gpio_events(&self) -> u64 { self.gpio_events }
-    fn spi_transfer(&mut self, host: u8, tx: &[u8], rx_len: usize) -> Vec<u8> {
-        if host == 2 && self.lcd_cs_low {
-            self.spi_bytes += tx.len() as u64;
-            let mut hw = self.hw.borrow_mut();
-            hw.sync();
-            if !hw.lcd_in_reset {
-                if !hw.panel.dc {
-                    if let Some(&command) = tx.last() { hw.lcd_id_offset = (command == LCD_RDDID).then_some(0); }
-                }
-                let before = hw.panel.pixels_written;
-                for &b in tx { hw.panel.byte(b); }
-                if hw.panel.pixels_written != before { hw.panel_version += 1; }
-                if hw.panel.dc && rx_len != 0 {
-                    if let Some(offset) = &mut hw.lcd_id_offset {
-                        let mut rx = vec![0; rx_len];
-                        let rest = &LCD_ID[*offset..];
-                        let n = rest.len().min(rx_len);
-                        rx[..n].copy_from_slice(&rest[..n]);
-                        *offset += n;
-                        return rx;
-                    }
-                }
-            }
-        }
-        vec![0xff; rx_len]
-    }
-    fn uses_spi_pins(&self) -> bool { self.hw.borrow().sd.is_some() }
+    fn uses_spi_pins(&self) -> bool { true }
     fn has_spi_sd_slot(&self) -> bool { true }
     fn reset_spi_sd_observation(&mut self) {
         if let Some(card) = self.hw.borrow_mut().sd.as_deref_mut() { card.reset_observation(); }
@@ -342,12 +312,34 @@ impl BoardModel for Cores3 {
         hw.aw9523.external &= !AW_TF_SW;
     }
     fn spi_transfer_pins(&mut self, host: u8, pins: SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
-        if pins.sclk & (1 << PIN_SPI_SCLK) == 0 { return vec![0xff; rx_len]; }
+        let mut rx = vec![0xff; rx_len];
+        if !matches!(host, 2 | 3) || pins.sclk & (1 << PIN_SPI_SCLK) == 0 { return rx; }
         let has_mosi = pins.mosi & (1 << PIN_SPI_MOSI) != 0;
         let lcd_selected = pins.cs & (1 << PIN_CORES3_LCD_CS) != 0;
-        if lcd_selected && has_mosi { self.spi_transfer(host, tx, 0); }
-        let mut rx = vec![0xff; rx_len];
         let mut hw = self.hw.borrow_mut();
+        if lcd_selected {
+            hw.sync();
+            if !hw.lcd_in_reset {
+                if has_mosi {
+                    self.spi_bytes += tx.len() as u64;
+                    if !hw.panel.dc {
+                        if let Some(&command) = tx.last() { hw.lcd_id_offset = (command == LCD_RDDID).then_some(0); }
+                    }
+                    let before = hw.panel.pixels_written;
+                    for &b in tx { hw.panel.byte(b); }
+                    if hw.panel.pixels_written != before { hw.panel_version += 1; }
+                }
+                if hw.panel.dc && pins.miso == Some(PIN_SPI_MOSI) && rx_len != 0 {
+                    if let Some(offset) = &mut hw.lcd_id_offset {
+                        rx.fill(0);
+                        let rest = &LCD_ID[*offset..];
+                        let n = rest.len().min(rx_len);
+                        rx[..n].copy_from_slice(&rest[..n]);
+                        *offset += n;
+                    }
+                }
+            }
+        }
         let powered = hw.sd_powered();
         if let Some(sd) = &mut hw.sd {
             if pins.cs & (1 << PIN_CORES3_SD_CS) == 0 { sd.deselect(); }
@@ -604,14 +596,20 @@ mod tests {
 
     #[test]
     fn rddid_is_readable_across_spi_phases_until_deselect() {
-        let mut board = Cores3::new();
-        board.gpio_changes(&[(PIN_CORES3_LCD_CS, false), (PIN_CORES3_LCD_DC, false)]);
-        board.spi_transfer(2, &[0x04], 0);
-        board.gpio_changes(&[(PIN_CORES3_LCD_DC, true)]);
-        assert_eq!(board.spi_transfer(3, &[], 4), [0xff; 4]);
-        assert_eq!(board.spi_transfer(2, &[], 1), [0xe3]);
-        assert_eq!(board.spi_transfer(2, &[], 3), [0; 3]);
-        board.gpio_changes(&[(PIN_CORES3_LCD_CS, true), (PIN_CORES3_LCD_CS, false)]);
-        assert_eq!(board.spi_transfer(2, &[], 4), [0xff; 4]);
+        for host in [2, 3] {
+            let mut board = Cores3::new();
+            let write = SpiPins { sclk: 1 << PIN_SPI_SCLK, mosi: 1 << PIN_SPI_MOSI,
+                cs: 1 << PIN_CORES3_LCD_CS, miso: None };
+            let read = SpiPins { mosi: 0, miso: Some(PIN_SPI_MOSI), ..write };
+            board.gpio_changes(&[(PIN_CORES3_LCD_DC, false)]);
+            board.spi_transfer_pins(host, write, &[0x04], 0);
+            board.gpio_changes(&[(PIN_CORES3_LCD_DC, true)]);
+            assert_eq!(board.spi_transfer_pins(host, SpiPins { cs: 0, ..read }, &[], 4), [0xff; 4]);
+            assert_eq!(board.spi_transfer_pins(host, SpiPins { miso: None, ..read }, &[], 4), [0xff; 4]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 1), [0xe3]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 3), [0; 3]);
+            board.gpio_changes(&[(PIN_CORES3_LCD_CS, true)]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 4), [0xff; 4]);
+        }
     }
 }
