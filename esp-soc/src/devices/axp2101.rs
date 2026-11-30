@@ -59,6 +59,7 @@ impl Axp2101 {
     pub fn set_vbus_mv(&mut self, mv: u16) { self.vbus_mv = mv.min(0x3fff); }
     pub fn set_supply_property(&mut self, property: &str, value: &str) -> bool {
         match property {
+            "battery-percent" => match value.parse() { Ok(v @ 0..=100) => self.percent = v, _ => return false },
             "charging" => match value.parse() { Ok(value) => self.charging = value, Err(_) => return false },
             "vbat-mv" | "vin-mv" => {
                 let Ok(value @ 0..=16383) = value.parse::<u16>() else { return false };
@@ -69,10 +70,10 @@ impl Axp2101 {
         true
     }
 
-    pub fn supply_state(&self) -> [(&'static str, crate::json::Json); 3] {
+    pub fn supply_state(&self) -> [(&'static str, crate::json::Json); 4] {
         use crate::json::Json;
         [("vbat-mv", Json::Int(self.battery_mv.into())), ("vin-mv", Json::Int(self.vbus_mv.into())),
-         ("charging", Json::Bool(self.charging))]
+         ("charging", Json::Bool(self.charging)), ("battery-percent", Json::Int(self.percent.into()))]
     }
     pub fn powered(&self) -> bool { self.powered }
     /// A register as the guest last wrote or the model set it (rail enables, voltages).
