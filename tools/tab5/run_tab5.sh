@@ -16,4 +16,4 @@ for arg in "$@"; do
   if [[ "$arg" == --coproc ]]; then timeout_args=(); fi
 done
 "$bin" --board "$board" --boot rom --rom "$rom/esp32p4_rev0_rom.elf" --flash-image "$firmware" \
-  --max-seconds "$seconds" "${timeout_args[@]}" --console both --no-dump --tft-png "$out/frame.png" "$@" > "$out/console.log" 2> "$out/model.log"
+  --max-seconds "$seconds" ${timeout_args[@]+"${timeout_args[@]}"} --console both --no-dump --tft-png "$out/frame.png" "$@" > "$out/console.log" 2> "$out/model.log"
