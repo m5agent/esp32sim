@@ -21,7 +21,8 @@ pub struct PcmSource {
     tone: Option<(f64, f64, f64)>,
     clip: Option<Box<Clip>>,
 }
-/// A whole recording played once at its own rate (`play`), then silence.
+/// A whole recording played once at its own rate, then silence. A four-lane
+/// source uses ES7210 wire order ADC1, ADC3, ADC2, ADC4. Stereo keeps ADC1/2.
 struct Clip { frames: Vec<[i16; 4]>, rate: u32, pos: f64 }
 impl Default for PcmSource {
     fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None } }
@@ -60,7 +61,7 @@ impl PcmSource {
     /// the receiver takes, then silence. Resampled to the firmware's RX rate by zero-order hold
     /// (nearest earlier sample, no filter). Not bounded by the push queue limit.
     pub fn play(&mut self, frames: Vec<[i16; 2]>, rate: u32) -> Result<(), &'static str> {
-        self.play_four(frames.into_iter().map(|[left, right]| [left, right, 0, 0]).collect(), rate)
+        self.play_four(frames.into_iter().map(|[left, right]| [left, 0, right, 0]).collect(), rate)
     }
     pub fn play_four(&mut self, frames: Vec<[i16; 4]>, rate: u32) -> Result<(), &'static str> {
         if self.pins.is_some() { return Err("play is only available on per-controller input; push frames to a routed source"); }
@@ -72,7 +73,7 @@ impl PcmSource {
     }
     pub fn clear(&mut self) { self.queue.frames.clear(); self.tone = None; self.clip = None; }
     pub(super) fn next(&mut self, rate: u32) -> [i16; 2] {
-        let [left, right, _, _] = self.next_four(rate);
+        let [left, _, right, _] = self.next_four(rate);
         [left, right]
     }
     pub(super) fn next_four(&mut self, rate: u32) -> [i16; 4] {
@@ -84,11 +85,11 @@ impl PcmSource {
         if let Some((hz, amplitude, phase)) = &mut self.tone {
             let sample = (phase.sin() * *amplitude * 32767.0).round() as i16;
             *phase = (*phase + std::f64::consts::TAU * *hz / rate as f64) % std::f64::consts::TAU;
-            [sample, sample, 0, 0]
+            [sample, 0, sample, 0]
         } else {
             self.queue.advance(1, u64::from(self.queue.rate));
             let [left, right] = self.queue.current;
-            [left, right, 0, 0]
+            [left, 0, right, 0]
         }
     }
     fn sample(&self, cycles: u64, cpu_hz: u64) -> [i16; 2] { self.queue.sample(cycles, cpu_hz) }
@@ -98,7 +99,7 @@ impl PcmSource {
 /// A RIFF/WAVE file's PCM16 frames (mono duplicated into both lanes) and its sample rate.
 /// Accepts WAVE_FORMAT_PCM or WAVE_FORMAT_EXTENSIBLE, 16-bit, one or two channels.
 pub fn parse_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 2]>), String> {
-    parse_pcm16(bytes, false, |[left, right, _, _]| [left, right])
+    parse_pcm16(bytes, false, |[left, _, right, _]| [left, right])
 }
 
 /// Parse the four wire slots of a 16-bit TDM recording, or legacy mono/stereo PCM.
@@ -130,7 +131,10 @@ fn parse_pcm16<T>(bytes: &[u8], tdm: bool, pack: impl Fn([i16; 4]) -> T) -> Resu
                 for (sample, word) in frame.iter_mut().zip(f.as_chunks::<2>().0) {
                     *sample = i16::from_le_bytes(*word);
                 }
-                if channels == 1 { frame[1] = frame[0]; }
+                if channels <= 2 {
+                    frame[2] = if channels == 1 { frame[0] } else { frame[1] };
+                    frame[1] = 0;
+                }
                 pack(frame)
             }).collect();
             return Ok((rate, frames));
@@ -219,6 +223,14 @@ mod tests {
         v
     }
     #[test]
+    fn standard_i2s_reads_adc_1_and_2_from_a_tdm_source() {
+        let mut source = PcmSource::default();
+        source.play_four(vec![[11, 33, 22, 44]; 2], 48000).unwrap();
+        assert_eq!(source.next(48000), [11, 22]);
+        assert_eq!(source.next_four(48000), [11, 33, 22, 44]);
+    }
+
+    #[test]
     fn wav_parsing_accepts_pcm16_mono_and_stereo_only() {
         let pcm = [1u8, 0, 2, 0, 0xff, 0xff, 4, 0];
         assert_eq!(parse_wav(&wav(1, 1, 16, 16000, &pcm)), Ok((16000, vec![[1, 1], [2, 2], [-1, -1], [4, 4]])));
@@ -228,6 +240,8 @@ mod tests {
         assert!(parse_wav(&wav(1, 3, 16, 16000, &pcm)).unwrap_err().contains("mono or stereo"));
         assert!(parse_wav(b"RIFX....WAVE").is_err());
         assert_eq!(parse_tdm_wav(&wav(1, 4, 16, 48000, &pcm)), Ok((48000, vec![[1, 2, -1, 4]])));
+        assert_eq!(parse_tdm_wav(&wav(1, 2, 16, 48000, &pcm)),
+                   Ok((48000, vec![[1, 0, 2, 0], [-1, 0, 4, 0]])));
         assert!(parse_wav(&wav(1, 4, 16, 48000, &pcm)).is_err());
         assert_eq!(parse_wav(&wav(1, 1, 16, 16000, &pcm)[..48]).unwrap_err(), "no data chunk");
     }
