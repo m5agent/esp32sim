@@ -53,7 +53,7 @@ enum Radio {
 }
 
 #[derive(Default)]
-struct WebRadioPeer {
+pub(super) struct WebRadioPeer {
     epoch: u64,
     frame_hex: String,
 }
@@ -64,11 +64,20 @@ impl WebRadioPeer {
         self.frame_hex.clear();
     }
 
-    fn capture(&mut self, kind: u8, channel: [u8; 10], payload: &[u8]) {
+    pub fn capture(&mut self, kind: u8, channel: [u8; 10], payload: &[u8]) {
         self.frame_hex.clear();
         for byte in std::iter::once(kind).chain(channel).chain(payload.iter().copied()) {
             write!(&mut self.frame_hex, "{byte:02x}").expect("formatting into a string");
         }
+    }
+
+    pub fn state(&self, sequence: u64, armed: bool) -> Json {
+        Json::object([
+            ("epoch", Json::counter(self.epoch)),
+            ("armed", Json::Bool(armed)),
+            ("sequence", Json::counter(sequence)),
+            ("frameHex", Json::Str(self.frame_hex.clone())),
+        ])
     }
 }
 
@@ -279,12 +288,7 @@ impl Cap {
             Radio::LoRa1276(radio) => radio.receiver_armed(),
             Radio::SubGhz(radio) => radio.receiver_armed(),
         };
-        Some(Json::object([
-            ("epoch", Json::counter(peer.epoch)),
-            ("armed", Json::Bool(armed)),
-            ("sequence", Json::counter(self.tx)),
-            ("frameHex", Json::Str(peer.frame_hex.clone())),
-        ]))
+        Some(peer.state(self.tx, armed))
     }
 
     fn receive_web_frame(&mut self, hex: &str) -> bool {

@@ -25,6 +25,7 @@ pub mod cores3;
 mod cores3_audio_module;
 mod cores3_dual_kmeter;
 mod cores3_dof;
+mod cores3_e220;
 mod cores3_env;
 mod cores3_faces;
 mod cores3_8servos;
@@ -124,6 +125,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+pps-module" => Some(Box::new(Cores3::new().with_instrument(cores3_instruments::Kind::Pps))),
         "m5stack-cores3+rs232-module" => Some(Box::new(Cores3::new().with_rs232())),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
+        "m5stack-cores3+e220-433" => Some(Box::new(Cores3::new().with_e220())),
         "m5stack-cores3+dof6" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Six))),
         "m5stack-cores3+dof9" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Nine))),
         "m5stack-cores3+dof10" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Ten))),
