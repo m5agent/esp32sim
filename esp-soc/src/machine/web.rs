@@ -225,6 +225,11 @@ impl<S: Soc> Machine<S> {
                     let ok = field("action").is_some_and(|action| self.bus.board_command("rtu-peer", &[&action]));
                     w.send_text(&format!(r#"{{"t":"rtu-peer","ok":{ok}}}"#));
                 }
+                "cap-gps" => {
+                    let ok = field("sentence").is_some_and(|sentence| sentence.bytes().all(|b| b.is_ascii_graphic()) &&
+                        self.bus.board_ref().accepts_command("cap-gps") && self.bus.board_command("cap-gps", &[&sentence]));
+                    w.send_text(&format!(r#"{{"t":"cap-gps","ok":{ok}}}"#));
+                }
                 "cap-radio-state" if self.bus.board_ref().accepts_command("cap-radio-state") => {
                     if let Some((_, state)) = self.bus.board_ref().service_state().into_iter()
                         .find(|(name, _)| *name == "cap-radio") {
