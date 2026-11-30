@@ -352,8 +352,10 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     if o.pcap.is_some() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--pcap requires --wifi or --wifi-sta"); }
     if let Some(spec) = &o.wifi_sta {
         if let Err(e) = esp_soc::wifi::sta::StaConfig::parse(spec) { usage_error(&format!("--wifi-sta: {e}")); }
-        if !o.wifi.is_empty() { usage_error("--wifi-sta and --wifi together (a virtual access point and a virtual station at once) are not modelled yet"); }
-        if o.net_given { usage_error("--net configures the network behind --wifi's access point; with --wifi-sta the network is the guest's own"); }
+        if !o.wifi.is_empty() && o.fixture_fd.is_none() {
+            usage_error("--wifi-sta with --wifi requires the isolated fixture socket");
+        }
+        if o.net_given && o.wifi.is_empty() { usage_error("--net configures the network behind --wifi's access point; with --wifi-sta the network is the guest's own"); }
         if matches!(o.chip.as_str(), "p4" | "esp32p4") && o.coproc.is_none() { usage_error("--wifi-sta: the P4 needs a WiFi co-processor (--coproc)"); }
     }
     if !o.hostfwd.is_empty() && !matches!(o.net.split(',').next(), Some("nat" | "user")) { usage_error("--hostfwd requires --net nat"); }
@@ -739,8 +741,12 @@ fn attach_fixture_link<S: Soc>(m: &mut Machine<S>, o: &Opts) {
         let link = esp_soc::fixture_link::FixtureLink::new(stream)
             .unwrap_or_else(|e| usage_error(&format!("--wifi-fixture-fd: {e}")));
         m.bus.set_ethernet_relay(true).unwrap_or_else(|e| usage_error(&e));
-        m.bus.wifi_link_mut().and_then(|link| link.ap_mut())
-            .unwrap_or_else(|| usage_error("fixture link requires a modeled AP")).fixture = true;
+        let air = m.bus.wifi_link_mut().unwrap_or_else(|| usage_error("fixture link requires modeled Wi-Fi"));
+        air.ap_mut().unwrap_or_else(|| usage_error("fixture link requires a modeled AP")).fixture = true;
+        if let Some(spec) = &o.wifi_sta {
+            let cfg = esp_soc::wifi::sta::StaConfig::parse(spec).unwrap_or_else(|e| usage_error(&e));
+            air.attach_fixture_station(cfg).unwrap_or_else(|e| usage_error(&e));
+        }
         m.host.fixture_link = Some(link);
     }
     #[cfg(not(unix))]
@@ -753,6 +759,7 @@ fn attach_fixture_link<S: Soc>(m: &mut Machine<S>, o: &Opts) {
 /// `--wifi-sta SPEC`: the virtual station that joins the guest's own access point, on any chip
 /// whose WiFi MAC model takes one (`SocBus::attach_wifi_station`).
 fn attach_wifi_station<B: SocBus>(bus: &mut B, o: &Opts) {
+    if !o.wifi.is_empty() { return; } // the private dual-role fixture is attached later
     let Some(spec) = &o.wifi_sta else { return };
     let cfg = esp_soc::wifi::sta::StaConfig::parse(spec).unwrap_or_else(|e| usage_error(&format!("--wifi-sta: {e}")));
     let line = format!("[emu] virtual station {} for '{}' ({}): it joins the guest's own access point", esp_soc::wifi::mac_str(&cfg.mac), cfg.ssid, if cfg.psk.is_some() { "WPA2-PSK" } else { "open" });

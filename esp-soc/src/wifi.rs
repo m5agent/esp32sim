@@ -668,6 +668,19 @@ impl StationLink {
         *self = StationLink { relay: self.relay, tap: self.tap.take(), sta: Some(station), air: true, ..Default::default() };
         Ok(())
     }
+    /// Attach a client to the guest AP while keeping the restricted uplink AP.
+    /// Only an Ethernet relay with the isolated AP fixture enabled can do both.
+    pub fn attach_fixture_station(&mut self, config: sta::StaConfig) -> Result<(), String> {
+        if self.sta.is_some() || !self.relay || self.aps.len() != 1 || !self.aps[0].fixture
+            || self.net.as_ref().is_some_and(|net| net.nat.is_some()) {
+            return Err("a provisioning station requires a restricted fixture relay".into());
+        }
+        let mut station = sta::VirtualSta::new(config, false);
+        station.set_host(false);
+        self.sta = Some(station);
+        Ok(())
+    }
+
     /// The virtual station of `attach_station`, if there is one.
     pub fn station(&self) -> Option<&sta::VirtualSta> { self.sta.as_ref() }
     /// Something on the air for the chip's MAC to hear: an access point, or a virtual station.
@@ -745,7 +758,9 @@ impl StationLink {
     /// The channel and signal a frame from the air arrives with (`VirtualAp::rx_meta`): a further
     /// access point's channel for a frame from its BSSID, otherwise as the first one says.
     pub fn rx_meta(&self, frame: &[u8]) -> (u8, i8) {
-        if let Some(s) = &self.sta { return (s.channel(), -40); }
+        if let Some(s) = &self.sta {
+            if self.aps.is_empty() || frame.get(10..16) == Some(&s.cfg.mac[..]) { return (s.channel(), -40); }
+        }
         if frame.len() >= 16 {
             if let Some(a) = self.aps.iter().skip(1).find(|a| frame[10..16] == a.cfg.bssid) { return (a.cfg.channel, -40); }
         }
@@ -785,18 +800,22 @@ impl StationLink {
     pub fn station_tx(&mut self, frame: &[u8], now_us: u64) {
         self.tx_frames += 1;
         if self.radio_disabled { return; }
-        if self.sta.is_some() {
-            let Some(eth) = self.sta.as_mut().and_then(|s| s.on_ap_tx(frame, now_us)) else { return };
-            if self.link_disabled { return; }
-            if !self.relay {
-                self.capture_whole(crate::netcap::Dir::FromStation, now_us, &eth);
-                let sent = self.sta.as_mut().map_or(Vec::new(), |s| { s.host_rx(&eth, now_us); s.take_sent() });
-                for (at, e) in sent { self.capture(crate::netcap::Dir::ToStation, at, &e); }
-            } else if eth.len() <= RELAY_FRAME_MAX && self.eth_tx.len() < RELAY_QUEUE {
-                self.capture_whole(crate::netcap::Dir::FromStation, now_us, &eth);
-                self.eth_tx.push(eth);
-            } else { self.tx_dropped += 1; }
-            return;
+        if let Some(station) = &mut self.sta {
+            let from_guest_ap = self.aps.is_empty() || frame.get(10..16) == Some(&station.bssid()[..])
+                || frame.get(4..10) == Some(&station.cfg.mac[..]) || is_beacon(frame);
+            if from_guest_ap {
+                let Some(eth) = station.on_ap_tx(frame, now_us) else { return };
+                if self.link_disabled { return; }
+                if !self.relay {
+                    self.capture_whole(crate::netcap::Dir::FromStation, now_us, &eth);
+                    let sent = self.sta.as_mut().map_or(Vec::new(), |s| { s.host_rx(&eth, now_us); s.take_sent() });
+                    for (at, e) in sent { self.capture(crate::netcap::Dir::ToStation, at, &e); }
+                } else if eth.len() <= RELAY_FRAME_MAX && self.eth_tx.len() < RELAY_QUEUE {
+                    self.capture_whole(crate::netcap::Dir::FromStation, now_us, &eth);
+                    self.eth_tx.push(eth);
+                } else { self.tx_dropped += 1; }
+                return;
+            }
         }
         let Some(mut eth) = self.route_station_tx(frame, now_us).and_then(|data| data_to_eth(&data)) else { return };
         if self.link_disabled { return; }
@@ -851,8 +870,8 @@ impl StationLink {
     /// every scheduling round while WiFi is on, before it reads the ring.
     #[inline]
     pub fn nothing_due(&self, now_us: u64) -> bool {
-        if let Some(s) = &self.sta { return self.in_rx_gap(now_us) || (s.idle_at(now_us) && self.eth_rx.is_empty()); }
-        self.in_rx_gap(now_us) || self.aps.is_empty() || (self.aps.iter().all(|ap| ap.idle_at(now_us)) && self.eth_rx.is_empty())
+        self.in_rx_gap(now_us) || (self.sta.as_ref().is_none_or(|s| s.idle_at(now_us))
+            && self.aps.iter().all(|ap| ap.idle_at(now_us)) && self.eth_rx.is_empty())
     }
 
     /// The next frame for the station's receive ring, if one is due: the access point's beacons
@@ -873,7 +892,8 @@ impl StationLink {
             let mut due = self.sta.as_mut().map_or(Vec::new(), |s| s.step(now_us));
             let sent = self.sta.as_mut().map_or(Vec::new(), |s| s.take_sent());
             for (at, e) in sent { self.capture(crate::netcap::Dir::ToStation, at, &e); }
-            if due.is_empty() && !self.eth_rx.is_empty() {
+            let to_guest_ap = self.eth_rx.first().is_some_and(|frame| self.is_fixture_portal_frame(frame));
+            if due.is_empty() && to_guest_ap {
                 let e = self.eth_rx.remove(0);
                 if self.sta.as_mut().is_some_and(|s| s.data_to_ds(&e, now_us)) {
                     self.capture(crate::netcap::Dir::ToStation, now_us, &e);
@@ -883,20 +903,22 @@ impl StationLink {
                     self.relay_lost += 1;
                 }
             }
-            let s = self.sta.as_mut()?;
-            if due.is_empty() { return None; }
-            due.sort_by_key(|a| a.at_us);
-            let first = due.remove(0);
-            s.queue.extend(due);
-            self.last_rx_us = now_us;
-            return Some(first.frame);
+            if !due.is_empty() {
+                due.sort_by_key(|a| a.at_us);
+                let first = due.remove(0);
+                self.sta.as_mut()?.queue.extend(due);
+                self.last_rx_us = now_us;
+                return Some(first.frame);
+            }
         }
         if self.aps.is_empty() { return None; }
         // each frame with the access point it came from, so what is not delivered goes back there
         let mut due: Vec<(usize, AirFrame)> = Vec::new();
         for (i, ap) in self.aps.iter_mut().enumerate() { due.extend(ap.step(now_us).into_iter().map(|a| (i, a))); }
         let eth_in = if self.relay {
-            if due.is_empty() && !self.eth_rx.is_empty() { vec![self.eth_rx.remove(0)] } else { Vec::new() }
+            if due.is_empty() && self.eth_rx.first().is_some_and(|frame| !self.is_fixture_portal_frame(frame)) {
+                vec![self.eth_rx.remove(0)]
+            } else { Vec::new() }
         } else { std::mem::take(&mut self.eth_rx) };
         // the network is behind whichever access point the station is associated with
         let cur = self.current().unwrap_or(0);
@@ -948,11 +970,19 @@ impl StationLink {
         if self.relay { std::mem::take(&mut self.eth_tx) } else { Vec::new() }
     }
 
+    // In a dual-role fixture, the client uses its virtual station MAC for
+    // the portal. Frames from the fixture gateway belong to the uplink AP.
+    fn is_fixture_portal_frame(&self, frame: &[u8]) -> bool {
+        self.sta.as_ref().is_some_and(|s| self.aps.is_empty() || frame.get(6..12) == Some(&s.cfg.mac[..]))
+    }
+
     /// A frame from the host for the station, in relay mode.
     pub fn receive_relay_frame(&mut self, frame: &[u8]) -> Result<(), String> {
         if self.link_disabled || self.radio_disabled { return Err("the virtual link is down".into()); }
         if !self.relay || (self.aps.is_empty() && self.sta.is_none()) { return Err("Ethernet relay requires relay mode and a virtual AP or station".into()); }
-        if self.sta.as_ref().is_some_and(|s| s.state != sta::StaLink::Joined) { return Err("the virtual station has not joined the guest's access point yet".into()); }
+        if self.is_fixture_portal_frame(frame) && self.sta.as_ref().is_some_and(|s| s.state != sta::StaLink::Joined) {
+            return Err("the virtual station has not joined the guest's access point yet".into());
+        }
         if !(14..=RELAY_FRAME_MAX).contains(&frame.len()) { return Err(format!("Ethernet frame must be 14..={RELAY_FRAME_MAX} bytes without FCS")); }
         if self.eth_rx.len() >= RELAY_QUEUE { return Err("Ethernet receive queue full".into()); }
         self.eth_rx.push(frame.to_vec());
