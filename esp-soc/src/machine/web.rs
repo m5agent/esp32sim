@@ -156,6 +156,19 @@ impl<S: Soc> Machine<S> {
             let field = |key: &str| message.get(key).and_then(Json::scalar_text);
             let t = field("t").unwrap_or_default();
             match t.as_str() {
+                "module-llm" if self.bus.board_ref().accepts_command("module-llm") => {
+                    let action = field("action").unwrap_or_default();
+                    let fixture = field("fixture").unwrap_or_default();
+                    let args: &[_] = if action == "utterance" { &[&action[..], &fixture[..]] } else { &[&action[..]] };
+                    let ok = self.bus.board_command("module-llm", args);
+                    w.send_text(&format!(r#"{{"t":"module-llm","ok":{ok}}}"#));
+                }
+                "ir-envelope" if self.bus.board_ref().name() == "m5stack-cardputer-adv" => {
+                    self.bus.flush_ticks();
+                    if let Some((_, capture)) = self.bus.board_ref().service_state().into_iter().find(|(key, _)| *key == "ir-envelope") {
+                        w.send_text(&format!(r#"{{"t":"ir-envelope","value":{}}}"#, capture.encode()));
+                    }
+                }
                 "service" if w.service => {
                     if !self.service_state_command(&w, &field) {
                         self.service_command(&w, &field);
@@ -309,7 +322,7 @@ impl<S: Soc> Machine<S> {
                 } else { false }
             }
             ("usb-report", bytes) if matches!(bytes.len(), 3 | 8) => self.bus.board_command(&op, &args),
-            ("pwrkey" | "battery" | "imu" | "als" | "key" | "key-edge" |
+            ("pwrkey" | "battery" | "imu" | "als" | "key" | "key-edge" | "module-llm" |
              "contact" | "usb-hid" | "usb-unplug", _) => self.bus.board_command(&op, &args),
             _ => false,
         };
