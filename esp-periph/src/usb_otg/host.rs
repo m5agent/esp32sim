@@ -213,7 +213,7 @@ pub(super) struct UsbDevice {
     report: Option<Vec<u8>>,
 }
 impl UsbDevice {
-    pub(super) fn boot_hid(mouse: bool) -> Self { Self { mouse, full_speed: true, ..Self::default() } }
+    pub(super) fn boot_mouse() -> Self { Self { mouse: true, full_speed: true, ..Self::default() } }
     pub(super) fn at_address(&self, address: u8) -> bool { self.address == address }
     pub(super) fn configured(&self) -> bool { self.configuration != 0 }
     pub(super) fn queue_hid_report(&mut self, bytes: &[u8]) -> bool {

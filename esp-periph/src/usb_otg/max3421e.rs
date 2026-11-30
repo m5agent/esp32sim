@@ -42,7 +42,6 @@ const LINE_J: u8 = 0x80;
 pub enum Max3421eFixture {
     Gpio,
     Mouse,
-    Keyboard,
 }
 
 pub struct Max3421e {
@@ -59,6 +58,7 @@ pub struct Max3421e {
     frame_cycles: u64,
     transfer_result: u8,
     receive_toggle: bool,
+    release_pending: bool,
     transfers: u64,
     reports: u64,
     spi_bytes: u64,
@@ -72,7 +72,7 @@ impl Max3421e {
         Self {
             fixture, device: None, regs, command: None, setup: Vec::new(), transmit: Vec::new(),
             receive: VecDeque::new(), gpio_inputs: 0xff, reset_at: None, frame_at: None,
-            frame_cycles: cpu_hz.div_ceil(1000).max(1), transfer_result: 0, receive_toggle: false,
+            frame_cycles: cpu_hz.div_ceil(1000).max(1), transfer_result: 0, receive_toggle: false, release_pending: false,
             transfers: 0, reports: 0, spi_bytes: 0,
         }
     }
@@ -90,6 +90,7 @@ impl Max3421e {
             self.reset_at = None;
             self.regs[HCTL] &= !BUS_RESET;
             self.regs[HIRQ] |= BUS_EVENT;
+            self.release_pending = false;
             if let Some(device) = &mut self.device { device.bus_reset(); }
         }
         if self.frame_at.is_some_and(|at| cycle >= at) {
@@ -103,7 +104,8 @@ impl Max3421e {
             return false;
         }
         if connected != self.device.is_some() {
-            self.device = connected.then(|| UsbDevice::boot_hid(self.fixture == Max3421eFixture::Mouse));
+            self.device = connected.then(UsbDevice::boot_mouse);
+            self.release_pending = false;
             self.regs[HIRQ] |= CONNECT_CHANGE;
             self.receive.clear();
         }
@@ -118,8 +120,11 @@ impl Max3421e {
         true
     }
 
-    pub fn queue_report(&mut self, bytes: &[u8]) -> bool {
-        self.device.as_mut().is_some_and(|device| device.queue_hid_report(bytes))
+    pub fn click_mouse(&mut self, button: u8, dx: i8, dy: i8) -> bool {
+        let accepted = self.device.as_mut().is_some_and(|device|
+            device.queue_hid_report(&[button, dx as u8, dy as u8, 0]));
+        self.release_pending |= accepted;
+        accepted
     }
 
     pub fn gpio_outputs(&self) -> u8 {
@@ -187,6 +192,7 @@ impl Max3421e {
                     self.setup.clear();
                     self.transmit.clear();
                     self.receive.clear();
+                    self.release_pending = false;
                     if let Some(device) = &mut self.device { device.bus_reset(); }
                 } else {
                     self.regs[USBIRQ] |= OSCILLATOR_READY;
@@ -234,7 +240,10 @@ impl Max3421e {
                 self.receive = packet.into();
                 self.regs[HIRQ] |= RECEIVE_DATA;
                 self.receive_toggle = !self.receive_toggle;
-                if ep == 1 { self.reports = self.reports.saturating_add(1); }
+                if ep == 1 {
+                    self.reports = self.reports.saturating_add(1);
+                    if std::mem::take(&mut self.release_pending) { device.queue_hid_report(&[0; 4]); }
+                }
             }),
             _ => return RESULT_STALL,
         };
@@ -288,7 +297,7 @@ mod tests {
         write(&mut chip, HIEN, &[CONNECT_CHANGE | TRANSFER_DONE]);
         write(&mut chip, HXFR, &[1]);
         assert_eq!(read(&mut chip, HRSL, 1), [RESULT_TIMEOUT]);
-        assert!(!chip.queue_report(&[1, 0xf7, 5, 0]));
+        assert!(!chip.click_mouse(1, -9, 5));
         write(&mut chip, HIRQ, &[TRANSFER_DONE]);
         assert!(chip.set_connected(true));
         assert!(chip.irq_low());
@@ -310,11 +319,15 @@ mod tests {
         write(&mut chip, HXFR, &[1]);
         assert_eq!(read(&mut chip, HRSL, 1)[0] & 0x0f, RESULT_NAK);
         let movement = [1, 0xf7, 5, 0];
-        assert!(chip.queue_report(&movement));
+        assert!(chip.click_mouse(1, -9, 5));
         write(&mut chip, HXFR, &[1]);
         assert_eq!(read(&mut chip, RCVBC, 1), [4]);
         assert_eq!(read(&mut chip, RCVFIFO, 4), movement);
-        assert_eq!(chip.observed_reports(), 1);
+        write(&mut chip, HIRQ, &[RECEIVE_DATA]);
+        write(&mut chip, HXFR, &[1]);
+        assert_eq!(read(&mut chip, RCVBC, 1), [4]);
+        assert_eq!(read(&mut chip, RCVFIFO, 4), [0; 4]);
+        assert_eq!(chip.observed_reports(), 2);
         assert!(chip.set_connected(false));
         assert!(!chip.configured());
     }

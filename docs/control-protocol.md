@@ -347,3 +347,20 @@ LoRa868 V1.2 uses CS1, reset on GPIO5, BUSY on GPIO2 and DIO1 on GPIO10.
 wires its G2, G3 and G5 outputs to SX1262 reset, RF switch and power.
 SX1262 uses CS0, BUSY on GPIO2 and DIO1 on GPIO14.
 The peer checks the channel and receiver state before accepting a frame.
+
+### CoreS3 USB Module
+
+`m5stack-cores3+usb-module-gpio` and `m5stack-cores3+usb-module-mouse` attach a
+MAX3421E to M-Bus SPI with GPIO1 chip select and GPIO10 interrupt. The base
+CoreS3 profile has no module. The virtual mouse starts disconnected.
+
+Browser message `{"t":"usb-module-input","action":"gpio","value":21}` sets
+the module's eight GPIO input bits (0–255) in the GPIO profile. The mouse
+profile accepts `attach`, `detach`, and `mouse` with `value:"left"` or
+`"right"`. A mouse click supplies movement and a press/release pair through
+the guest's USB interrupt endpoint after enumeration. The command returns
+`ok:false` for unsupported inputs or a busy or unconfigured endpoint.
+
+Query `unit-example-state` using the profile name after `+` to observe
+connection, configuration, GPIO input/output bitmaps, SPI bytes, USB
+transfers and consumed HID reports. State belongs to the selected session.

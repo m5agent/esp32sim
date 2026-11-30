@@ -56,10 +56,8 @@ impl UsbModule {
             ["attach"] => self.chip.set_connected(true),
             ["detach"] => self.chip.set_connected(false),
             ["gpio", bits] => bits.parse().is_ok_and(|value| self.chip.set_gpio_inputs(value)),
-            ["mouse", "left"] if self.fixture == Max3421eFixture::Mouse => self.chip.queue_report(&[1, 0xf7, 5, 0]),
-            ["mouse", "right"] if self.fixture == Max3421eFixture::Mouse => self.chip.queue_report(&[2, 12, 0xfa, 0]),
-            ["keyboard", "shift-a"] if self.fixture == Max3421eFixture::Keyboard => self.chip.queue_report(&[2, 0, 4, 0, 0, 0, 0, 0]),
-            ["keyboard", "release"] if self.fixture == Max3421eFixture::Keyboard => self.chip.queue_report(&[0; 8]),
+            ["mouse", "left"] => self.chip.click_mouse(1, -9, 5),
+            ["mouse", "right"] => self.chip.click_mouse(2, 12, -6),
             _ => false,
         }
     }
@@ -68,7 +66,6 @@ impl UsbModule {
         match self.fixture {
             Max3421eFixture::Gpio => "usb-module-gpio",
             Max3421eFixture::Mouse => "usb-module-mouse",
-            Max3421eFixture::Keyboard => "usb-module-keyboard",
         }
     }
 
