@@ -180,6 +180,7 @@ pub struct Opts {
     /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
     pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
     pub service_fd: Option<i32>,
+    pub fixture_fd: Option<i32>,
     pub service_stereo: bool,
     pub service_flash_out: Option<std::path::PathBuf>,
     pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
@@ -279,6 +280,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--console-prefix" => o.console_prefix = true,
             "--realtime" => o.realtime = true,
             "--service-flash-out" => o.service_flash_out = Some(next().into()),
+            "--wifi-fixture-fd" => o.fixture_fd = Some(next().parse().unwrap_or_else(|_| usage_error("--wifi-fixture-fd expects a descriptor"))),
             "--service-fd" => o.service_fd = Some(next().parse().expect("service socket descriptor")),
             "--service-stereo" => o.service_stereo = true,
             "--web" => o.web_port = Some(next().parse().expect("port")),
@@ -339,6 +341,13 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         usage_error("--grove tmp105 requires a classic ESP32 Atom Echo or Basic v2.7");
     }
     if o.sd_ejected && o.sd.is_none() { usage_error("--sd-ejected requires --sd or --sd-rw"); }
+    if let Some(fd) = o.fixture_fd {
+        if fd < 3 || o.service_fd.is_none() || o.service_fd == Some(fd) || o.wifi.len() != 1
+            || o.net != "restricted" || !o.hostfwd.is_empty() || o.coproc.is_some()
+        {
+            usage_error("--wifi-fixture-fd requires a separate service descriptor, one --wifi AP and --net restricted");
+        }
+    }
     if !o.hostfwd.is_empty() && o.wifi.is_empty() { usage_error("--hostfwd requires --wifi"); }
     if o.pcap.is_some() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--pcap requires --wifi or --wifi-sta"); }
     if let Some(spec) = &o.wifi_sta {
@@ -718,6 +727,27 @@ fn attach_wifi<B: SocBus>(bus: &mut B, o: &Opts, net_log: bool) {
         if let Some(link) = bus.wifi_link_mut() { link.enable_diagnostics(); }
     }
     for cfg in cfgs { bus.add_wifi_ap(cfg).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) }); }
+}
+
+fn attach_fixture_link<S: Soc>(m: &mut Machine<S>, o: &Opts) {
+    let Some(fd) = o.fixture_fd else { return };
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the service passes a dedicated, inherited Unix stream descriptor.
+        let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        let link = esp_soc::fixture_link::FixtureLink::new(stream)
+            .unwrap_or_else(|e| usage_error(&format!("--wifi-fixture-fd: {e}")));
+        m.bus.set_ethernet_relay(true).unwrap_or_else(|e| usage_error(&e));
+        m.bus.wifi_link_mut().and_then(|link| link.ap_mut())
+            .unwrap_or_else(|| usage_error("fixture link requires a modeled AP")).fixture = true;
+        m.host.fixture_link = Some(link);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (m, fd);
+        usage_error("--wifi-fixture-fd requires Unix sockets");
+    }
 }
 
 /// `--wifi-sta SPEC`: the virtual station that joins the guest's own access point, on any chip
@@ -1178,7 +1208,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         eprintln!("[emu] board UI: http://127.0.0.1:{}/  (serving {})", port, dir);
         m.web = Some(w); m.rt.enabled = true;
     }
-    if o.coproc.is_none() { attach_net_tap(m, o); }
+    if o.coproc.is_none() { attach_net_tap(m, o); attach_fixture_link(m, o); }
     if let Some(path) = &o.cam_stream {
         let (width, height) = camera::size(o.cam_size.as_deref().unwrap()).unwrap();
         let input = std::sync::Arc::new(std::sync::Mutex::new(None));

@@ -61,6 +61,8 @@ pub struct HostIo {
     pub uart_tcp: Vec<crate::uart_tcp::UartTcp>,
     /// The service-owned destination for a coherent Flash snapshot.
     pub service_flash_out: Option<std::path::PathBuf>,
+    #[cfg(unix)]
+    pub fixture_link: Option<crate::fixture_link::FixtureLink>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1188,11 +1190,23 @@ impl<S: Soc> Machine<S> {
         if self.bus.cycles().wrapping_sub(self.ws.last_push_cycles) >= self.ws.push_interval { self.ws.last_push_cycles = self.bus.cycles(); self.web_push(); self.web_poll_input(); }
     }
 
+    #[cfg(unix)]
+    fn poll_fixture_link(&mut self) {
+        if let Some(link) = &mut self.host.fixture_link {
+            if let Err(error) = link.poll(&mut self.bus) {
+                eprintln!("[wifi-fixture] transport-closed: {}", error.kind());
+                self.host.fixture_link = None;
+            }
+        }
+    }
+
     /// EX168 s4: the real-time pacing clock, out of line.
     #[cold]
     #[inline(never)]
     fn rt_pace(&mut self) {
         self.poll_camera_input();
+        #[cfg(unix)]
+        self.poll_fixture_link();
         if !self.host.uart_tcp.is_empty() { self.poll_uart_tcp(); }
         {
             self.rt.last_check = self.bus.cycles();

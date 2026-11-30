@@ -219,6 +219,7 @@ pub struct VirtualAp {
     pub seq: u16,
     pub queue: Vec<AirFrame>,
     pub log: bool,
+    pub fixture: bool,           // enforce fixture authentication and report AP observations
     pub stats: (u64, u64, u64),   // beacons, probe responses, data frames from the station
     pub pn: u64,                  // CCMP packet number for frames we send
     /// The networks around, beacon-only and not joinable (`set_beacons`).
@@ -236,7 +237,7 @@ impl VirtualAp {
             for i in 0..16 { wpa.gtk[i] = seed[(i + 3) % 20] ^ 0x5a; }
         }
         VirtualAp { cfg, wpa, state: StaState::Idle, sta: [0; 6], aid: 1, next_beacon_us: 100_000, beacon_interval_us: 102_400, seq: 0,
-                    queue: Vec::new(), pn: 0, log, stats: (0, 0, 0), beacons: Vec::new() }
+                    queue: Vec::new(), pn: 0, log, fixture: false, stats: (0, 0, 0), beacons: Vec::new() }
     }
     fn hdr(&mut self, fc: u16, a1: &[u8; 6], a3: &[u8; 6]) -> Vec<u8> {
         let mut f = Vec::with_capacity(128);
@@ -326,6 +327,7 @@ impl VirtualAp {
         let to_us = |a1: &[u8]| a1 == [0xff; 6] || a1 == self.cfg.bssid;
         match (ty, st) {
             (0, 4) => {                                                                      // probe request: for us or wildcard?
+                if self.fixture { eprintln!("[wifi-fixture] scan"); }
                 let ssid_ok = ies(f, 24).iter().any(|(id, d)| *id == 0 && (d.is_empty() || *d == self.cfg.ssid.as_bytes()));
                 if ssid_ok && to_us(&f[4..10]) { let r = self.beacon_like(5, &a2, now_us); self.stats.1 += 1; self.send(now_us + 1500, r); }
                 // the networks around answer a wildcard probe, or one for their SSID, sent to the
@@ -344,6 +346,7 @@ impl VirtualAp {
                 let (alg, seq) = (u16::from_le_bytes([f[24], f[25]]), u16::from_le_bytes([f[26], f[27]]));
                 if self.log { eprintln!("[wifi] station AUTH req alg={} seq={} status={} hex={:02x?}", alg, seq, u16::from_le_bytes([f[28],f[29]]), f); }
                 if alg == 0 && seq == 1 {
+                    if self.fixture { eprintln!("[wifi-fixture] auth"); }
                     self.sta = a2; self.state = StaState::Authenticated;
                     let mut r = self.hdr(11 << 4, &a2, &self.cfg.bssid.clone());
                     r.extend_from_slice(&[0, 0, 2, 0, 0, 0]);                                // open, seq 2, status success
@@ -352,6 +355,7 @@ impl VirtualAp {
             }
             (0, 0) | (0, 2) if to_us(&f[4..10]) && self.state != StaState::Idle => {         // (re)association request
                 self.state = StaState::Associated;
+                if self.fixture { eprintln!("[wifi-fixture] assoc"); }
                 let mut r = self.hdr(1 << 4, &a2, &self.cfg.bssid.clone());
                 r.extend_from_slice(&self.capability().to_le_bytes()); r.extend_from_slice(&[0, 0]); r.extend_from_slice(&(0xc000 | self.aid).to_le_bytes());
                 r.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]); r.extend_from_slice(&[50, 4, 0x30, 0x48, 0x60, 0x6c]);
@@ -381,6 +385,7 @@ impl VirtualAp {
                     self.on_eapol(&f[hdr + 8..], now_us);
                     return None;
                 }
+                if self.fixture && self.cfg.psk.is_some() && self.wpa.state != WpaState::Installed { return None; }
                 self.stats.2 += 1; return Some(f.to_vec());
             }
             _ => {}
@@ -448,6 +453,10 @@ impl VirtualAp {
                 let mut recv = [0u8; 16]; recv.copy_from_slice(&probe[mic_at..mic_at + 16]);
                 for b in probe[mic_at..mic_at + 16].iter_mut() { *b = 0; }
                 let calc = esp_periph::crypto::hmac_sha1(&ptk[0..16], &probe);
+                if self.fixture && calc[..16] != recv {
+                    eprintln!("[wifi-fixture] wpa-rejected");
+                    return;
+                }
                 if self.log {
                     eprintln!("[wifi] WPA2 msg2: PTK derived, station MIC {} (recv {:02x?} calc {:02x?})",
                               if calc[..16] == recv { "VERIFIED" } else { "MISMATCH" }, &recv[..4], &calc[..4]);
@@ -469,6 +478,7 @@ impl VirtualAp {
             self.wpa.state = WpaState::AwaitingMessage4;
         } else if secure && self.wpa.state == WpaState::AwaitingMessage4 {
             self.wpa.state = WpaState::Installed;
+            if self.fixture { eprintln!("[wifi-fixture] wpa-ready"); }
             if self.log { eprintln!("[wifi] WPA2 four-way handshake complete"); }
         }
     }
@@ -788,10 +798,13 @@ impl StationLink {
             } else { self.tx_dropped += 1; }
             return;
         }
-        let Some(eth) = self.route_station_tx(frame, now_us).and_then(|data| data_to_eth(&data)) else { return };
+        let Some(mut eth) = self.route_station_tx(frame, now_us).and_then(|data| data_to_eth(&data)) else { return };
         if self.link_disabled { return; }
         if !self.relay || (eth.len() <= RELAY_FRAME_MAX && self.eth_tx.len() < RELAY_QUEUE) {
             self.capture(crate::netcap::Dir::FromStation, now_us, &eth);
+            if self.relay && self.aps.first().is_some_and(|ap| ap.fixture) {
+                eth.truncate(eth.len().saturating_sub(4));
+            }
             self.eth_tx.push(eth);
         } else { self.tx_dropped += 1; }
     }
