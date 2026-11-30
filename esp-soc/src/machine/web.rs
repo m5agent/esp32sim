@@ -198,6 +198,18 @@ impl<S: Soc> Machine<S> {
                         w.send_text(&format!(r#"{{"t":"ultrasonic-distance","ok":{ok}}}"#));
                     }
                 }
+                "cap-radio-state" if self.bus.board_ref().accepts_command("cap-radio-state") => {
+                    if let Some((_, state)) = self.bus.board_ref().service_state().into_iter()
+                        .find(|(name, _)| *name == "cap-radio") {
+                        w.send_text(&format!(r#"{{"t":"cap-radio-state","value":{}}}"#, state.encode()));
+                    }
+                }
+                "cap-radio-frame" if self.bus.board_ref().accepts_command("cap-radio-frame") => {
+                    if let Some(packet) = field("frameHex") {
+                        let ok = self.bus.board_command("cap-radio-frame", &[&packet]);
+                        w.send_text(&format!(r#"{{"t":"cap-radio-frame","ok":{ok}}}"#));
+                    }
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
                     if let Some(kind @ ("ultrasonic-i2c" | "relay")) = field("unit").as_deref() {
                         let state = self.bus.board_ref().service_state().into_iter()

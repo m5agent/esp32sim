@@ -110,6 +110,13 @@ impl CardputerAdv {
         Ok(self)
     }
 
+    pub(super) fn with_web_cap(mut self, name: &str) -> Result<Self, String> {
+        let mut cap = Box::new(Cap::new(name, None)?);
+        cap.enable_web_peer();
+        self.cap = Some(cap);
+        Ok(self)
+    }
+
     fn gpio_i2c(&mut self, enabled: u64, output: u64) {
         let level = |pin: u8| enabled & (1 << pin) == 0 || output & (1 << pin) != 0;
         let (scl, sda) = (level(SCL), level(SDA));
@@ -269,7 +276,9 @@ impl BoardModel for CardputerAdv {
         [SDA, SCL].into_iter().filter(|&pin| pins & (1 << pin) != 0).chain(self.display.released()).collect()
     }
     fn accepts_command(&self, verb: &str) -> bool {
-        matches!(verb, "key" | "key-edge" | "imu") || (self.cap.is_some() && matches!(verb, "cap-gps" | "cap-tag"))
+        matches!(verb, "key" | "key-edge" | "imu")
+            || self.cap.as_ref().is_some_and(|cap| matches!(verb, "cap-gps" | "cap-tag")
+                || (cap.has_web_peer() && matches!(verb, "cap-radio-state" | "cap-radio-frame")))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
         if verb == "imu" {
@@ -320,7 +329,11 @@ impl BoardModel for CardputerAdv {
     fn display_version(&self) -> u64 { self.display.version() }
     fn gram(&self) -> Option<(Vec<u16>, usize, usize)> { Some((self.display.lcd.gram.clone(), self.display.lcd.cols, self.display.lcd.rows)) }
     fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
-        vec![("ir-envelope", self.ir_envelope.state())]
+        let mut states = vec![("ir-envelope", self.ir_envelope.state())];
+        if let Some(state) = self.cap.as_ref().and_then(|cap| cap.web_state()) {
+            states.push(("cap-radio", state));
+        }
+        states
     }
     fn finish_radio_peer(&mut self) -> std::io::Result<()> {
         self.cap.as_mut().map_or(Ok(()), |cap| cap.finish_radio_peer())

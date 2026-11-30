@@ -1,10 +1,11 @@
 //! Cardputer-ADV EXT bus pinout from UIFlow2 release/2.5.3
 //! m5stack/libs/cap/{lora868,cc1101}.py.
-use std::io;
+use std::{fmt::Write, io};
 
 use esp_soc::devices::radio_peer::{RadioPeer, CC1101, SX1262};
 use esp_soc::board::{BoardEdge, SpiPins};
 use esp_soc::devices::{cc1101::Cc1101, st25r3916::St25r3916, sx1262::Sx1262};
+use esp_soc::json::Json;
 use esp_soc::pins::PinRoutes;
 use esp_soc::uart::UartInput;
 
@@ -31,11 +32,32 @@ enum Radio {
     SubGhz(Cc1101),
 }
 
+#[derive(Default)]
+struct WebRadioPeer {
+    epoch: u64,
+    frame_hex: String,
+}
+
+impl WebRadioPeer {
+    fn reset(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.frame_hex.clear();
+    }
+
+    fn capture(&mut self, kind: u8, channel: [u8; 10], payload: &[u8]) {
+        self.frame_hex.clear();
+        for byte in std::iter::once(kind).chain(channel).chain(payload.iter().copied()) {
+            write!(&mut self.frame_hex, "{byte:02x}").expect("formatting into a string");
+        }
+    }
+}
+
 pub(super) struct Cap {
     name: &'static str,
     radio: Radio,
     nfc: Option<St25r3916>,
     peer: Option<RadioPeer>,
+    web_peer: Option<WebRadioPeer>,
     gps: Option<(u64, std::vec::IntoIter<u8>)>,
     selected: u64,
     powered: bool,
@@ -58,9 +80,11 @@ impl Cap {
         };
         let peer = ports.map(|ports| RadioPeer::connect(ports, US))
             .transpose().map_err(|err| format!("--cap-peer: {err}"))?;
-        Ok(Self { name, radio, nfc, peer, gps: None, selected: 0, powered: false,
+        Ok(Self { name, radio, nfc, peer, web_peer: None, gps: None, selected: 0, powered: false,
                   reset: false, driven: 0, spi_bytes: 0, tx: 0, linked_tx: 0, rx: 0, gps_bytes: 0 })
     }
+    pub fn enable_web_peer(&mut self) { self.web_peer = Some(WebRadioPeer::default()); }
+    pub fn has_web_peer(&self) -> bool { self.web_peer.is_some() }
     pub fn uses_uart(&self) -> bool { matches!(self.radio, Radio::LoRa(_)) }
     fn active(&self) -> bool { if self.uses_uart() { !self.reset } else { self.powered } }
     pub fn gpio(&mut self, now: u64, routes: &PinRoutes<'_>) {
@@ -72,7 +96,10 @@ impl Cap {
         match &mut self.radio {
             Radio::LoRa(radio) => {
                 let reset = reset_or_power == Some(false);
-                if reset != self.reset { radio.reset(now); }
+                if reset != self.reset {
+                    radio.reset(now);
+                    if let Some(peer) = &mut self.web_peer { peer.reset(); }
+                }
                 self.reset = reset;
                 if !reset && deselected & (1 << RADIO_CS) != 0 { radio.deselect(now, US); }
             }
@@ -80,6 +107,7 @@ impl Cap {
                 let power = reset_or_power == Some(true);
                 if power != self.powered {
                     *radio = Cc1101::default();
+                    if let Some(peer) = &mut self.web_peer { peer.reset(); }
                     if let Some(nfc) = &mut self.nfc { nfc.reset(); }
                 }
                 self.powered = power;
@@ -142,8 +170,11 @@ impl Cap {
             Radio::LoRa(radio) => radio.advance(now), Radio::SubGhz(radio) => radio.advance(now),
         };
         self.tx += u64::from(tx.is_some());
-        if self.peer.is_none() { return; }
+        if self.peer.is_none() && self.web_peer.is_none() { return; }
         let (kind, channel) = self.air_channel();
+        if let (Some(peer), Some(payload)) = (&mut self.web_peer, &tx) {
+            peer.capture(kind, channel, payload);
+        }
         let active = self.active();
         let Some(peer) = &mut self.peer else { return; };
         if let Some(payload) = tx {
@@ -156,6 +187,40 @@ impl Cap {
             } { self.rx += 1; }
         }
     }
+    pub fn web_state(&self) -> Option<Json> {
+        let peer = self.web_peer.as_ref()?;
+        let armed = self.active() && match &self.radio {
+            Radio::LoRa(radio) => radio.receiver_armed(),
+            Radio::SubGhz(radio) => radio.receiver_armed(),
+        };
+        Some(Json::object([
+            ("epoch", Json::counter(peer.epoch)),
+            ("armed", Json::Bool(armed)),
+            ("sequence", Json::counter(self.tx)),
+            ("frameHex", Json::Str(peer.frame_hex.clone())),
+        ]))
+    }
+
+    fn receive_web_frame(&mut self, hex: &str) -> bool {
+        const HEADER: usize = 11;
+        if self.web_peer.is_none() || !self.active() || !hex.is_ascii()
+            || !(2 * HEADER..=2 * (HEADER + 255)).contains(&hex.len()) || !hex.len().is_multiple_of(2) {
+            return false;
+        }
+        let bytes: Result<Vec<_>, _> = (0..hex.len()).step_by(2)
+            .map(|offset| u8::from_str_radix(&hex[offset..offset+2], 16)).collect();
+        let Ok(bytes) = bytes else { return false; };
+        let (kind, channel) = self.air_channel();
+        if bytes[0] != kind || bytes[1..HEADER] != channel { return false; }
+        let data = &bytes[HEADER..];
+        let received = match &mut self.radio {
+            Radio::LoRa(radio) => radio.receive(data),
+            Radio::SubGhz(radio) => radio.receive(data),
+        };
+        self.rx += u64::from(received);
+        received
+    }
+
     pub fn finish_radio_peer(&mut self) -> io::Result<()> {
         self.peer.as_mut().map_or(Ok(()), RadioPeer::finish)
     }
@@ -187,6 +252,7 @@ impl Cap {
     }
     pub fn command(&mut self, now: u64, verb: &str, args: &[&str]) -> bool {
         match (verb, args) {
+            ("cap-radio-frame", [packet]) => self.receive_web_frame(packet),
             ("cap-gps", [sentence]) if self.uses_uart() && self.gps.is_none() &&
                 sentence.starts_with('$') && sentence.is_ascii() && sentence.len() <= 128 => {
                 let mut data = sentence.as_bytes().to_vec();

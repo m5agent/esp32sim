@@ -95,8 +95,10 @@ impl Cc1101 {
             _ => None,
         }
     }
+    pub fn receiver_armed(&self) -> bool { self.state == RX && self.rx.is_empty() }
+
     pub fn receive(&mut self, data: &[u8]) -> bool {
-        if self.state != RX || !self.rx.is_empty() || data.len() > usize::from(self.registers[6]) { return false; }
+        if !self.receiver_armed() || data.len() > usize::from(self.registers[6]) { return false; }
         let length_mode = self.registers[8] & 3;
         let append = self.registers[7] & 4 != 0;
         if data.len() + usize::from(length_mode == 1) + 2 * usize::from(append) > 64 ||

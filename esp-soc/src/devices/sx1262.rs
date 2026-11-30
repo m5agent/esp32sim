@@ -136,8 +136,10 @@ impl Sx1262 {
         self.irq |= if tx { TX_DONE } else { TIMEOUT };
         tx.then(|| (0..self.length).map(|i| self.buffer[self.tx_base.wrapping_add(i) as usize]).collect())
     }
+    pub fn receiver_armed(&self) -> bool { self.mode == 5 && self.irq & RX_DONE == 0 }
+
     pub fn receive(&mut self, data: &[u8]) -> bool {
-        if self.mode != 5 || self.irq & RX_DONE != 0 || data.len() > 255 { return false; }
+        if !self.receiver_armed() || data.len() > 255 { return false; }
         self.rx_length = data.len() as u8;
         for (i, &byte) in data.iter().enumerate() { self.buffer[self.rx_base.wrapping_add(i as u8) as usize] = byte; }
         self.irq |= RX_DONE;

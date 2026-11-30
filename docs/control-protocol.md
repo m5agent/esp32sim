@@ -158,3 +158,20 @@ the output level and transition count under `value`. With `unit` set to
 `ultrasonic-i2c`, the receipt includes the configured distance and I²C
 transaction and byte counters. The same observations are available under
 `/board/relay` or `/board/ultrasonic-i2c` in native service snapshots.
+
+
+## Cardputer-ADV browser radio peers
+
+The `m5stack-cardputer-adv+cc1101`, `m5stack-cardputer-adv+lora1262` and
+`m5stack-cardputer-adv+lora868` board profiles attach the corresponding
+device to the normal EXT bus pins. In a browser pair the host reads
+`{"t":"cap-radio-state"}`. The response's `value` reports the radio reset
+epoch, receiver readiness, completed TX sequence and last transmitted
+`frameHex`.
+
+`{"t":"cap-radio-frame","frameHex":"..."}` submits a packet to the
+current receiver. The byte envelope contains one modem kind, ten bytes of
+channel configuration and up to 255 bytes of completed guest TX data.
+The radio acknowledges only when the packet matches the modeled channel
+and the chip accepts it into its RX path. The transport reproduces the
+modeled packet path through the two guests.
