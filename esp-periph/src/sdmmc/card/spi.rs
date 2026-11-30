@@ -143,10 +143,19 @@ impl SpiSdCard {
                 self.response.push_back(r1);
             }
             _ if r1 == IDLE => self.response.push_back(r1 | ILLEGAL),
+            (true, 13) => {
+                // In SPI mode ACMD13 has an R2 response before its 64-byte data packet.
+                self.response.extend([0, 0]);
+                self.queue_data(&self.card.ssr());
+            }
             (true, 23 | 42) => self.response.push_back(0),
             (true, 22) => {
                 self.response.push_back(0);
                 self.queue_data(&self.card.written.to_be_bytes());
+            }
+            (true, 51) => {
+                self.response.push_back(0);
+                self.queue_data(&self.card.scr());
             }
             (false, 9 | 10) => {
                 self.response.push_back(0);
