@@ -16,6 +16,18 @@ fn machine64() -> esp32s3::Machine { let mut m = machine(); m.quantum = 64; m }
 fn park(m: &mut esp32s3::Machine, core: usize, at: u32, prog: &[u8]) { esp_soc::SocBus::load_bytes(&mut m.bus, at, prog).unwrap(); m.cores[core].pc = at; m.cores[core].ps = 0; }
 
 #[test]
+fn mask_data_rom_discards_stores_without_changing_the_read_alias() {
+    let mut m = machine();
+    let addr = esp32s3::bus::DROM_MASK_LOW + 0xc050;
+    esp_soc::SocBus::load_bytes(&mut m.bus, addr, &[0x12, 0x34, 0x56, 0x78]).unwrap();
+    m.bus.write8(addr, 0).unwrap();
+    m.bus.write16(addr, 0).unwrap();
+    m.bus.write32(addr, 0).unwrap();
+    assert_eq!(m.bus.read32(addr), Ok(0x7856_3412));
+    assert!(m.bus.write32(esp32s3::bus::DROM_MASK_HIGH, 0).is_err());
+}
+
+#[test]
 fn peripheral_block_names_cover_aes_neighbors() {
     use esp32s3::periph::Peripherals;
     assert_eq!(Peripherals::block_name_pub(0x39), "USB_WRAP");
