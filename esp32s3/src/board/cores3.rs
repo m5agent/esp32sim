@@ -150,6 +150,7 @@ pub struct Cores3 {
     soft: SoftI2c,
     sda_release: bool,
     pub imu: Arc<ImuMotion>,
+    lcd_cs_low: bool,
     sd_cs_low: bool,
     cycle: VirtualCycle,
     int_level: bool,
@@ -175,7 +176,7 @@ impl Cores3 {
             points, others, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
-        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
+        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
                  edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None }
     }
 
@@ -262,7 +263,10 @@ impl BoardModel for Cores3 {
         for &(pin, level) in changes {
             self.gpio_events += 1;
             match pin {
-                PIN_CORES3_LCD_CS if level => hw.lcd_id_offset = None,
+                PIN_CORES3_LCD_CS => {
+                    self.lcd_cs_low = !level;
+                    if level { hw.lcd_id_offset = None; }
+                }
                 PIN_CORES3_LCD_DC => hw.panel.dc = level,
                 _ => {}
             }
@@ -313,10 +317,14 @@ impl BoardModel for Cores3 {
     }
     fn spi_transfer_pins(&mut self, host: u8, pins: SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
         let mut rx = vec![0xff; rx_len];
-        if !matches!(host, 2 | 3) || pins.sclk & (1 << PIN_SPI_SCLK) == 0 { return rx; }
-        let has_mosi = pins.mosi & (1 << PIN_SPI_MOSI) != 0;
-        let lcd_selected = pins.cs & (1 << PIN_CORES3_LCD_CS) != 0;
+        if !matches!(host, 2 | 3) { return rx; }
         let mut hw = self.hw.borrow_mut();
+        // Keep the existing SPI2 software-CS path on the board without SD.
+        // ESP-IDF's StackChan LCD uses SPI3 with a matrix-routed hardware CS.
+        let legacy_lcd = host == 2 && hw.sd.is_none();
+        if !legacy_lcd && pins.sclk & (1 << PIN_SPI_SCLK) == 0 { return rx; }
+        let has_mosi = legacy_lcd || pins.mosi & (1 << PIN_SPI_MOSI) != 0;
+        let lcd_selected = if legacy_lcd { self.lcd_cs_low } else { pins.cs & (1 << PIN_CORES3_LCD_CS) != 0 };
         if lcd_selected {
             hw.sync();
             if !hw.lcd_in_reset {
@@ -329,7 +337,7 @@ impl BoardModel for Cores3 {
                     for &b in tx { hw.panel.byte(b); }
                     if hw.panel.pixels_written != before { hw.panel_version += 1; }
                 }
-                if hw.panel.dc && pins.miso == Some(PIN_SPI_MOSI) && rx_len != 0 {
+                if hw.panel.dc && (legacy_lcd || pins.miso == Some(PIN_SPI_MOSI)) && rx_len != 0 {
                     if let Some(offset) = &mut hw.lcd_id_offset {
                         rx.fill(0);
                         let rest = &LCD_ID[*offset..];
@@ -601,11 +609,13 @@ mod tests {
             let write = SpiPins { sclk: 1 << PIN_SPI_SCLK, mosi: 1 << PIN_SPI_MOSI,
                 cs: 1 << PIN_CORES3_LCD_CS, miso: None };
             let read = SpiPins { mosi: 0, miso: Some(PIN_SPI_MOSI), ..write };
-            board.gpio_changes(&[(PIN_CORES3_LCD_DC, false)]);
+            board.gpio_changes(&[(PIN_CORES3_LCD_CS, false), (PIN_CORES3_LCD_DC, false)]);
             board.spi_transfer_pins(host, write, &[0x04], 0);
             board.gpio_changes(&[(PIN_CORES3_LCD_DC, true)]);
-            assert_eq!(board.spi_transfer_pins(host, SpiPins { cs: 0, ..read }, &[], 4), [0xff; 4]);
-            assert_eq!(board.spi_transfer_pins(host, SpiPins { miso: None, ..read }, &[], 4), [0xff; 4]);
+            if host == 3 {
+                assert_eq!(board.spi_transfer_pins(host, SpiPins { cs: 0, ..read }, &[], 4), [0xff; 4]);
+                assert_eq!(board.spi_transfer_pins(host, SpiPins { miso: None, ..read }, &[], 4), [0xff; 4]);
+            }
             assert_eq!(board.spi_transfer_pins(host, read, &[], 1), [0xe3]);
             assert_eq!(board.spi_transfer_pins(host, read, &[], 3), [0; 3]);
             board.gpio_changes(&[(PIN_CORES3_LCD_CS, true)]);
