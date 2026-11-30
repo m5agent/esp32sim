@@ -175,3 +175,20 @@ channel configuration and up to 255 bytes of completed guest TX data.
 The radio acknowledges only when the packet matches the modeled channel
 and the chip accepts it into its RX path. The transport reproduces the
 modeled packet path through the two guests.
+
+### CoreS3 QRCode Module
+
+The optional `m5stack-cores3+qrcode-module` profile attaches the Module's
+PI4IOE5V6408 at M-Bus I²C address `0x43`. P0 controls scanner power and P4
+provides the active-low trigger. The M14 serial endpoint uses the guest's
+GPIO17 TX and GPIO18 RX at 115200 baud, on UART1 or UART2.
+
+The browser message `{"t":"qrcode-module-result","payload":"M5-QR"}` presents
+one decoded result through the scanner UART. The acknowledgement reports
+whether the powered and configured scanner accepted it. Payloads are 1–64
+printable ASCII bytes. Continuous mode requires the guest start command.
+Pulse mode requires the expander trigger, which one accepted result consumes.
+Each presentation supplies the deterministic stimulus for the auto and motion
+examples. `unit-example-state` with `unit:"qrcode-module"` reports the active
+mode, trigger states and UART transfer counts. Optical decoding is outside this
+fixture.
