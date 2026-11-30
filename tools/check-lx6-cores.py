@@ -41,8 +41,21 @@ class Run:
         return pixels, colors
 
     def read_sd(self, label, name):
-        return subprocess.run(["mtype", "-i", self.path(label, "img"), f"::/{name}"],
-                              capture_output=True, check=True).stdout
+        image = self.path(label, "img")
+        direct = subprocess.run(["mtype", "-i", image, f"::/{name}"], capture_output=True)
+        if direct.returncode == 0:
+            return direct.stdout
+        with image.open("rb") as stream:
+            mbr = stream.read(512)
+        if mbr[510:512] == b"\x55\xaa":
+            for index in range(446, 510, 16):
+                if mbr[index + 4] in (0x04, 0x06, 0x0b, 0x0c, 0x0e):
+                    lba = int.from_bytes(mbr[index + 8:index + 12], "little")
+                    if lba > 0:
+                        partition = f"{image}@@{lba * 512}"
+                        return subprocess.run(["mtype", "-i", partition, f"::/{name}"],
+                                              capture_output=True, check=True).stdout
+        direct.check_returncode()
 
     def png_reply(self, label):
         return self.frame(label)[0]
@@ -149,7 +162,7 @@ def checks(device, run):
     def sound(case, frequencies):
         run.ran(case)
         rate, pcm = run.pcm(case)
-        require(max(pcm) - min(pcm) >= 512, "output is silent or a constant DAC value")
+        require(pcm and max(pcm) - min(pcm) >= 512, "output is silent or a constant DAC value")
         for frequency in frequencies:
             require(frequency < rate / 2 and audio_energy(rate, pcm, frequency) > 150,
                     f"PCM lacks expected {frequency} Hz component")
