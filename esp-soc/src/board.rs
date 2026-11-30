@@ -126,6 +126,7 @@ pub trait BoardModel {
     fn default_analog_inputs(&self) -> &'static [(u8, f32)] { &[] }
     /// Board-wired I2S codecs, with the current I2C-controlled signal gates.
     fn i2s_codecs(&self) -> Option<I2sCodecs> { None }
+    fn i2s_tdm_mic_lanes(&self) -> Option<[bool; 4]> { None }
     /// One-bit delta-sigma speaker wired to an I2S data-out pad.
     fn i2s_buzzer_pin(&self) -> Option<u8> { None }
     /// The buzzer's 32-bit duty samples span two 16-bit DMA slots.

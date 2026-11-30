@@ -173,25 +173,46 @@ impl I2s {
         bytes
     }
 
-    pub fn rx_data(&mut self, cycles: u64, pdm2pcm: bool, mut next_frame: impl FnMut(u64) -> [i16; 2]) -> Vec<u8> {
+    /// Tab5's ES7210 supplies four wire slots to the P4 DMA receiver.
+    pub fn receive_tdm(&mut self, cycles: u64, lanes: [bool; 4]) -> Vec<u8> {
+        if lanes == [false; 4] { return self.rx_slots(cycles, false, |_| [0; 4]); }
+        let rate = self.rx_rate().unwrap_or(1);
+        let mut input = self.rx.as_mut().map(|rx| std::mem::take(&mut rx.input)).unwrap_or_default();
+        let bytes = self.rx_slots(cycles, false, |_| {
+            let mut frame = input.next_four(rate);
+            for (sample, enabled) in frame.iter_mut().zip(lanes) {
+                if !enabled { *sample = 0; }
+            }
+            frame
+        });
+        if let Some(rx) = &mut self.rx { rx.input = input; }
+        bytes
+    }
+
+    pub fn rx_data(&mut self, cycles: u64, pdm2pcm: bool, next_frame: impl FnMut(u64) -> [i16; 2]) -> Vec<u8> {
+        self.rx_slots(cycles, pdm2pcm, next_frame)
+    }
+
+    fn rx_slots<const LANES: usize>(&mut self, cycles: u64, pdm2pcm: bool, mut next_frame: impl FnMut(u64) -> [i16; LANES]) -> Vec<u8> {
         // v2 (P4/S31 i2s_reg.h): BITS_MOD 18:14, MONO bit 6; slave mode only as a duplex
         // slave on the shared TX clock (see `rx_rate`); no PDM-to-PCM path is modelled.
         let bits = ((self.ram.read(0x28) >> if self.v2 { 14 } else { 13 }) & 31) + 1;
         let mono = 1 << if self.v2 { 6 } else { 5 };
         let tdm = self.ram.read(0x50);
         let mask = tdm & 0xffff;
+        let slots = ((tdm >> 16) & 15) + 1;
         let pdm = self.rx_conf & (1 << 20) != 0;
         let refused = (1 << 7) | (3 << 10) | (1 << 18);
         let supported = self.rx_running()
             && [16, 24, 32].contains(&bits)
             && mask != 0
-            && mask & !3 == 0
+            && mask < (1 << if pdm { 2 } else { slots })
             && self.rx_conf & refused == 0
             && if pdm {
                 !self.v2 &&
                 pdm2pcm && bits == 16 && self.rx_conf & (1 << 21) != 0
             } else {
-                (tdm >> 16) & 15 == 1
+                slots == 2 || (self.v2 && LANES == 4 && slots == 4)
             };
         let Some(rate) = self.rx_rate().filter(|_| supported) else {
             self.reset_rx_phase();
@@ -245,6 +266,21 @@ mod tests {
         i
     }
     const SIG: super::super::RxSignals = super::super::RxSignals { data: 15, clock: [16, 17], input_select_bit: 6, output_mask: 0x1ff };
+
+    #[test]
+    fn p4_tdm_keeps_wire_slot_order_and_gates_each_adc() {
+        let mut i = I2s::new_v2_p4(160_000_000);
+        i.set_v2_rx_clock(1 | (3 << 1) | (13 << 3), 1 << 18 | 1 << 9 | 50);
+        i.write(0x28, (15 << 14) | (31 << 19));
+        i.write(0x50, (3 << 16) | 15);
+        i.write(0x20, (3 << 21) | 4);
+        let rate = i.rx_rate().unwrap();
+        let cycles = i.cpu_hz.div_ceil(u64::from(rate));
+        i.rx_input().play_four(vec![[1, -2, 3, -4], [5, 6, 7, 8]], rate).unwrap();
+        assert_eq!(i.receive_tdm(cycles, [false; 4]), [0; 8]);
+        assert_eq!(i.receive_tdm(cycles, [true, false, true, true]), [1, 0, 0, 0, 3, 0, 252, 255]);
+        assert_eq!(i.receive_tdm(cycles, [true; 4]), [5, 0, 6, 0, 7, 0, 8, 0]);
+    }
 
     #[test]
     fn pcm_clock_slots_width_silence_and_reset() {

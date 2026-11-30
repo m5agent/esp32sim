@@ -3,7 +3,7 @@ use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 mod rx;
 mod sources;
-pub use sources::{parse_wav, PcmPins, PcmSource, PcmSources, RxSignals};
+pub use sources::{parse_tdm_wav, parse_wav, PcmPins, PcmSource, PcmSources, RxSignals};
 pub type PcmInput = PcmSource;
 
 

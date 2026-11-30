@@ -178,6 +178,7 @@ impl BoardModel for Tab5 {
         Some(I2sCodecs { port: 0, mic_port: 0, bck: 27, ws: 29, mck: Some(30), dout: 26, din: 28,
                         speaker_gain: if enabled { 1.0 } else { 0.0 }, mic_lanes: self.mic.borrow().lanes() })
     }
+    fn i2s_tdm_mic_lanes(&self) -> Option<[bool; 4]> { self.mic.borrow().tdm_lanes() }
     fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
         use esp_soc::json::Json;
         let rtc = self.rtc.borrow();

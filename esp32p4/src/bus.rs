@@ -552,14 +552,20 @@ impl SocBus {
         // IDF v5.5.4 gpio_sig_map.h I2S0 RX data = 28, RX master BCK/WS = 29/30.
         let gpio = &self.periph.gpio;
         let clock = if self.periph.i2s0.rx_slave() { [25, 27] } else { [29, 30] };
-        let lanes = self.board.i2s_codecs().map_or([true; 2], |codec| {
-            if gpio.g.func_in_sel[28] & 0xbf == 0x80 | u32::from(codec.din) &&
-               gpio.out_signal(codec.bck) == clock[0] && gpio.out_signal(codec.ws) == clock[1] &&
-               codec.mck.is_none_or(|pin| gpio.out_signal(pin) == 26) { codec.mic_lanes } else { [false; 2] }
+        let codec = self.board.i2s_codecs();
+        let routed = codec.as_ref().is_none_or(|codec| {
+            gpio.g.func_in_sel[28] & 0xbf == 0x80 | u32::from(codec.din) &&
+                gpio.out_signal(codec.bck) == clock[0] && gpio.out_signal(codec.ws) == clock[1] &&
+                codec.mck.is_none_or(|pin| gpio.out_signal(pin) == 26)
         });
-        let signals = esp_periph::i2s::RxSignals { data: 28, clock: clock.map(|id| id as usize), input_select_bit: 7, output_mask: 0x1ff };
         let i2s = &mut self.periph.i2s0;
-        let bytes = i2s.receive_with_lanes((cycles, self.cycles), false, &gpio.g, signals, None, lanes);
+        let bytes = if let Some(lanes) = self.board.i2s_tdm_mic_lanes() {
+            i2s.receive_tdm(cycles, if routed { lanes } else { [false; 4] })
+        } else {
+            let lanes = if routed { codec.map_or([true; 2], |codec| codec.mic_lanes) } else { [false; 2] };
+            let signals = esp_periph::i2s::RxSignals { data: 28, clock: clock.map(|id| id as usize), input_select_bit: 7, output_mask: 0x1ff };
+            i2s.receive_with_lanes((cycles, self.cycles), false, &gpio.g, signals, None, lanes)
+        };
         if !bytes.is_empty() {
             let eof = i2s.read(0x64) & 0xfff;
             let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };

@@ -1244,9 +1244,17 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         let default_port = m.bus.board_ref().i2s_codecs().map_or(0, |codecs| codecs.mic_port);
         // A leading "0:" or "1:" names the controller; anything else is the path.
         let (port, path) = match spec.split_once(':') { Some((p @ ("0" | "1"), f)) => (p.parse().unwrap(), f), _ => (default_port, spec.as_str()) };
-        let result = std::fs::read(path).map_err(|e| e.to_string())
-            .and_then(|bytes| esp_periph::i2s::parse_wav(&bytes))
-            .and_then(|(rate, frames)| m.bus.i2s_input(port).ok_or_else(|| "controller absent".to_string())?.play(frames, rate).map_err(String::from));
+        let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+            let tab5 = m.bus.board_ref().name().starts_with("m5stack-tab5");
+            let input = m.bus.i2s_input(port).ok_or_else(|| "controller absent".to_string())?;
+            if tab5 {
+                let (rate, frames) = esp_periph::i2s::parse_tdm_wav(&bytes)?;
+                input.play_four(frames, rate).map_err(String::from)
+            } else {
+                let (rate, frames) = esp_periph::i2s::parse_wav(&bytes)?;
+                input.play(frames, rate).map_err(String::from)
+            }
+        });
         if let Err(e) = result { eprintln!("--mic-wav {spec}: {e}"); std::process::exit(2); }
     }
 

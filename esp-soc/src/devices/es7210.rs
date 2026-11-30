@@ -35,6 +35,22 @@ impl Es7210 {
         }
         [r[0x43] & 0x10 != 0 && r[0x4b] & 0x15 == 0, r[0x44] & 0x10 != 0 && r[0x4b] & 0x2a == 0]
     }
+
+    /// ES7210 rev. 21.0 Fig. 2e/f and register 0x12: TDM I2S/LJ interleaves
+    /// ADC1, ADC3, ADC2, ADC4 on SDOUT1. The Tab5 vendor driver selects this mode.
+    pub fn tdm_lanes(&self) -> Option<[bool; 4]> {
+        let r = &self.regs;
+        if r[0x12] & 3 != 2 { return None; }
+        if r[0] & 0x17 != 1 || r[0x40] & 0x80 != 0 || r[8] & 1 != 0
+            || !matches!(r[0x11], 0x60 | 0x61) || r[0x12] & 0x10 != 0 {
+            return Some([false; 4]);
+        }
+        let adc_enabled = |gain: usize, power: usize, clocks: u8, lane: u8| {
+            r[gain] & 0x10 != 0 && r[1] & clocks == 0 && r[power] & (0xc0 | lane) == 0
+        };
+        Some([adc_enabled(0x43, 0x4b, 0x0b, 0x15), adc_enabled(0x45, 0x4c, 0x15, 0x15),
+              adc_enabled(0x44, 0x4b, 0x0b, 0x2a), adc_enabled(0x46, 0x4c, 0x15, 0x2a)])
+    }
 }
 
 impl I2cDevice for Es7210 {

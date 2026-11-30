@@ -22,7 +22,7 @@ pub struct PcmSource {
     clip: Option<Box<Clip>>,
 }
 /// A whole recording played once at its own rate (`play`), then silence.
-struct Clip { frames: Vec<[i16; 2]>, rate: u32, pos: f64 }
+struct Clip { frames: Vec<[i16; 4]>, rate: u32, pos: f64 }
 impl Default for PcmSource {
     fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None } }
 }
@@ -60,6 +60,9 @@ impl PcmSource {
     /// the receiver takes, then silence. Resampled to the firmware's RX rate by zero-order hold
     /// (nearest earlier sample, no filter). Not bounded by the push queue limit.
     pub fn play(&mut self, frames: Vec<[i16; 2]>, rate: u32) -> Result<(), &'static str> {
+        self.play_four(frames.into_iter().map(|[left, right]| [left, right, 0, 0]).collect(), rate)
+    }
+    pub fn play_four(&mut self, frames: Vec<[i16; 4]>, rate: u32) -> Result<(), &'static str> {
         if self.pins.is_some() { return Err("play is only available on per-controller input; push frames to a routed source"); }
         if !(1000..=192000).contains(&rate) { return Err("recording rate must be 1000..192000 Hz"); }
         self.queue.frames.clear();
@@ -69,18 +72,23 @@ impl PcmSource {
     }
     pub fn clear(&mut self) { self.queue.frames.clear(); self.tone = None; self.clip = None; }
     pub(super) fn next(&mut self, rate: u32) -> [i16; 2] {
+        let [left, right, _, _] = self.next_four(rate);
+        [left, right]
+    }
+    pub(super) fn next_four(&mut self, rate: u32) -> [i16; 4] {
         if let Some(clip) = &mut self.clip {
-            let frame = clip.frames.get(clip.pos as usize).copied().unwrap_or([0; 2]);
+            let frame = clip.frames.get(clip.pos as usize).copied().unwrap_or([0; 4]);
             clip.pos += f64::from(clip.rate) / f64::from(rate.max(1));
             return frame;
         }
         if let Some((hz, amplitude, phase)) = &mut self.tone {
             let sample = (phase.sin() * *amplitude * 32767.0).round() as i16;
             *phase = (*phase + std::f64::consts::TAU * *hz / rate as f64) % std::f64::consts::TAU;
-            [sample; 2]
+            [sample, sample, 0, 0]
         } else {
             self.queue.advance(1, u64::from(self.queue.rate));
-            self.queue.current
+            let [left, right] = self.queue.current;
+            [left, right, 0, 0]
         }
     }
     fn sample(&self, cycles: u64, cpu_hz: u64) -> [i16; 2] { self.queue.sample(cycles, cpu_hz) }
@@ -90,6 +98,15 @@ impl PcmSource {
 /// A RIFF/WAVE file's PCM16 frames (mono duplicated into both lanes) and its sample rate.
 /// Accepts WAVE_FORMAT_PCM or WAVE_FORMAT_EXTENSIBLE, 16-bit, one or two channels.
 pub fn parse_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 2]>), String> {
+    parse_pcm16(bytes, false, |[left, right, _, _]| [left, right])
+}
+
+/// Parse the four wire slots of a 16-bit TDM recording, or legacy mono/stereo PCM.
+pub fn parse_tdm_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 4]>), String> {
+    parse_pcm16(bytes, true, |frame| frame)
+}
+
+fn parse_pcm16<T>(bytes: &[u8], tdm: bool, pack: impl Fn([i16; 4]) -> T) -> Result<(u32, Vec<T>), String> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" { return Err("not a RIFF/WAVE file".into()); }
     let (mut fmt, mut pos) = (None, 12);
     while pos + 8 <= bytes.len() {
@@ -102,13 +119,19 @@ pub fn parse_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 2]>), String> {
             let (format, channels, rate, bits) = (word(0), word(2), u32::from_le_bytes(body[4..8].try_into().unwrap()), word(14));
             if format != 1 && format != 0xfffe { return Err(format!("WAV format {format:#x} is not integer PCM")); }
             if bits != 16 { return Err(format!("{bits}-bit WAV; only 16-bit PCM is supported")); }
-            if !(1..=2).contains(&channels) { return Err(format!("{channels}-channel WAV; only mono or stereo")); }
+            if !(matches!(channels, 1 | 2) || tdm && channels == 4) {
+                return Err(format!("{channels}-channel WAV; expected mono or stereo{}", if tdm { " or four TDM channels" } else { "" }));
+            }
             fmt = Some((channels as usize, rate));
         } else if id == b"data" {
             let (channels, rate) = fmt.ok_or("data chunk before fmt chunk")?;
             let frames = body.chunks_exact(2 * channels).map(|f| {
-                let l = i16::from_le_bytes([f[0], f[1]]);
-                [l, if channels == 2 { i16::from_le_bytes([f[2], f[3]]) } else { l }]
+                let mut frame = [0; 4];
+                for (sample, word) in frame.iter_mut().zip(f.chunks_exact(2)) {
+                    *sample = i16::from_le_bytes([word[0], word[1]]);
+                }
+                if channels == 1 { frame[1] = frame[0]; }
+                pack(frame)
             }).collect();
             return Ok((rate, frames));
         }
@@ -204,6 +227,8 @@ mod tests {
         assert!(parse_wav(&wav(1, 1, 24, 16000, &pcm)).unwrap_err().contains("16-bit"));
         assert!(parse_wav(&wav(1, 3, 16, 16000, &pcm)).unwrap_err().contains("mono or stereo"));
         assert!(parse_wav(b"RIFX....WAVE").is_err());
+        assert_eq!(parse_tdm_wav(&wav(1, 4, 16, 48000, &pcm)), Ok((48000, vec![[1, 2, -1, 4]])));
+        assert!(parse_wav(&wav(1, 4, 16, 48000, &pcm)).is_err());
         assert_eq!(parse_wav(&wav(1, 1, 16, 16000, &pcm)[..48]).unwrap_err(), "no data chunk");
     }
     #[test]
