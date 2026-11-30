@@ -50,3 +50,28 @@ python3 tools/tab5/check_tab5.py "$TAB5_RUN_DIR/frame-text"
 
 The probe sources and guest criteria are from the
 [Tab5 launcher work record](https://github.com/m5agent/agent-work-logs/tree/b50268351888f4ac0c1f061038188dee6092107a/records/esp32sim/2026-11-26-tab5-launcher).
+
+## P4 rev 3 SDIO reset regression
+
+The ESP-Hosted 2.0.13 station diagnostic on Tab5 must leave its active-low
+C6 EN line released after reset. A separate regression builds the official
+ESP-IDF v5.5.4 station example for P4 rev 3.1 with Tab5 slot 1 wiring and
+preserves a baseline image. It applies the local diagnostic patch to the
+hash-checked ESP-Hosted host source and rebuilds the corrected image.
+
+With ESP-IDF v5.5.4 activated, use separate nonexistent directories for the
+firmware build and regression output. Set the executable and ROM directory as
+above. The ROM directory also needs `esp32p4_rev300_rom.elf`. Use the
+[hash-pinned Tab5 C6 ZIP](https://github.com/m5agent/esp32sim/releases/download/m5-device-service-20261127/tab5-esp-hosted-2.0.13-c6.zip).
+
+```sh
+tools/tab5/build-rev3-sdio.sh "$TAB5_REV3_BUILD"
+python3 tools/tab5/run-rev3-sdio.py "$TAB5_REV3_BUILD" "$TAB5_C6_ZIP" "$TAB5_REV3_RESULTS"
+```
+
+The baseline must reach slot 1 and time out on CMD5 with the C6 held in
+reset. The corrected image must receive the CMD5 OCR, complete host setup
+and return ESP-Hosted RPC `0x216` for `0x116` without a P4 reset. Both
+results and all runtime and input hashes appear in `report.json`.
+This diagnostic covers C6 transport on the modeled Tab5. The separate stock
+launcher cases above exercise the display and touch behavior.
