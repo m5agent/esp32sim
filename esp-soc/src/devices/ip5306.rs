@@ -22,7 +22,10 @@ impl Default for Ip5306 {
         regs[0] = 0xbe;
         regs[1] = 0x05;
         regs[0x20..=0x23].copy_from_slice(&[0x02, 0x54, 0x01, 0x20]);
-        Self { regs, pointer: None, selecting: true, gauge: 0x0f, charging: false, full: false, supply: None, power_off_requests: 0, charger_present: true }
+        // The Basic's USB-powered IP5306 can report charge enabled with an
+        // empty battery connector, without asserting charge complete.
+        // M5Stack/M5Stack docs/Power_capabilities.md, "Battery Presence Detection".
+        Self { regs, pointer: None, selecting: true, gauge: 0x0f, charging: true, full: false, supply: None, power_off_requests: 0, charger_present: true }
     }
 }
 
@@ -59,14 +62,18 @@ impl Ip5306 {
             "charger-present" => {
                 let Ok(present) = value.parse() else { return false };
                 self.charger_present = present;
-                if let Some((mv, _)) = self.supply { self.supply(mv, present); }
+                if let Some((mv, _)) = self.supply {
+                    self.supply(mv, present);
+                } else {
+                    self.charging = present;
+                }
             }
             "battery-mv" => {
                 if let Ok(mv) = value.parse::<u16>() {
                     self.supply(mv, self.charger_present);
                 } else if value == "4294967295" {
                     self.supply = None;
-                    self.set_battery(0, false, false);
+                    self.set_battery(0, self.charger_present, false);
                 } else {
                     return false;
                 }
@@ -80,7 +87,7 @@ impl Ip5306 {
         self.charger_present = usb;
         let full = millivolts >= self.charge_voltage_mv();
         let bars = match millivolts { 4000.. => 4, 3800.. => 3, 3650.. => 2, 3450.. => 1, _ => 0 };
-        self.set_battery(bars, usb && millivolts != 0 && !full, full);
+        self.set_battery(bars, usb && !full, full);
         self.supply = Some((millivolts, usb));
     }
 
@@ -167,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn basic_firmware_writes_preserve_reserved_bits_and_no_cell_is_not_charging() {
+    fn basic_firmware_writes_preserve_reserved_bits_and_charge_enable_without_a_cell() {
         let mut dev = Ip5306::default();
         assert_eq!(read_at(&mut dev, 0x22), 1);
         for (reg, write, expected) in [(0, 0x31, 0xb9), (0x24, 0xc1, 1), (0x22, 9, 9)] {
@@ -176,16 +183,20 @@ mod tests {
             dev.write(write);
             assert_eq!(read_at(&mut dev, reg), expected);
         }
-        assert_eq!(read_at(&mut dev, 0x70), 0);
+        assert_eq!(read_at(&mut dev, 0x70), 8);
         assert_eq!(read_at(&mut dev, 0x71), 0);
         assert_eq!(read_at(&mut dev, 0x78), 0xff);
+        assert!(dev.set_supply_fixture("charger-present", "false"));
+        assert_eq!(read_at(&mut dev, 0x70), 0);
+        assert!(dev.set_supply_fixture("charger-present", "true"));
+        assert_eq!(read_at(&mut dev, 0x70), 8);
     }
 
     #[test]
     fn gauge_and_charge_flags_follow_inputs_and_charge_enable() {
         let mut dev = Ip5306::default();
         assert_eq!(read_at(&mut dev, 0x78), 0xff);
-        assert_eq!(read_at(&mut dev, 0x70), 0);
+        assert_eq!(read_at(&mut dev, 0x70), 8);
         dev.set_battery(2, true, false);
         assert_eq!(read_at(&mut dev, 0x78) >> 4, 0x0c);
         assert_eq!(read_at(&mut dev, 0x70), 8);

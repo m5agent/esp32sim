@@ -39,6 +39,7 @@ pub struct Bmm150 {
     regs: [u8; 256],
     ptr: u8,
     first: bool,
+    reading_sample: bool,
     trim: Bmm150Trim,
     /// The field the sensor sees, in uT (sensor axes). Earth-like by default.
     pub field: [f64; 3],
@@ -48,7 +49,7 @@ pub struct Bmm150 {
 
 impl Bmm150 {
     pub fn new(trim: Bmm150Trim) -> Self {
-        let mut d = Bmm150 { regs: [0; 256], ptr: 0, first: true, trim, field: [20.0, 0.0, -40.0], motion: None };
+        let mut d = Bmm150 { regs: [0; 256], ptr: 0, first: true, reading_sample: false, trim, field: [20.0, 0.0, -40.0], motion: None };
         d.reset();
         d
     }
@@ -66,6 +67,7 @@ impl Bmm150 {
     fn reset(&mut self) {
         let power = self.regs[0x4b] & 1;
         self.regs = [0; 256];
+        self.reading_sample = false;
         self.regs[0x4b] = power;
         self.regs[0x40] = BMM150_CHIP_ID;
         self.regs[0x4c] = 0x06;             // sleep mode, 10 Hz
@@ -107,11 +109,7 @@ impl Bmm150 {
         self.regs[0x42..0x44].copy_from_slice(&((x << 3) as u16).to_le_bytes());
         self.regs[0x44..0x46].copy_from_slice(&((y << 3) as u16).to_le_bytes());
         self.regs[0x46..0x48].copy_from_slice(&((z << 1) as u16).to_le_bytes());
-        // Data ready in normal and forced mode (forced: one measurement, then back to sleep).
-        let mode = self.regs[0x4c] >> 1 & 3;
-        let drdy = u16::from(mode == 0 || mode == 1);
-        self.regs[0x48..0x4a].copy_from_slice(&(t.xyz1 << 2 | drdy).to_le_bytes());
-        if mode == 1 { self.regs[0x4c] |= 0x06; }
+        self.regs[0x48..0x4a].copy_from_slice(&(t.xyz1 << 2 | 1).to_le_bytes());
     }
 }
 
@@ -121,8 +119,14 @@ fn away(v: f64) -> f64 { v.signum() * v.abs().ceil() }
 
 impl I2cDevice for Bmm150 {
     fn start(&mut self, read: bool) -> bool {
-        if read { self.latch(); } else { self.first = true; }
+        if !read { self.first = true; }
         true
+    }
+    fn stop(&mut self) {
+        if self.reading_sample {
+            self.regs[0x48] &= !1;
+            self.reading_sample = false;
+        }
     }
     fn write(&mut self, b: u8) -> bool {
         if self.first { self.ptr = b; self.first = false; return true; }
@@ -133,6 +137,13 @@ impl I2cDevice for Bmm150 {
                 if b & 0x82 == 0x82 { self.reset(); }
             }
             _ if !self.powered() => {}
+            0x4c => {
+                self.regs[0x4c] = b;
+                if (b >> 1) & 3 == 1 {
+                    self.latch();
+                    self.regs[0x4c] |= 0x06; // Forced conversion completes and returns to sleep.
+                }
+            }
             0x40..=0x4a | 0x5d..=0x71 => {}  // read only
             r => self.regs[usize::from(r)] = b,
         }
@@ -142,7 +153,14 @@ impl I2cDevice for Bmm150 {
     fn read(&mut self) -> u8 {
         let r = self.ptr;
         self.ptr = self.ptr.wrapping_add(1);
-        if r != 0x4b && !self.powered() { 0 } else { self.regs[usize::from(r)] }
+        if r != 0x4b && !self.powered() { return 0; }
+        if (0x42..=0x49).contains(&r) && !self.reading_sample {
+            // Continuous conversion is sampled on demand. One I2C burst sees one sample,
+            // and only a completed read of a data register clears DRDY (datasheet §4.3.1).
+            if self.regs[0x4c] & 0x06 == 0 { self.latch(); }
+            self.reading_sample = true;
+        }
+        self.regs[usize::from(r)]
     }
 }
 
@@ -241,6 +259,22 @@ mod tests {
             let (a, _) = super::super::imu_motion::motion_script_screen(t);
             assert!(down.iter().zip(a).all(|(d, a)| (d + a).abs() < 1e-9), "{t} s: {down:?} vs {a:?}");
         }
+    }
+
+    #[test]
+    fn forced_sample_survives_config_reads_and_clears_ready_after_data_read() {
+        let mut d = Bmm150::new(Bmm150Trim::default());
+        wr(&mut d, 0x4b, &[1]);
+        assert_eq!(rd(&mut d, 0x42, 8), [0; 8]);
+        wr(&mut d, 0x4c, &[2]);
+        assert_eq!(rd(&mut d, 0x4c, 1), [6]);
+        assert_eq!(rd(&mut d, 0x40, 1), [BMM150_CHIP_ID]);
+        let sample = rd(&mut d, 0x42, 8);
+        assert_eq!(sample[6] & 1, 1);
+        d.field = [0.0; 3];
+        let consumed = rd(&mut d, 0x42, 8);
+        assert_eq!(sample[..6], consumed[..6], "sleep keeps the last sample");
+        assert_eq!(consumed[6] & 1, 0);
     }
 
     #[test]
