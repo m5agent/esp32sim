@@ -8,7 +8,7 @@
 
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
-use esp_periph::{Efuse, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{Aes, Efuse, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
 use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
 use esp_periph::usb_otg::{Dwc2, Dwc2Config};
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
@@ -46,6 +46,7 @@ pub mod src {
     /// ETS_AXI_PDMA_IN_CH0..2 (62-64) and OUT_CH0..2 (65-67)
     pub const AXI_DMA_IN_CH0: usize = 62;
     pub const AXI_DMA_OUT_CH0: usize = 65;
+    pub const AES: usize = 69;
     /// ETS_SDIO_HOST_INTR_SOURCE: the SDMMC host
     pub const SDIO_HOST: usize = 23;
     pub const UART0: usize = 31; pub const UART1: usize = 32;
@@ -615,6 +616,7 @@ pub struct Peripherals {
     pub psram1: SpiMem,
     /// SPI1_MEM_C: the flash controller's command side
     pub spi1: SpiMem,
+    pub aes: Aes,
     /// SHA accelerator: the ROM checks the bootloader's appended SHA-256 with it
     pub sha: Sha,
     pub intmtx: IntMatrix,
@@ -689,6 +691,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x5008d "FLASH_SPI1" (spi1) => [];
     0x5008e "PSRAM_MSPI0" (psram0) => [];
     0x5008f "PSRAM_MSPI1" (psram1) => [];
+    0x50090 "AES" (aes) => [src::AES];
     0x50091 "SHA" (sha) => [];
     0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1];
     0x500c4 "I2C0" (i2c0) => [src::I2C0];
@@ -773,7 +776,7 @@ impl Peripherals {
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
-            sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+            aes: Aes::new(), sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
             dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: Default::default(), adc: Default::default(),
             spi2: GpSpi::new(), i2c0: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
