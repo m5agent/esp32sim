@@ -15,6 +15,7 @@
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::cores3_dual_kmeter::DualKmeter;
+use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
@@ -164,6 +165,8 @@ pub struct Cores3 {
     pub spi_bytes: u64,
     stackchan: Option<StackChan>,
     module_llm: Option<Box<ModuleLlm>>,
+    ultrasonic: Option<Rc<RefCell<Ultrasonic>>>,
+    relay: Option<Relay>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -182,7 +185,17 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None }
+    }
+
+    pub(super) fn with_ultrasonic(mut self) -> Self {
+        self.ultrasonic = Some(Rc::default());
+        self
+    }
+
+    pub(super) fn with_relay(mut self) -> Self {
+        self.relay = Some(Relay::default());
+        self
     }
 
     pub fn stackchan() -> Self {
@@ -294,6 +307,9 @@ impl BoardModel for Cores3 {
         if !changes.is_empty() { self.gpio_changes(changes); }
         let level = |pin: u8| enabled >> pin & 1 == 0 || output >> pin & 1 != 0;
         let (scl, sda) = (level(PIN_CORES3_I2C_SCL), level(PIN_CORES3_I2C_SDA));
+        if let Some(relay) = &mut self.relay {
+            relay.drive(enabled & output & (1 << RELAY_PIN) != 0);
+        }
         let ir = enabled & (1 << IR_TX) != 0 && output & (1 << IR_TX) != 0;
         if let Some(level) = self.stackchan.as_mut().and_then(|base| base.gpio_ir(cycle, ir)) {
             self.edges.push(BoardEdge { cycle, pin: IR_RX, level });
@@ -387,6 +403,9 @@ impl BoardModel for Cores3 {
         for address in self.addresses() {
             for bus in 0..2 { v.push((bus, address, Box::new(Port { hw: self.hw.clone(), address }))); }
         }
+        if let Some(sensor) = &self.ultrasonic {
+            for bus in 0..2 { v.push((bus, ULTRASONIC_ADDRESS, Box::new(UltrasonicPort(sensor.clone())))); }
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -435,6 +454,7 @@ impl BoardModel for Cores3 {
             base.advance(self.cycle);
             base.advance_ir_input(self.cycle, &mut self.edges);
         }
+        if let Some(sensor) = &self.ultrasonic { sensor.borrow_mut().advance(self.cycle); }
         hw.rtc.advance_to(self.cycle);
         hw.pmic.advance_to(self.cycle);
         // CoreS3 schematic v1.0: BM8563 INT pulls down the AXP_WAKEUP net at AXP2101 IRQ.
@@ -459,6 +479,8 @@ impl BoardModel for Cores3 {
     fn accepts_command(&self, verb: &str) -> bool {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
             || (self.stackchan.is_none() && verb == "module-llm")
+            || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
+            || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
@@ -478,6 +500,7 @@ impl BoardModel for Cores3 {
         let mut hw = self.hw.borrow_mut();
         let flag = |s: &str| match s { "0" => Some(false), "1" => Some(true), _ => None };
         match (verb, args) {
+            ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
             ("battery", [mv, percent, charging] | [mv, percent, charging, _]) => {
@@ -556,6 +579,8 @@ impl BoardModel for Cores3 {
                                               ("backlight", Json::Bool(hw.backlight)), ("reset", Json::Bool(hw.lcd_in_reset))])),
         ];
         if let Some(meter) = &hw.dual_kmeter { nodes.push(("dual-kmeter", meter.state())); }
+        if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
+        if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }

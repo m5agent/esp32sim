@@ -142,3 +142,19 @@ The browser WebSocket transport accepts
 matching message type and an `ok` boolean. Sample limits are -20,000 to
 135,000 centi-Celsius. Read bursts latch the sample on the I2C read address
 phase. Native state receipts include addressed transactions and bytes read.
+
+## CoreS3 Ultrasonic-I2C and Relay example fixtures
+
+Create a CoreS3 with `m5stack-cores3+ultrasonic-i2c` to attach the Unit at
+address 0x57 through the Port A GPIO2/GPIO1 pair. A write of 0x01 starts a
+50 ms conversion, followed by a three-byte big-endian reading in thousandths
+of a millimetre. Each fixture starts at 1000 mm. The browser accepts
+`{"t":"ultrasonic-distance","millimeters":321}` and returns an `ok` boolean.
+Distances range from 20 to 4500 mm.
+
+The `m5stack-cores3+relay` fixture reads the guest's driven Port B GPIO9.
+The browser message `{"t":"unit-example-state","unit":"relay"}` returns
+the output level and transition count under `value`. With `unit` set to
+`ultrasonic-i2c`, the receipt includes the configured distance and I²C
+transaction and byte counters. The same observations are available under
+`/board/relay` or `/board/ultrasonic-i2c` in native service snapshots.

@@ -192,6 +192,19 @@ impl<S: Soc> Machine<S> {
                         self.bus.board_command("head-touch", &[&zone, &level]);
                     }
                 }
+                "ultrasonic-distance" if self.bus.board_ref().accepts_command("ultrasonic-distance") => {
+                    if let Some(distance) = field("millimeters") {
+                        let ok = self.bus.board_command("ultrasonic-distance", &[&distance]);
+                        w.send_text(&format!(r#"{{"t":"ultrasonic-distance","ok":{ok}}}"#));
+                    }
+                }
+                "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay")) = field("unit").as_deref() {
+                        let state = self.bus.board_ref().service_state().into_iter()
+                            .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
+                        w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));
+                    }
+                }
                 "dual-kmeter-temperature" if self.bus.board_ref().accepts_command("dual-kmeter-temperature") => {
                     if let Some(value) = field("centi_c") {
                         let ok = self.bus.board_command("dual-kmeter-temperature", &[&value]);
