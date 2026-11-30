@@ -365,6 +365,11 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     if o.exit_on.as_deref() == Some("") || o.inject_ons.iter().any(String::is_empty) { usage_error("--exit-on and --inject-on need a non-empty string"); }
     if o.inject_ons.len() > o.injects.len() { usage_error("each --inject-on needs an --inject: they pair up in the order given"); }
     if !o.inject_ons.is_empty() && o.script.is_some() { usage_error("--inject-on with --script: the waits would hold the script back; put them in the script (waituart0, uart0)"); }
+    if let Some(port) = o.uart1_tcp.as_deref().and_then(|addr| addr.strip_prefix("connect:")) {
+        if o.fixture_fd.is_none() || o.board != "m5stack-papercolor" || !port.parse::<u16>().is_ok_and(|p| p != 0) {
+            usage_error("--uart1-tcp connect:PORT requires the PaperColor Wi-Fi fixture and a loopback peer port");
+        }
+    }
     if o.uart_tcp.is_some() && o.uart_tcp == o.uart1_tcp && !o.uart_tcp.as_deref().is_some_and(|a| a.ends_with(":0")) { usage_error("--uart-tcp and --uart1-tcp need different addresses"); }
     if (o.ble_observe || o.ble_scan) && !o.ble_full { usage_error("BLE central/observer use requires --ble full"); }
     if o.ble_full && o.ble { usage_error("--ble full and --ble are mutually exclusive"); }
@@ -1177,9 +1182,16 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     for (uart, addr) in [(0, &o.uart_tcp), (1, &o.uart1_tcp)] {
         let Some(addr) = addr else { continue };
         let flag = if uart == 0 { "--uart-tcp" } else { "--uart1-tcp" };
-        let b = esp_soc::uart_tcp::UartTcp::bind(addr, uart).unwrap_or_else(|e| usage_error(&format!("{flag} {addr}: {e}")));
-        let at = b.local_addr().map_or_else(|| addr.clone(), |a| a.to_string());
-        eprintln!("[emu] UART{uart} on tcp {at}: connect with socket://{at}");
+        let result = if let Some(port) = addr.strip_prefix("connect:").filter(|_| uart == 1) {
+            let port: u16 = port.parse().unwrap_or_else(|_| usage_error("invalid UART1 fixture port"));
+            esp_soc::uart_tcp::UartTcp::connect_local(port, uart)
+        } else {
+            esp_soc::uart_tcp::UartTcp::bind(addr, uart)
+        };
+        let b = result.unwrap_or_else(|e| usage_error(&format!("{flag} {addr}: {e}")));
+        if let Some(at) = b.local_addr() {
+            eprintln!("[emu] UART{uart} on tcp {at}: connect with socket://{at}");
+        }
         m.host.uart_tcp.push(b);
         // the socket is polled from the real-time pacing step; UART0's bytes are the socket's, not stdout's
         m.rt.enabled = true;

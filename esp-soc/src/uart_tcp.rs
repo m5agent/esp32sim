@@ -10,23 +10,31 @@ const READ_MAX: usize = 64 << 10;
 /// Most guest output held for a client that does not read; older bytes beyond it are dropped.
 const PENDING_MAX: usize = 1 << 20;
 
-pub struct UartTcp { pub uart: usize, listener: TcpListener, client: Option<TcpStream>, pending: Vec<u8> }
+pub struct UartTcp { pub uart: usize, listener: Option<TcpListener>, client: Option<TcpStream>, pending: Vec<u8> }
 
 impl UartTcp {
     /// Listen on `addr` (`HOST:PORT`; port 0 picks a free one, see `local_addr`) for UART `uart`.
     pub fn bind(addr: &str, uart: usize) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
-        Ok(UartTcp { uart, listener, client: None, pending: Vec::new() })
+        Ok(UartTcp { uart, listener: Some(listener), client: None, pending: Vec::new() })
     }
-    pub fn local_addr(&self) -> Option<SocketAddr> { self.listener.local_addr().ok() }
+    /// Connect a UART to the local H4 fixture peer. The peer is started first.
+    pub fn connect_local(port: u16, uart: usize) -> std::io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)),
+                                                std::time::Duration::from_secs(2))?;
+        stream.set_nonblocking(true)?;
+        stream.set_nodelay(true)?;
+        Ok(Self { uart, listener: None, client: Some(stream), pending: Vec::new() })
+    }
+    pub fn local_addr(&self) -> Option<SocketAddr> { self.listener.as_ref()?.local_addr().ok() }
     pub fn connected(&self) -> bool { self.client.is_some() }
 
     /// Take a waiting client when none is connected, append what it sent to `input`, and write held output.
     /// A second client waits in the listen backlog until the first one closes.
     pub fn poll(&mut self, input: &mut Vec<u8>) {
         if self.client.is_none() {
-            if let Ok((s, peer)) = self.listener.accept() {
+            if let Some((s, peer)) = self.listener.as_ref().and_then(|listen| listen.accept().ok()) {
                 if s.set_nonblocking(true).is_ok() {
                     let _ = s.set_nodelay(true);
                     eprintln!("[uart{}-tcp] client {peer} connected", self.uart);
