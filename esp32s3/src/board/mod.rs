@@ -43,6 +43,7 @@ pub use paper_spi::PaperSpi;
 pub mod stopwatch;
 mod stamplc;
 mod stamplc_modbus;
+mod cores3_cardkb;
 mod stackchan;
 pub mod waveshare_amoled18;
 pub mod waveshare_cam;
@@ -82,6 +83,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "stackchan" | "m5stack-stackchan" => Some(Box::new(Cores3::stackchan())),
         "stamplc" | "m5stack-stamplc" => Some(Box::new(stamplc::StamPlc::new())),
         "cores3" | "m5stack-cores3" => Some(Box::new(Cores3::new())),
+        "m5stack-cores3+cardkb" => Some(Box::new(Cores3::new().with_cardkb())),
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),

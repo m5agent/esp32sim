@@ -18,6 +18,7 @@ use super::cores3_dual_kmeter::DualKmeter;
 use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_qrcode::{self, QrCodeModule};
+use super::cores3_cardkb;
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::cores3_modbus;
@@ -181,6 +182,7 @@ pub struct Cores3 {
     relay: Option<Relay>,
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
+    cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -199,7 +201,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None, modbus: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None, modbus: None, cardkb: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -219,6 +221,11 @@ impl Cores3 {
 
     pub(super) fn with_relay(mut self) -> Self {
         self.relay = Some(Relay::default());
+        self
+    }
+
+    pub(super) fn with_cardkb(mut self) -> Self {
+        self.cardkb = Some(Rc::default());
         self
     }
 
@@ -454,6 +461,9 @@ impl BoardModel for Cores3 {
                 v.extend(env.ports().map(|(address, device)| (bus, address, device)));
             }
         }
+        if let Some(keyboard) = &self.cardkb {
+            v.push((0, cores3_cardkb::ADDRESS, Box::new(cores3_cardkb::Port(keyboard.clone()))));
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -538,6 +548,7 @@ impl BoardModel for Cores3 {
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
             || (matches!(verb, "env-sample" | "unit-example-state") && self.env.is_some())
             || (matches!(verb, "rtu-peer" | "unit-example-state") && self.modbus.is_some())
+            || (matches!(verb, "cardkb-key" | "unit-example-state") && self.cardkb.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -563,6 +574,7 @@ impl BoardModel for Cores3 {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
                 _ => peer.request(action, cycle),
             }),
+            ("cardkb-key", [key]) => self.cardkb.as_ref().is_some_and(|keyboard| keyboard.borrow_mut().queue(key)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
@@ -654,6 +666,7 @@ impl BoardModel for Cores3 {
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
+        if let Some(keyboard) = &self.cardkb { nodes.push(("cardkb", keyboard.borrow().state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }

@@ -233,8 +233,12 @@ impl<S: Soc> Machine<S> {
                         w.send_text(&format!(r#"{{"t":"cap-radio-frame","ok":{ok}}}"#));
                     }
                 }
+                "cardkb-key" if self.bus.board_ref().accepts_command("cardkb-key") => {
+                    let ok = field("key").is_some_and(|key| self.bus.board_command("cardkb-key", &[&key]));
+                    w.send_text(&format!(r#"{{"t":"cardkb-key","ok":{ok}}}"#));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb")) = field("unit").as_deref() {
                         let state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));

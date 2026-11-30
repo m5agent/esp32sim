@@ -20,11 +20,13 @@ pub use ble::*;
 pub use ethernet::*;
 pub use nat::*;
 mod s3;
+mod usb_hid;
 #[cfg(target_arch = "wasm32")]
 mod browser_jit;
 use machine::MachineKind;
 pub use network::*;
 pub use s3::*;
+pub use usb_hid::esp32sim_usb_hid_host;
 #[cfg(target_arch = "wasm32")]
 pub use browser_jit::*;
 #[cfg(target_arch = "wasm32")]
@@ -58,6 +60,7 @@ pub struct Emu {
     nat_left: Vec<u8>,
     /// the station's frames go to the page (`esp32sim_netmon`)
     netmon: bool,
+    usb_hid: Option<usb_hid::HidEndpoint>,
     booted: bool,
     /// a mask ROM ELF was loaded: a ROM boot without one would run from empty memory and print nothing
     rom_loaded: bool,
@@ -249,7 +252,7 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
     Box::into_raw(Box::new(Emu {
         m,
         out: Vec::new(), ethernet_out: Vec::new(), ble_out: String::new(), nat: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
-        booted: false, rom_loaded: false,
+        booted: false, rom_loaded: false, usb_hid: None,
         #[cfg(target_arch = "wasm32")]
         jit: BrowserJit::default(),
     }))
