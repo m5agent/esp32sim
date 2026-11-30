@@ -31,7 +31,7 @@ test('StopWatch is selectable and has its own workbench hardware specification',
   const context = vm.createContext({});
   vm.runInContext(workbench.slice(workbench.indexOf('const BOARD ='), workbench.indexOf('const HINTS =')) + '\nglobalThis.spec = BOARD.stopwatch;', context);
   assert.equal(context.spec.board, 'M5Stack StopWatch');
-  assert.match(context.spec.peripherals, /CO5300 468×466 QSPI/);
+  assert.match(context.spec.peripherals, /CO5300 466×466 QSPI/);
   assert.match(context.spec.peripherals, /CST820 touch/);
   assert.match(context.spec.peripherals, /M5PM1 · M5IOE1/);
 });
@@ -42,11 +42,11 @@ test('StopWatch announcement shows the native-size panel and button controls at 
     p.announce('stopwatch');
     assert.equal(p.context.document.title, 'ESP32‑S3 emulator — M5Stack StopWatch');
     assert.equal(p.element('#lcdpanel').style.display, '');
-    assert.equal(p.element('#lcdstat').textContent, 'CO5300 468×466 QSPI · CST820 touch');
-    const quarter = rotate === 90 || rotate === 270;
-    assert.equal(p.element('#lcd').width, quarter ? 466 : 468);
-    assert.equal(p.element('#lcd').height, quarter ? 468 : 466);
-    assert.equal(p.element('#lcd').style.width, (quarter ? 466 : 468) + 'px');
+    assert.equal(p.element('#lcdstat').textContent, 'CO5300 466×466 QSPI · CST820 touch');
+    assert.equal(p.element('#lcd').width, 466);
+    assert.equal(p.element('#lcd').height, 466);
+    assert.equal(p.element('#lcd').style.width, '466px');
+    assert.equal(p.element('#lcd').style.height, '466px');
     assert.equal(p.element('#stopwatchbuttons').style.display, '');
     p.announce('atech14');
     assert.equal(p.element('#stopwatchbuttons').style.display, 'none');

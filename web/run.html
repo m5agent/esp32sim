@@ -348,8 +348,8 @@ function handleMessage(data) {
       if (m.name === 'stopwatch') {
         document.querySelector('h1').textContent = 'ESP32‑S3 emulator — M5Stack StopWatch';
         $('#lcdstat').textContent = PANEL_TEXT.stopwatch;
-        const lcd = $('#lcd'), quarter = lcdRotation === 90 || lcdRotation === 270;
-        lcd.width = quarter ? 466 : 468; lcd.height = quarter ? 468 : 466;
+        const lcd = $('#lcd');
+        lcd.width = 466; lcd.height = 466;
         lcd.style.width = lcd.width + 'px'; lcd.style.height = lcd.height + 'px';
         $('#lcdpanel').style.display = ''; syncTitle();
       }
