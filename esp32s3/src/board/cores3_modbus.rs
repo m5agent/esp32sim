@@ -9,9 +9,10 @@ const BAUD: u32 = 115_200;
 const GAP: u64 = CPU_HZ * 1750 / 1_000_000;
 const REPLY_TIMEOUT: u64 = CPU_HZ * 2;
 const UNIT: u8 = 1;
+const ACSSR_UNIT: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Role { GuestMaster, GuestSlave }
+pub(super) enum Role { GuestMaster, GuestSlave, Acssr }
 
 pub(super) struct Peer {
     role: Role,
@@ -33,11 +34,11 @@ pub(super) struct Peer {
 
 impl Peer {
     pub fn new(role: Role) -> Self {
-        let (rx, tx) = match role { Role::GuestMaster => (18, 17), Role::GuestSlave => (1, 2) };
+        let (rx, tx) = match role { Role::GuestMaster | Role::Acssr => (18, 17), Role::GuestSlave => (1, 2) };
         Self {
             role, rx, tx, active: true, data: Vec::new(), deadline: None, queued: None,
             transmitted: 0, received: 0, invalid: 0, timeouts: 0, last: Vec::new(), expected: None,
-            coils: [true, false, true, false, true], holding: [0x0102, 0x0304, 0x0304, 0x0304, 0x0304],
+            coils: [role != Role::Acssr, false, true, false, true], holding: [if role == Role::Acssr { 0 } else { 0x0102 }, 0x0304, 0x0304, 0x0304, 0x0304],
         }
     }
 
@@ -78,14 +79,15 @@ impl Peer {
         if self.deadline.is_some_and(|deadline| deadline <= cycle) {
             self.deadline = None;
             let data = std::mem::take(&mut self.data);
-            if !(5..=256).contains(&data.len()) || data[0] != UNIT || crc(&data) != 0 {
+            let address = if self.role == Role::Acssr { ACSSR_UNIT } else { UNIT };
+            if !(5..=256).contains(&data.len()) || data[0] != address || crc(&data) != 0 {
                 self.invalid += 1;
-            } else if self.role == Role::GuestMaster || self.expected.is_some_and(|(function, due)| {
+            } else if self.role != Role::GuestSlave || self.expected.is_some_and(|(function, due)| {
                 cycle <= due && (data[1] == function || data[1] == (function | 0x80))
             }) {
                 self.received += 1;
                 self.last = data;
-                if self.role == Role::GuestMaster {
+                if self.role != Role::GuestSlave {
                     let request = self.last[..self.last.len()-2].to_vec();
                     self.queued = self.response(&request);
                 } else {
@@ -114,10 +116,30 @@ impl Peer {
             ("timeouts", Json::counter(self.timeouts)),
             ("last-frame", Json::Str(last)),
             ("first-holding", Json::Int(i64::from(self.holding[0]))),
+            ("first-coil", Json::Bool(self.coils[0])),
         ])
     }
 
+    fn acssr_response(&mut self, data: &[u8]) -> Vec<u8> {
+        match data {
+            [ACSSR_UNIT, 3, 0, 1, 0, 1] => frame(&[ACSSR_UNIT, 3, 2, 0, 1]),
+            [ACSSR_UNIT, 1, 0, 0, 0, 1] => frame(&[ACSSR_UNIT, 1, 1, u8::from(self.coils[0])]),
+            [ACSSR_UNIT, 5, 0, 0, value @ (0 | 255), 0] => {
+                self.coils[0] = *value != 0;
+                frame(data)
+            }
+            [ACSSR_UNIT, 6, 0, 0, high, low] => {
+                self.holding[0] = u16::from_be_bytes([*high, *low]);
+                frame(data)
+            }
+            [ACSSR_UNIT, function @ (1 | 3 | 5 | 6), ..] => frame(&[ACSSR_UNIT, function | 0x80, 2]),
+            [ACSSR_UNIT, function, ..] => frame(&[ACSSR_UNIT, function | 0x80, 1]),
+            _ => Vec::new(),
+        }
+    }
+
     fn response(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if self.role == Role::Acssr { return Some(self.acssr_response(data)); }
         let &[_, function, ah, al, vh, vl, ref extra @ ..] = data else { return None; };
         let address = u16::from_be_bytes([ah,al]);
         let value = usize::from(u16::from_be_bytes([vh,vl]));
