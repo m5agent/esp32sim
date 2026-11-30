@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from hashlib import sha256
+from itertools import groupby
 import json
 from importlib.util import spec_from_file_location, module_from_spec
 from math import cos, pi, sin
@@ -175,21 +176,69 @@ def check_papers3(case, log, pixels, control, control_frame, first_frame, out):
     return check_tones("papers3", case, out / f"{case}.wav")
 
 
-def check_mono_controls(case, pixels, control_frame, first_frame):
+def check_mono_button(pixels, control_frame, first_frame):
     require(all((pixels, first_frame, control_frame)), "Missing two positive frames and the control")
-    if case == "button":
-        # Full frames contain the button status with no other changing content.
-        require(digest(control_frame, 480) == "d583dcd9ee73710c0b3939d5", "Control prompt changed")
-        require(digest(pixels, 480) == "9a9c4580e3d599440ea60e83", "BtnB result missing")
-        require(len(color_counts(first_frame)) > 1 and first_frame not in (pixels, control_frame),
-                "BtnA did not produce a distinct status")
-        return "BtnA and BtnB changed the visible status relative to the idle prompt"
-    expected = ("83e15fd8590691e43d9e9fed", "27399b096a1770848ddfa51a")
-    require(tuple(digest(frame, 480) for frame in (pixels, control_frame)) == expected,
-            "Second measurement and stationary control did not match the reviewed measurements")
+    # Full frames contain the button status with no other changing content.
+    require(digest(control_frame, 480) == "d583dcd9ee73710c0b3939d5", "Control prompt changed")
+    require(digest(pixels, 480) == "9a9c4580e3d599440ea60e83", "BtnB result missing")
     require(len(color_counts(first_frame)) > 1 and first_frame not in (pixels, control_frame),
-            "First measurement did not change the visible readout")
-    return "Both inputs changed the visible measurement relative to the control"
+            "BtnA did not produce a distinct status")
+    return "BtnA and BtnB changed the visible status relative to the idle prompt"
+
+
+# FreeSansBold18pt7b from M5GFX 0.3.0, limited to the glyphs used by the IMU sketch.
+# Each key hashes the width byte and trimmed, row-major mask (one 0/1 byte per pixel).
+MONO_IMU_GLYPHS = {
+    "46e4854908d7": "-", "f749d9c4dbfb": ".", "77ac80613134": ":",
+    "d20cff8fcdee": "0", "27acbacf4fbf": "1", "6e3575a5e084": "2", "cc50e2a594d2": "3",
+    "26b3d1810739": "4", "50296b9b1eaa": "5", "9cab87af8a02": "6", "348e5526478a": "7",
+    "e8ddef1ccae5": "8", "dd293d9ca2cd": "9",
+    "0e62f5ddc8e6": "A", "32ad89f73270": "C", "9a6648d6d798": "E", "0a293d75ae1a": "G",
+    "17783bd73178": "I", "61be69588221": "L", "11183fbed7ff": "N", "5e53c5ce83a3": "O",
+    "46ce529b3888": "P", "5d1f8395f818": "R", "f8f2b2685ad4": "S", "a9778d6edd0d": "T",
+    "09d468ce0719": "X", "43126251dcdc": "Y", "da919843f860": "Z",
+}
+
+
+def mono_imu_text(frame, left, center):
+    # The native 480x800 framebuffer is rotated relative to the sketch's 800x480 canvas.
+    rows = [bytes(frame[3 * (x * 480 + 479 - y)] < 128 for x in range(left, left + 400))
+            for y in range(center - 24, center + 24)]
+    text = []
+    for has_ink, columns in groupby(enumerate(zip(*rows)), key=lambda column: any(column[1])):
+        if not has_ink:
+            continue
+        columns = list(columns)
+        start, end = columns[0][0], columns[-1][0] + 1
+        glyph = [row[start:end] for row in rows]
+        ink_rows = [y for y, row in enumerate(glyph) if any(row)]
+        mask = b"".join(glyph[ink_rows[0]:ink_rows[-1] + 1])
+        signature = sha256(bytes([end - start]) + mask).hexdigest()[:12] if end - start < 256 else ""
+        text.append(MONO_IMU_GLYPHS.get(signature, "?"))
+    return "".join(text)
+
+
+def check_mono_imu(log, control, pixels, control_frame, first_frame, out):
+    require(all((pixels, first_frame, control_frame, log, control)), "Missing IMU captures")
+    first = (out / "imu-first.log").read_text(errors="replace")
+    # M5Unified reads 8 AUX bytes followed by six signed axis values from register 0x04.
+    # At +/-8 g and +/-2000 dps, the scales are 4096 LSB/g and 16.384 LSB/dps.
+    for label, frame, trace, raw, expected in (
+        ("first", first_frame, first, (492, -1393, 2294, -2048, 3072, 4096),
+         ("X:0.12", "Y:-0.34", "Z:0.56", "X:-125.00", "Y:187.50", "Z:250.00")),
+        ("second", pixels, log, (-4014, 3113, -2212, 512, -1024, 1536),
+         ("X:-0.98", "Y:0.76", "Z:-0.54", "X:31.25", "Y:-62.50", "Z:93.75")),
+        ("stationary", control_frame, control, (0, 0, 4096, 0, 0, 0),
+         ("X:0.00", "Y:0.00", "Z:1.00", "X:0.00", "Y:0.00", "Z:0.00")),
+    ):
+        samples = [struct.unpack("<6h", bytes(read[8:])) for read in register_reads(trace, 0x68, 0x04)
+                   if len(read) == 20]
+        require(samples and samples[-1] == raw, f"{label}: expected BMI270 sample {raw}, got {samples[-1:]}")
+        headings = tuple(mono_imu_text(frame, left, 112) for left in (0, 400))
+        require(headings == ("ACCELERATION", "GYROSCOPE"), f"{label}: incorrect IMU column headings {headings}")
+        actual = tuple(mono_imu_text(frame, left, y) for left in (0, 400) for y in (182, 242, 302))
+        require(actual == expected, f"{label}: expected axis readouts {expected}, got {actual}")
+    return "BMI270 reads and all six displayed axes match both injected states and the stationary control"
 
 
 def check_mono_battery(log, control, pixels, control_frame, first_frame, out):
@@ -499,8 +548,10 @@ def verify(board, case, log, pixels, control, early, control_frame, first_frame,
         return "PASS", check_papers3(case, log, pixels, control, control_frame, first_frame, out)
     if (board, case) == ("papermono", "battery"):
         return "PASS", check_mono_battery(log, control, pixels, control_frame, first_frame, out)
-    if board == "papermono" and case in {"button", "imu"}:
-        return "PASS", check_mono_controls(case, pixels, control_frame, first_frame)
+    if (board, case) == ("papermono", "button"):
+        return "PASS", check_mono_button(pixels, control_frame, first_frame)
+    if (board, case) == ("papermono", "imu"):
+        return "PASS", check_mono_imu(log, control, pixels, control_frame, first_frame, out)
     if case == "rtc-2":
         require(control is not None and "RTC synced from SNTP" not in control,
                 "No disconnected RTC control or it unexpectedly synced")

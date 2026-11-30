@@ -43,7 +43,7 @@ RTC_EPOCH = 1778241600
 FIRST = {
     "paperdiy": {"button": 5.5, "display-2": 6, "quickstart-longtextscroll": 7},
     "papers3": {"battery": 8.8, "imu": 6, "sdcard": 12, "quickstart-bargraph": 7},
-    "papermono": {"battery": 13, "button": 6.5, "imu": 6, "quickstart-bargraph": 7, "touch": 11, "wakeup": 25,
+    "papermono": {"battery": 13, "button": 6.5, "imu": 8, "quickstart-bargraph": 7, "touch": 11, "wakeup": 25,
                   "display-2": 6.5, "nfc-1": 16, "nfc-2": 25, "nfc-3": 43,
                   "m5pm1_m5ioe1-2": 12, "m5pm1_m5ioe1-3": 12},
     "papercolor": {"sht40": 34, "microsd": 65},
@@ -84,6 +84,9 @@ def run(board, binary, firmware, out, cases, args):
         png, log = (out / f"{stem}.{ext}" for ext in ("png", "log"))
         if case == "stock":
             limit = 100 if board == "papercolor" else 24
+        elif (board, case) == ("papermono", "imu"):
+            # Allow the sketch to sample the held input and finish the SSD1677 refresh.
+            limit = 14.5
         elif board == "papercolor" and case == "sht40":
             limit = 34
         elif (board, case) in RTC_WIFI:
@@ -139,7 +142,9 @@ def run(board, binary, firmware, out, cases, args):
                 traced = "_Z4loopv" if case in {"m5pm1", "wakeup"} else "_Z5setupv"
                 command += ["--elf", str(elf), "--trace-fn", traced]
         debug = []
-        if (board, case) in RTC_WIFI or case.startswith(("m5pm1", "nfc-")) or case in {"rtc-1", "sht40", "rgb_led", "wakeup-2"} or (board, case) == ("papermono", "battery"):
+        if ((board, case) in RTC_WIFI or case.startswith(("m5pm1", "nfc-"))
+                or case in {"rtc-1", "sht40", "rgb_led", "wakeup-2"}
+                or (board == "papermono" and case in {"battery", "imu"})):
             debug.append("i2c")
         if case in {"wakeup", "wakeup-1"}:
             debug.append("rtc-sleep")
@@ -180,7 +185,11 @@ def run(board, binary, firmware, out, cases, args):
             else:
                 lines = ["8.0 touch 60 120 1", "9.5 touch 60 120 0",
                          "11.0 touch 190 320 1", "12.5 touch 190 320 0"]
-        if case == "sht40":
+        if (board, case) == ("papermono", "imu"):
+            lines = ["3.0 imu 0.12 -0.34 0.56 -125 187.5 250"]
+            if kind == "input":
+                lines.append("8.0 imu -0.98 0.76 -0.54 31.25 -62.5 93.75")
+        elif case == "sht40":
             lines = ["0.1 sht40 32 71"] if kind == "input" else ["0.1 sht40 18 35"]
         if case in {"nfc-1", "nfc-2"}:
             uid = "04331144556677" if kind == "first" else "04998877665544"
@@ -216,7 +225,7 @@ def run(board, binary, firmware, out, cases, args):
                 card = out / f"{stem}.img"
                 shutil.copyfile(args.sd, card)
                 command += ["--sd-rw", str(card)]
-            if case == "imu":
+            if (board, case) == ("papers3", "imu"):
                 command += ["--imu-motion", "1"]
             if case == "mic" and args.mic and kind == "input":
                 command += ["--mic-wav", str(args.mic)]
