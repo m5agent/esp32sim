@@ -220,6 +220,14 @@ modeled packet path through the two guests.
 
 ### CoreS3 QRCode Module
 
+The optional `m5stack-cores3+fingerprint2` profile attaches the Unit's
+115200 baud UART to CoreS3 Port A (guest TX GPIO2, RX GPIO1).
+`{"t":"fingerprint2-input","action":"sample-a"}`, `sample-b` and
+`release` present or remove synthetic samples.
+`unit-example-state` with `unit:"fingerprint2"` reports feature, slot,
+template and image transfer state. The model delivers UART bytes at the
+configured baud rate. The source uses synthetic samples and raster data.
+
 The optional `m5stack-cores3+mini-scales` profile adds the U177 Unit at
 Port A I²C address `0x26`. `{"t":"mini-scales-adc","adc":102000}` changes
 the 24-bit ADC sample. The actual guest driver reads its raw sample and
