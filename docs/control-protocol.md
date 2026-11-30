@@ -329,4 +329,7 @@ per-chip I²C read counts.
 session-local radio peer frame format. CoreS3 uses M-Bus SPI pins SCLK36,
 MOSI37 and MISO35. CC1101 uses CS5, GDO0 on GPIO7 and GDO2 on GPIO10.
 LoRa868 V1.2 uses CS1, reset on GPIO5, BUSY on GPIO2 and DIO1 on GPIO10.
+`m5stack-cores3+lora1262` attaches M5IOE1 at `0x74` on M-Bus I²C and
+wires its G2, G3 and G5 outputs to SX1262 reset, RF switch and power.
+SX1262 uses CS0, BUSY on GPIO2 and DIO1 on GPIO14.
 The peer checks the channel and receiver state before accepting a frame.

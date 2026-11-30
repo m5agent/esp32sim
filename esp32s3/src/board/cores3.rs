@@ -242,7 +242,13 @@ impl Cores3 {
         self
     }
     pub(super) fn with_mbus_radio(mut self, kind: CoreS3Radio) -> Self {
-        self.mbus_radio = Some(Box::new(Cap::with_cores3_wiring(kind)));
+        let expander = matches!(kind, CoreS3Radio::LoRa1262).then(|| {
+            let outputs = Rc::new(std::cell::Cell::new(0));
+            let chip = esp_periph::i2c::m5::M5ioe1::new(Default::default(), 0).with_outputs(outputs.clone());
+            self.hw.borrow_mut().others.push((0x74, Box::new(chip)));
+            outputs
+        });
+        self.mbus_radio = Some(Box::new(Cap::with_cores3_wiring(kind, expander)));
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {

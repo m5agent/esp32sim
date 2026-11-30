@@ -1,6 +1,6 @@
 //! Cardputer-ADV EXT bus pinout from UIFlow2 release/2.5.3
 //! m5stack/libs/cap/{lora868,cc1101}.py.
-use std::{fmt::Write, io};
+use std::{cell::Cell, fmt::Write, io, rc::Rc};
 
 use esp_soc::devices::radio_peer::{RadioPeer, CC1101, SX1262};
 use esp_soc::board::{BoardEdge, SpiPins};
@@ -35,10 +35,13 @@ const CORES3: RadioWiring = RadioWiring {
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum CoreS3Radio { Cc1101, LoRa868V12 }
+pub(super) enum CoreS3Radio { Cc1101, LoRa868V12, LoRa1262 }
 const GPS_RX: u8 = 15;
 const GPS_BAUD: u32 = 115_200;
 const GPS_BYTE_CYCLES: u64 = (CPU_HZ * 10).div_ceil(GPS_BAUD as u64);
+const MODULE_RESET: u16 = 1 << 2;
+const MODULE_SWITCH: u16 = 1 << 3;
+const MODULE_POWER: u16 = 1 << 5;
 const US: u64 = CPU_HZ / 1_000_000;
 const MS: u64 = CPU_HZ / 1_000;
 
@@ -69,6 +72,7 @@ impl WebRadioPeer {
 
 pub(super) struct Cap {
     wiring: RadioWiring,
+    expander: Option<Rc<Cell<u16>>>,
     name: &'static str,
     radio: Radio,
     nfc: Option<St25r3916>,
@@ -106,11 +110,11 @@ impl Cap {
 
     fn attached(name: &'static str, radio: Radio, nfc: Option<St25r3916>, wiring: RadioWiring, peer: Option<RadioPeer>) -> Self {
         Self { name, radio, nfc, peer, web_peer: None, gps: None, selected: 0,
-            powered: wiring.reset_or_power.is_none(), wiring, reset: false, driven: 0, spi_bytes: 0,
+            powered: wiring.reset_or_power.is_none(), wiring, expander: None, reset: false, driven: 0, spi_bytes: 0,
             tx: 0, linked_tx: 0, rx: 0, gps_bytes: 0 }
     }
 
-    pub fn with_cores3_wiring(kind: CoreS3Radio) -> Self {
+    pub fn with_cores3_wiring(kind: CoreS3Radio, expander: Option<Rc<Cell<u16>>>) -> Self {
         // CoreS3 M-Bus routes from UIFlow2 v2.5.3 module/mbus.py and the
         // official CC1101 and LoRa868 V1.2 example's constructor pins.
         let (name, radio, wiring) = match kind {
@@ -118,30 +122,47 @@ impl Cap {
             CoreS3Radio::LoRa868V12 => ("lora868", Radio::LoRa(Box::default()), RadioWiring {
                 select: 1, reset_or_power: Some(5), signal_0: 2, signal_1: 10, ..CORES3
             }),
+            CoreS3Radio::LoRa1262 => ("lora1262", Radio::LoRa(Box::default()), RadioWiring {
+                select: 0, signal_0: 2, signal_1: 14, ..CORES3
+            }),
         };
         let mut module = Self::attached(name, radio, None, wiring, None);
+        module.expander = expander;
         module.enable_web_peer();
         module
     }
     pub fn enable_web_peer(&mut self) { self.web_peer = Some(WebRadioPeer::default()); }
     pub fn has_web_peer(&self) -> bool { self.web_peer.is_some() }
     pub fn uses_uart(&self) -> bool { matches!(self.radio, Radio::LoRa(_)) }
-    fn active(&self) -> bool { if self.uses_uart() { !self.reset } else { self.powered } }
+    fn active(&self) -> bool {
+        let module_connected = self.expander.as_ref().is_none_or(|output| {
+            output.get() & (MODULE_POWER | MODULE_SWITCH) == MODULE_POWER | MODULE_SWITCH
+        });
+        module_connected && if self.uses_uart() { !self.reset } else { self.powered }
+    }
+    fn set_lora_reset(&mut self, now: u64, reset: bool) {
+        if reset == self.reset { return; }
+        if let Radio::LoRa(radio) = &mut self.radio { radio.reset(now); }
+        if let Some(peer) = &mut self.web_peer { peer.reset(); }
+        self.reset = reset;
+    }
+    fn sync_expander(&mut self, now: u64) {
+        if let Some(output) = &self.expander {
+            let reset_or_off = output.get() & (MODULE_RESET | MODULE_POWER) != MODULE_RESET | MODULE_POWER;
+            self.set_lora_reset(now, reset_or_off);
+        }
+    }
     pub fn gpio(&mut self, now: u64, routes: &PinRoutes<'_>) {
         let reset_or_power = self.wiring.reset_or_power.and_then(|pin| routes.software_pad_output(pin));
         let selected = [self.wiring.select, NFC_CS].into_iter().filter(|&pin| routes.software_pad_output(pin) == Some(false))
             .fold(0, |mask, pin| mask | 1 << pin);
         let deselected = self.selected & !selected;
         self.selected = selected;
+        if self.expander.is_some() { self.sync_expander(now); }
+        else if self.uses_uart() { self.set_lora_reset(now, reset_or_power == Some(false)); }
         match &mut self.radio {
             Radio::LoRa(radio) => {
-                let reset = reset_or_power == Some(false);
-                if reset != self.reset {
-                    radio.reset(now);
-                    if let Some(peer) = &mut self.web_peer { peer.reset(); }
-                }
-                self.reset = reset;
-                if !reset && deselected & (1 << self.wiring.select) != 0 { radio.deselect(now, US); }
+                if !self.reset && deselected & (1 << self.wiring.select) != 0 { radio.deselect(now, US); }
             }
             Radio::SubGhz(radio) => {
                 let power = self.wiring.reset_or_power.is_none() || reset_or_power == Some(true);
@@ -163,6 +184,7 @@ impl Cap {
         let sel = pins.cs & ((1 << self.wiring.select) | nfc_mask);
         if pins.sclk & (1 << self.wiring.spi_clock) == 0 || sel == 0 { return None; }
         let mut rx = vec![0xff; rx_len];
+        self.sync_expander(now);
         if !self.active() || sel.count_ones() != 1 || pins.cs & self.wiring.other_selects != 0 { return Some(rx); }
         let clocked = tx.len().max(rx_len);
         self.spi_bytes += clocked as u64;
@@ -205,6 +227,7 @@ impl Cap {
             .chain(self.peer.as_ref().and_then(RadioPeer::deadline)).chain(self.gps.as_ref().map(|(due, _)| *due)).min()
     }
     pub fn advance(&mut self, now: u64) {
+        self.sync_expander(now);
         if let Some(nfc) = &mut self.nfc { nfc.advance(now); }
         let tx = match &mut self.radio {
             Radio::LoRa(radio) => radio.advance(now), Radio::SubGhz(radio) => radio.advance(now),
