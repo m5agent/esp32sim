@@ -16,6 +16,7 @@ const TX: u8 = 17;
 const BAUD: u32 = 9600;
 const CHARACTER: u64 = (CPU_HZ * 10).div_ceil(BAUD as u64);
 const PACKET_GAP: u64 = CHARACTER * 4;
+const RECEIVE_GAP: u64 = CHARACTER * 20;
 const MAX_PAYLOAD: usize = 200;
 const PACKET_TYPE: u8 = 3;
 // The documented pair addresses a preconfigured 0x9999 receiver on channel 0.
@@ -24,9 +25,11 @@ const RECEIVER: [u8; 3] = [0x99, 0x99, 0];
 #[derive(Default)]
 pub(super) struct E220 {
     outgoing: Vec<u8>,
+    destination: Option<[u8; 3]>,
     send_at: Option<u64>,
     incoming: VecDeque<u8>,
     receive_at: Option<u64>,
+    next_reception: u64,
     sent: u64,
     web: WebRadioPeer,
 }
@@ -37,9 +40,12 @@ impl E220 {
             return;
         }
         self.advance(cycle);
-        // Keep one extra byte so an out-of-range frame is dropped in full.
-        if self.outgoing.len() <= RECEIVER.len() + MAX_PAYLOAD {
-            self.outgoing.push(byte);
+        self.outgoing.push(byte);
+        if self.destination.is_none() && self.outgoing.len() == RECEIVER.len() {
+            self.destination = Some([self.outgoing[0], self.outgoing[1], self.outgoing[2]]);
+            self.outgoing.clear();
+        } else if self.outgoing.len() == MAX_PAYLOAD {
+            self.publish_payload();
         }
         self.send_at = Some(cycle.saturating_add(PACKET_GAP));
     }
@@ -53,14 +59,20 @@ impl E220 {
             return;
         }
         self.send_at = None;
-        let packet = std::mem::take(&mut self.outgoing);
-        let Some((address, payload)) = packet.split_at_checked(RECEIVER.len()) else { return; };
-        if payload.is_empty() || payload.len() > MAX_PAYLOAD {
+        self.publish_payload();
+        self.destination = None;
+        self.outgoing.clear();
+    }
+
+    fn publish_payload(&mut self) {
+        let Some(address) = self.destination else { return; };
+        if self.outgoing.is_empty() {
             return;
         }
         let mut channel = [0; 10];
-        channel[..RECEIVER.len()].copy_from_slice(address);
-        self.web.capture(PACKET_TYPE, channel, payload);
+        channel[..RECEIVER.len()].copy_from_slice(&address);
+        self.web.capture(PACKET_TYPE, channel, &self.outgoing);
+        self.outgoing.clear();
         self.sent = self.sent.saturating_add(1);
     }
 
@@ -70,7 +82,7 @@ impl E220 {
 
     pub fn receive_web_frame(&mut self, cycle: u64, frame: &str) -> bool {
         const HEADER: usize = 22;
-        if !frame.is_ascii() || !frame.len().is_multiple_of(2) || self.receive_at.is_some()
+        if !frame.is_ascii() || !frame.len().is_multiple_of(2) || self.receive_at.is_some() || cycle < self.next_reception
             || !(HEADER + 2..=HEADER + MAX_PAYLOAD * 2).contains(&frame.len()) {
             return false;
         }
@@ -90,7 +102,12 @@ impl E220 {
         let at = self.receive_at.filter(|at| cycle >= *at)?;
         let count = (((cycle - at) / CHARACTER + 1) as usize).min(self.incoming.len());
         let data = self.incoming.drain(..count).collect();
-        self.receive_at = (!self.incoming.is_empty()).then(|| at.saturating_add(count as u64 * CHARACTER));
+        if self.incoming.is_empty() {
+            self.receive_at = None;
+            self.next_reception = cycle.saturating_add(RECEIVE_GAP);
+        } else {
+            self.receive_at = Some(at.saturating_add(count as u64 * CHARACTER));
+        }
         Some(UartInput::new(RX, BAUD, data))
     }
 }
@@ -127,4 +144,19 @@ mod tests {
         assert_eq!((incoming.pin, incoming.baud), (18, 9600));
         assert_eq!(incoming.data, b"Hi");
     }
+    #[test]
+    fn continuous_serial_writes_flush_whole_subpackets_without_an_idle_gap() {
+        let mut unit = E220::default();
+        let route = UartRoute::new(UART, 1 << TX, Some(RX), Some(BAUD));
+        for (index, byte) in RECEIVER.into_iter().chain([b'A'; MAX_PAYLOAD]).enumerate() {
+            unit.transmit(index as u64 * CHARACTER, route, byte);
+        }
+        assert_eq!(unit.sent, 1);
+        unit.transmit((MAX_PAYLOAD + 3) as u64 * CHARACTER, route, b'B');
+        unit.advance(unit.deadline().unwrap());
+        assert_eq!(unit.sent, 2);
+        let last_packet = unit.web_state();
+        assert!(last_packet.get("frameHex").and_then(Json::as_str).unwrap().ends_with("42"));
+    }
+
 }

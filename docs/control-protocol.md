@@ -636,7 +636,8 @@ reply using `review-tcp-state`. The route stays inside the virtual network.
 
 The `m5stack-cores3+e220-433` profile connects a preconfigured fixed-address
 Unit to Port C on TX17, RX18 at 9600 baud. The firmware writes a two-byte
-target address and channel byte before the payload. The peer bridge uses
+target address and channel byte before the payload. A full 200-byte
+subpacket or UART idle gap releases data to the peer. The peer bridge uses
 the existing `cap-radio-state` and `cap-radio-frame` messages with packet
 kind `03`. This example pairs to receiver address `0x9999` on channel zero.
 A matching packet delivers only the payload through the guest UART RX.
