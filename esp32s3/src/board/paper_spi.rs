@@ -145,6 +145,7 @@ pub struct PaperSpi {
     i2c: PaperI2c,
     pmic: Arc<Mutex<M5pm1State>>,
     pmic_device: Rc<RefCell<M5pm1>>,
+    power_key_release: Option<VirtualCycle>,
     rtc: Rc<RefCell<Rx8130>>,
     expander: Rc<Cell<u16>>,
     touch: Ft5x06Points,
@@ -192,7 +193,7 @@ impl PaperSpi {
         let pmic_device = Rc::new(RefCell::new(M5pm1::new(pmic.clone())));
         Self {
             display, i2c: PaperI2c::new(pins),
-            pmic, pmic_device, expander: Default::default(),
+            pmic, pmic_device, power_key_release: None, expander: Default::default(),
             touch, touch_chip, imu_chip: Rc::new(RefCell::new(Bmi270::new(imu.clone(), CPU_HZ).with_sampled_any_motion())), imu,
             env: Rc::new(Cell::new([23.0, 45.0])), measurements: Default::default(),
             rtc: Rc::new(RefCell::new(Rx8130::new(CPU_HZ))), now,
@@ -354,6 +355,7 @@ impl BoardModel for PaperSpi {
     fn next_deadline(&self) -> Option<u64> {
         self.display_deadline().into_iter()
             .chain(self.pmic.lock().unwrap().power_deadline())
+            .chain(self.power_key_release)
             .chain(self.rtc.borrow().next_irq_check())
             .chain(self.nfc.borrow().deadline())
             .chain(self.radio.as_ref().and_then(|r| r.chip.deadline(self.now.get())))
@@ -367,6 +369,10 @@ impl BoardModel for PaperSpi {
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.now.set(cycle);
+        if self.power_key_release.is_some_and(|release| cycle >= release) {
+            self.power_key_release = None;
+            self.pmic_device.borrow_mut().set_power_key_pressed(false);
+        }
         let rtc_high = {
             let mut rtc = self.rtc.borrow_mut();
             rtc.advance(cycle);
@@ -469,10 +475,14 @@ impl BoardModel for PaperSpi {
     fn accepts_command(&self, verb: &str) -> bool {
         match verb { "paper-tag" | "imu" => self.mono_board(), "sht40" => !self.mono_board(), "paper-battery" | "pwrkey" => true, _ => false }
     }
-    fn board_command(&mut self, _cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
+    fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
         match (verb, args) {
-            ("pwrkey", []) => {
-                self.pmic_device.borrow_mut().power_key();
+            ("pwrkey", [] | [_]) => {
+                let duration = args.first().map_or(Ok(200), |ms| ms.parse::<u32>());
+                let Ok(duration @ 1..) = duration else { return false; };
+                if self.power_key_release.is_some() { return false; }
+                self.power_key_release = Some(cycle.saturating_add(u64::from(duration) * MS));
+                self.pmic_device.borrow_mut().set_power_key_pressed(true);
                 true
             }
             ("paper-tag", [uid]) if self.mono_board() => {
@@ -611,6 +621,48 @@ impl BoardModel for PaperSpi {
                 }
                 report
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_pmic(device: &mut dyn I2cDevice, register: u8) -> u8 {
+        assert!(device.start(false));
+        assert!(device.write(register));
+        assert!(device.start(true));
+        let value = device.read();
+        device.stop();
+        value
+    }
+
+    #[test]
+    fn pmic_power_key_tracks_duration_and_latches_event_on_both_paper_boards() {
+        for mut board in [PaperSpi::mono(None).unwrap(), PaperSpi::color()] {
+            let (_, _, mut pmic) = board.i2c_devices().into_iter()
+                .find(|(_, address, _)| *address == M5pm1::ADDRESS).unwrap();
+            let start = 5 * MS;
+            board.advance_to(start);
+            assert!(!board.board_command(start, "pwrkey", &["0"]));
+            assert!(!board.board_command(start, "pwrkey", &["invalid"]));
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 0);
+
+            assert!(board.board_command(start, "pwrkey", &["25"]));
+            assert!(!board.board_command(start, "pwrkey", &[]));
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 0x81);
+            board.advance_to(start + 25 * MS - 1);
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 1);
+            let release = start + 25 * MS;
+            board.advance_to(release);
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 0);
+
+            assert!(board.board_command(release, "pwrkey", &[]));
+            assert_eq!(board.power_key_release, Some(release + 200 * MS));
+            board.advance_to(release + 200 * MS);
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 0x80);
+            assert_eq!(read_pmic(&mut *pmic, 0x48), 0);
         }
     }
 }

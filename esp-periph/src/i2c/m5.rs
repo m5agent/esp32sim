@@ -201,6 +201,15 @@ impl M5pm1 {
         self.registers.regs[0x48] |= 0x80;
         if was_off { self.wake(4); }
     }
+    /// BTN_STATUS bit 0 is the live pin level. Bit 7 remains read-to-clear.
+    pub fn set_power_key_pressed(&mut self, pressed: bool) {
+        if pressed {
+            self.registers.regs[0x48] |= 1;
+            self.power_key();
+        } else {
+            self.registers.regs[0x48] &= !1;
+        }
+    }
     pub fn set_wake_source(&mut self, bits: u8) {
         self.registers.regs[0x05] = bits & 0x7f;
     }
