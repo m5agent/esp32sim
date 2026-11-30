@@ -59,6 +59,7 @@ pub struct I2c<const N: usize = 8> {
 struct Program<const N: usize> {
     cmd: [u32; N],
     fifo_wait: Option<FifoWait>,
+    recovering: bool,
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     external_clock_config: Option<u32>,
 }
@@ -73,7 +74,7 @@ impl I2c<16> { pub fn new_classic() -> Self { Self::with_slots() } }
 macro_rules! i2c_impl { ($n:literal) => {
 impl I2c<$n> {
     fn with_slots() -> Self {
-        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, external_clock_config: None }),
+        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, external_clock_config: None }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
               command_index: 0, byte_index: 0 }
     }
@@ -149,8 +150,24 @@ impl I2c<$n> {
                 // this readback policy is inferred, not a silicon claim for a reserved bit.
                 let reset_mask = if $n == 16 { 0 } else { 1 << 10 };
                 let reset = v & reset_mask != 0;
-                self.regs.write(off, v & !((1 << 5) | reset_mask));
-                if reset { self.remaining = None; self.cur.clear(); self.expect_addr = false; self.nack = false; }
+                let update_mask = if $n == 16 { 0 } else { 1 << 11 };
+                self.regs.write(off, v & !((1 << 5) | reset_mask | update_mask));
+                if reset {
+                    self.remaining = None;
+                    self.program.recovering = false;
+                    self.cur.clear();
+                    self.expect_addr = false;
+                    self.nack = false;
+                }
+                if v & update_mask != 0 && !self.is_active() && self.regs.read(0x80) & 1 != 0 {
+                    // IDF v5.5.4 ESP32-C6 i2c_reg.h SCL_SP_CONF (0x80)
+                    // and i2c_ll_master_clr_bus: latch recovery on CONF_UPGATE.
+                    let pulses = (self.regs.read(0x80) >> 1) & 31;
+                    let high = self.regs.read(0x38);
+                    let period = (self.regs.read(0) & 0x1ff) + 1 + (high & 0x1ff) + ((high >> 9) & 0x7f);
+                    self.program.recovering = true;
+                    self.remaining = Some(self.clock_ticks(u64::from(period * pulses)));
+                }
                 if v & (1 << 5) != 0 { self.run(); }
             }               // CTR.TRANS_START
             0x18 => { if v & (1 << 13) != 0 { self.tx.clear(); } if v & (1 << 12) != 0 { self.rx.clear(); } self.regs.write(off, v & !(3 << 12)); }
@@ -269,6 +286,12 @@ impl I2c<$n> {
         while let Some(remaining) = self.remaining {
             if ticks < remaining { self.remaining = Some(remaining - ticks); return; }
             ticks -= remaining;
+            if $n != 16 && self.program.recovering {
+                self.program.recovering = false;
+                self.regs.write(0x80, self.regs.read(0x80) & !1);
+                self.remaining = None;
+                break;
+            }
             if $n == 16 {
                 if self.program.fifo_wait.take().is_some() {
                     self.remaining = None;
@@ -381,8 +404,26 @@ impl I2cDevice for Reg8Device {
 
 
 #[cfg(test)]
-mod classic_tests {
+mod tests {
     use super::*;
+    #[test]
+    fn modern_bus_clear_self_clears_after_the_programmed_pulses() {
+        let mut i2c = I2c::new();
+        i2c.write(0x00, 199);
+        i2c.write(0x38, 200);
+        i2c.write(0x80, 9 << 1 | 1);
+        assert!(!i2c.is_active());
+        i2c.write(0x04, 1 << 11);
+        let ticks = 9 * 400 * 2; // 40 MHz source and 80 MHz APB.
+        i2c.advance(ticks - 1);
+        assert!(i2c.is_active());
+        assert_eq!(i2c.read(0x80), 9 << 1 | 1);
+        i2c.advance(1);
+        assert!(!i2c.is_active());
+        assert_eq!(i2c.read(0x80), 9 << 1);
+        assert_eq!(i2c.int_raw, 0);
+    }
+
     #[test]
     fn classic_executes_sixteen_slots_and_old_stop_opcode() {
         let mut classic = I2c::new_classic();
