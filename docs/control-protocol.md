@@ -220,6 +220,15 @@ modeled packet path through the two guests.
 
 ### CoreS3 QRCode Module
 
+The optional `m5stack-cores3+mini-scales` profile adds the U177 Unit at
+Port A I²C address `0x26`. `{"t":"mini-scales-adc","adc":102000}` changes
+the 24-bit ADC sample. The actual guest driver reads its raw sample and
+weight registers and writes the four-byte calibration gain through the
+controller. `unit-example-state` with `unit:"mini-scales"` returns the
+current ADC value, weight in milligrams, gain in thousandths of an ADC
+count per gram, average setting and bytes read. The ADC and register
+model uses synthetic measurements.
+
 The optional `m5stack-cores3+qrcode-module` profile attaches the Module's
 PI4IOE5V6408 at M-Bus I²C address `0x43`. P0 controls scanner power and P4
 provides the active-low trigger. The M14 serial endpoint uses the guest's

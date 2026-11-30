@@ -17,6 +17,7 @@
 use super::cores3_dual_kmeter::DualKmeter;
 use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
+use super::cores3_mini_scales::{MiniScales, MiniScalesPort};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
@@ -179,6 +180,7 @@ pub struct Cores3 {
     stackchan: Option<StackChan>,
     module_llm: Option<Box<ModuleLlm>>,
     ultrasonic: Option<Rc<RefCell<Ultrasonic>>>,
+    mini_scales: Option<Rc<RefCell<MiniScales>>>,
     relay: Option<Relay>,
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
@@ -201,7 +203,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None, modbus: None, cardkb: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, relay: None, env: None, modbus: None, cardkb: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -239,6 +241,11 @@ impl Cores3 {
 
     pub fn with_dual_kmeter(self) -> Self {
         self.hw.borrow_mut().dual_kmeter = Some(DualKmeter::default());
+        self
+    }
+
+    pub(super) fn with_mini_scales(mut self) -> Self {
+        self.mini_scales = Some(Rc::default());
         self
     }
 
@@ -464,6 +471,9 @@ impl BoardModel for Cores3 {
         if let Some(keyboard) = &self.cardkb {
             v.push((0, cores3_cardkb::ADDRESS, Box::new(cores3_cardkb::Port(keyboard.clone()))));
         }
+        if let Some(unit) = &self.mini_scales {
+            for bus in 0..2 { v.push((bus, MiniScales::ADDRESS, Box::new(MiniScalesPort(unit.clone())))); }
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -543,6 +553,7 @@ impl BoardModel for Cores3 {
             || (self.stackchan.is_none() && verb == "module-llm")
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
+            || (self.mini_scales.is_some() && matches!(verb, "mini-scales-adc" | "unit-example-state"))
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
@@ -569,6 +580,7 @@ impl BoardModel for Cores3 {
         match (verb, args) {
             ("env-sample", [temperature, humidity]) => self.env.as_mut().is_some_and(|env| env.set_sample(temperature, humidity)),
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
+            ("mini-scales-adc", [value]) => self.mini_scales.as_ref().is_some_and(|unit| unit.borrow_mut().sample(value)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -663,6 +675,7 @@ impl BoardModel for Cores3 {
         if let Some(module) = &hw.qrcode { nodes.push(("qrcode-module", module.state())); }
         if let Some(module) = &hw.faces { nodes.push(("faces-module", module.state())); }
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
+        if let Some(unit) = &self.mini_scales { nodes.push(("mini-scales", unit.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
