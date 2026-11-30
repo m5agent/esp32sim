@@ -369,6 +369,14 @@ impl BoardModel for StamPlc {
     fn set_service_property(&mut self, path: &str, property: &str, value: &str) -> bool {
         let mut devices = self.devices.borrow_mut();
         match (path, property) {
+            ("/board/lm75", "temperature-c") => {
+                let Ok(celsius) = value.parse::<f64>() else { return false; };
+                if !celsius.is_finite() { return false; }
+                devices.temp.set_millicelsius((celsius * 1000.0).round() as i32);
+                drop(devices);
+                self.irq();
+                true
+            }
             ("/board/ina226", _) => devices.ina.set_service_property(property, value),
             ("/board/rtc", "unix-time") => devices.rtc.set_unix_time(value),
             ("/board/aw9523", "input-bits") => match value.parse() {
