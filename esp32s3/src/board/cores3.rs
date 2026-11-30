@@ -700,8 +700,7 @@ impl BoardModel for Cores3 {
             || (self.pwm_unit.is_some() && verb == "unit-example-state")
             || self.port_b_unit.as_ref().is_some_and(|unit| verb == "unit-example-state" || match unit.kind {
                 cores3_port_b_units::Kind::Key => verb == "port-b-key",
-                cores3_port_b_units::Kind::Fader => verb == "port-b-adc",
-                cores3_port_b_units::Kind::Flashlight => false,
+                kind => kind.has_adc() && verb == "port-b-adc",
             })
             || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
             || (self.usb_module.is_some() && matches!(verb, "usb-module-input" | "unit-example-state"))

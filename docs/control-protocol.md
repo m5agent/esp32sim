@@ -399,3 +399,15 @@ one-byte presence check in the bundled M5GFX driver.
 Query `unit-example-state` with the Unit name to read the dimensions,
 I²C counters, and controller frame. Each byte of `frame` stores eight
 consecutive pixels in a row with the leftmost pixel in bit 0.
+
+### CoreS3 Watering, Grove2Grove and Catch Units
+
+The Watering and Grove2Grove profiles use the existing `port-b-adc`
+request for a raw reading on GPIO8. Their `unit-example-state` replies
+report the last ADC conversion and the guest-driven GPIO9 output. Use
+`watering-unit` or `grove2grove-unit` for the state name.
+
+The `catch-unit` profile reports the LEDC waveform routed to GPIO9 using
+the same frequency and pulse-width fields as the Servo Units. These
+fixtures observe data through ADC, GPIO and LEDC. They carry no pump,
+current draw or clamp mechanics model.

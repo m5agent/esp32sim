@@ -8,6 +8,7 @@ use crate::periph::CPU_HZ;
 pub(super) enum Kind {
     Servo180,
     Servo360,
+    Catch,
 }
 
 impl Kind {
@@ -15,12 +16,13 @@ impl Kind {
         match self {
             Self::Servo180 => "servo180",
             Self::Servo360 => "servo360",
+            Self::Catch => "catch-unit",
         }
     }
 
     fn pin(self) -> u8 {
         match self {
-            Self::Servo180 => 9, // Port B output.
+            Self::Servo180 | Self::Catch => 9, // Port B output.
             Self::Servo360 => 2, // Port A output.
         }
     }

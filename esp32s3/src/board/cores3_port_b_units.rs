@@ -12,14 +12,22 @@ pub(super) enum Kind {
     Key,
     Fader,
     Flashlight,
+    Watering,
+    Grove2Grove,
 }
 
 impl Kind {
+    pub fn has_adc(self) -> bool {
+        matches!(self, Self::Fader | Self::Watering | Self::Grove2Grove)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Key => "key-unit",
             Self::Fader => "fader-unit",
             Self::Flashlight => "flashlight-unit",
+            Self::Watering => "watering-unit",
+            Self::Grove2Grove => "grove2grove-unit",
         }
     }
 }
@@ -38,7 +46,7 @@ impl PortBUnit {
         let count = match kind {
             Kind::Key => 1,
             Kind::Fader => 14,
-            Kind::Flashlight => 0,
+            Kind::Flashlight | Kind::Watering | Kind::Grove2Grove => 0,
         };
         Self {
             kind, pressed: false,
@@ -79,6 +87,9 @@ impl PortBUnit {
                 ("led-frames", Json::counter(chain.updates)),
                 ("leds", Json::Arr(chain.leds.iter().map(|rgb| Json::register_bytes(*rgb)).collect())),
             ]);
+        }
+        if self.kind.has_adc() {
+            return Json::object([("output-high", Json::Bool(self.flash_start.is_some()))]);
         }
         Json::object([
             ("output-high", Json::Bool(self.flash_start.is_some())),
