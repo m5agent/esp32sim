@@ -32,7 +32,7 @@ mod cores3_mini_scales;
 mod cores3_qrcode;
 mod cores3_modbus;
 mod cores3_rui3;
-mod cores3_switch_encoder;
+mod cores3_port_a_units;
 mod cores3_unit_examples;
 mod module_llm;
 mod dial;
@@ -93,8 +93,9 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+cardkb" => Some(Box::new(Cores3::new().with_cardkb())),
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "m5stack-cores3+acssr-rtu" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::Acssr))),
-        "m5stack-cores3+byteswitch" => Some(Box::new(Cores3::new().with_switch_encoder(cores3_switch_encoder::Kind::ByteSwitch))),
-        "m5stack-cores3+step16" => Some(Box::new(Cores3::new().with_switch_encoder(cores3_switch_encoder::Kind::Step16))),
+        "m5stack-cores3+byteswitch" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::ByteSwitch))),
+        "m5stack-cores3+step16" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::Step16))),
+        "m5stack-cores3+ncir2" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::Ncir2))),
         "m5stack-cores3+hall-effect" => Some(Box::new(Cores3::new().with_hall_effect())),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
         "m5stack-cores3+dof6" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Six))),

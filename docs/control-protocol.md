@@ -303,14 +303,16 @@ receives its value prefixed by `fixture:`. Other TCP destinations are
 refused and DNS and UDP have no external transport. Query
 `review-tcp-state` for the connection, exchange and refusal counters.
 
-### CoreS3 ByteSwitch and Step16
+### CoreS3 ByteSwitch, Step16 and NCIR2
 
-The `m5stack-cores3+byteswitch` and `m5stack-cores3+step16` profiles attach
-one Port A I²C device (SDA2, SCL1) at `0x46` and `0x48`, respectively.
+The `m5stack-cores3+byteswitch`, `m5stack-cores3+step16` and
+`m5stack-cores3+ncir2` profiles attach one Port A I²C device (SDA2, SCL1)
+at `0x46`, `0x48` or `0x5a`, respectively.
 `{"t":"unit-example-value","unit":"byteswitch","value":"245"}` updates the
 eight input bits (0 is closed in the driver). For `unit:"step16"`, valid
-values are detents 0 through 15. The profile rejects other unit names and
-out-of-range values. Poll `unit-example-state` with the same unit name to
+values are detents 0 through 15. For `unit:"ncir2"`, the value is a signed
+object temperature in hundredths of a degree Celsius, from −4000 to 32767.
+The profile rejects other unit names and out-of-range values. Poll `unit-example-state` with the same unit name to
 read I²C counters and the guest's LED and RGB register writes. Each session
 owns its state. The attachment models the examples' register paths at the
 default addresses.
