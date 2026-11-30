@@ -20,6 +20,7 @@ use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
+use super::cores3_modbus;
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -179,6 +180,7 @@ pub struct Cores3 {
     ultrasonic: Option<Rc<RefCell<Ultrasonic>>>,
     relay: Option<Relay>,
     env: Option<Env>,
+    modbus: Option<Box<cores3_modbus::Peer>>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -197,7 +199,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None, env: None, modbus: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -207,6 +209,11 @@ impl Cores3 {
 
     pub(super) fn with_env(mut self, kind: EnvKind) -> Self {
         self.env = Some(Env::new(kind));
+        self
+    }
+
+    pub(super) fn with_modbus(mut self, role: cores3_modbus::Role) -> Self {
+        self.modbus = Some(Box::new(cores3_modbus::Peer::new(role)));
         self
     }
 
@@ -297,11 +304,12 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.modbus.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
         }
+        if let Some(peer) = &mut self.modbus { peer.transmit(cycle, route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
         if let Some(module) = &mut self.module_llm {
             if route.port == 2 && route.transmits_on(module_llm::TX_PIN) && route.matches_baud(module_llm::BAUD) {
@@ -311,6 +319,7 @@ impl BoardModel for Cores3 {
     }
     fn uart_rx(&mut self, cycle: u64) -> Vec<esp_soc::uart::UartInput> {
         if let Some(module) = &mut self.hw.borrow_mut().qrcode { return module.receive(cycle).into_iter().collect(); }
+        if let Some(peer) = &mut self.modbus { return peer.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
@@ -485,7 +494,8 @@ impl BoardModel for Cores3 {
         hw.rtc.next_deadline().into_iter().chain(hw.pmic.next_deadline())
             .chain(self.stackchan.as_ref().and_then(StackChan::deadline))
             .chain(hw.qrcode.as_ref().and_then(QrCodeModule::deadline))
-            .chain(self.module_llm.as_ref().and_then(|module| module.deadline())).min()
+            .chain(self.module_llm.as_ref().and_then(|module| module.deadline()))
+            .chain(self.modbus.as_ref().and_then(|peer| peer.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
@@ -527,6 +537,7 @@ impl BoardModel for Cores3 {
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
             || (matches!(verb, "env-sample" | "unit-example-state") && self.env.is_some())
+            || (matches!(verb, "rtu-peer" | "unit-example-state") && self.modbus.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -548,6 +559,10 @@ impl BoardModel for Cores3 {
             ("env-sample", [temperature, humidity]) => self.env.as_mut().is_some_and(|env| env.set_sample(temperature, humidity)),
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
+            ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
+                "attach" | "detach" => { peer.attach(*action == "attach"); true }
+                _ => peer.request(action, cycle),
+            }),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
@@ -638,6 +653,7 @@ impl BoardModel for Cores3 {
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
+        if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
             if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }

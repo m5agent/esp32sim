@@ -11,7 +11,7 @@ const ADDRESS: u8 = 1;
 const BAUD: u32 = 115_200;
 const GAP: u64 = CPU_HZ * 1750 / 1_000_000;
 
-fn crc(data: &[u8]) -> u16 {
+pub(super) fn crc(data: &[u8]) -> u16 {
     data.iter().fold(0xffff, |mut crc, &byte| {
         crc ^= u16::from(byte);
         for _ in 0..8 { crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xa001 }; }
@@ -19,7 +19,7 @@ fn crc(data: &[u8]) -> u16 {
     })
 }
 
-fn frame(data: &[u8]) -> Vec<u8> {
+pub(super) fn frame(data: &[u8]) -> Vec<u8> {
     let mut bytes = data.to_vec();
     bytes.extend(crc(data).to_le_bytes());
     bytes

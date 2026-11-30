@@ -159,6 +159,20 @@ the output level and transition count under `value`. With `unit` set to
 transaction and byte counters. The same observations are available under
 `/board/relay` or `/board/ultrasonic-i2c` in native service snapshots.
 
+## CoreS3 Modbus RTU peers
+
+`m5stack-cores3+modbus-rtu-master` attaches a slave to UART2 TX GPIO17 and
+RX GPIO18 at 115200 baud. Address 1 exposes coils and registers 1000–1004,
+with the values used by the stock UIFlow2 examples. Reads and writes use
+the guest's routed UART frames and the Modbus RTU CRC.
+
+`m5stack-cores3+modbus-rtu-slave` attaches a master to UART2 TX GPIO2 and
+RX GPIO1. The browser message `{"t":"rtu-peer","action":"read-holding"}`
+queues a read of 1000–1004. The `write-single` action writes 4660 to register
+1000. A request waits for a matching response or a two-second virtual timeout.
+The `attach` and `detach` actions connect or disconnect the current peer.
+The `{"t":"unit-example-state","unit":"modbus-rtu"}` message returns frame
+counters and the last CRC-validated frame under `value`.
 
 ## Cardputer-ADV browser radio peers
 

@@ -26,6 +26,7 @@ mod cores3_dual_kmeter;
 mod cores3_env;
 mod cores3_faces;
 mod cores3_qrcode;
+mod cores3_modbus;
 mod cores3_unit_examples;
 mod module_llm;
 mod dial;
@@ -82,6 +83,8 @@ pub fn make_board(name: &str) -> Option<Board> {
         "stamplc" | "m5stack-stamplc" => Some(Box::new(stamplc::StamPlc::new())),
         "cores3" | "m5stack-cores3" => Some(Box::new(Cores3::new())),
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
+        "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
+        "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+ultrasonic-i2c" => Some(Box::new(Cores3::new().with_ultrasonic())),
         "m5stack-cores3+relay" => Some(Box::new(Cores3::new().with_relay())),
         "m5stack-cores3+qrcode-module" => Some(Box::new(Cores3::new().with_qrcode_module())),

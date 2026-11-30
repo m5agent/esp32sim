@@ -217,6 +217,10 @@ impl<S: Soc> Machine<S> {
                     };
                     w.send_text(&format!(r#"{{"t":"faces-input","ok":{ok}}}"#));
                 }
+                "rtu-peer" if self.bus.board_ref().accepts_command("rtu-peer") => {
+                    let ok = field("action").is_some_and(|action| self.bus.board_command("rtu-peer", &[&action]));
+                    w.send_text(&format!(r#"{{"t":"rtu-peer","ok":{ok}}}"#));
+                }
                 "cap-radio-state" if self.bus.board_ref().accepts_command("cap-radio-state") => {
                     if let Some((_, state)) = self.bus.board_ref().service_state().into_iter()
                         .find(|(name, _)| *name == "cap-radio") {
@@ -230,7 +234,7 @@ impl<S: Soc> Machine<S> {
                     }
                 }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu")) = field("unit").as_deref() {
                         let state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));
