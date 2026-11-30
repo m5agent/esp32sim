@@ -1,4 +1,4 @@
-//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c6|p4|s31`; the `esp32sim-c3`,
+//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c6|c61|p4|s31`; the `esp32sim-c3`,
 //! `esp32sim-c6`, `esp32sim-p4` and `esp32sim-s31` binaries are `--chip c3` / `--chip c6` / `--chip p4` / `--chip s31`). Parsing and everything a run does are chip-agnostic over
 //! `Machine<S>`; the few flags a chip owns (board, WiFi, camera, PSRAM, register presets) live in
 //! its setup function.
@@ -16,7 +16,7 @@ fn usage(chip: &str) -> ! { help(chip, 2) }
 
 /// `--help` prints this and exits 0; a usage error prints it and exits 2.
 fn help(chip: &str, code: i32) -> ! {
-    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
+    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|c61|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
     eprintln!("       esp32sim --flash-image flash.bin --boot rom [options]            (a whole flash dump instead of the three images)");
     eprintln!("       default chip here: {}; esp32sim-c3/c6/p4/s31 are --chip c3 / c6 / p4 / s31", chip);
     eprintln!();
@@ -24,7 +24,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, m5stack-cores3, m5stack-stamplc, m5stack-stackchan, m5stack-cardputer, m5stack-cardputer-adv, m5stack-dial, m5stack-sticks3, m5stack-paperdiy, m5stack-papers3, m5stack-papermono, m5stack-papercolor, none;");
     eprintln!("                        m5stack-atoms3[-lite|-gc9107], m5stack-atoms3u, m5stack-atoms3r[-gc9107|-cam|-m12], m5stack-atom-echos3r;");
-    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1, none; P4: waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123, m5stack-tab5-dsi-only, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1, none; C61: m5stack-corematrix, none; P4: waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123, m5stack-tab5-dsi-only, none; S31: mosaico, none;");
     eprintln!("                        classic: m5stack-basic-v27, m5stack-core2[-axp192], m5stack-atom-lite, m5stack-atom-matrix[-v11], m5stack-atomu, m5stack-atom-echo,");
     eprintln!("                        m5stack-stickc[-plus|-plus-se|-plus2], m5stack-m5stick, m5stack-stickt2, ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, esp32dev, none)");
     eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, Cardputer-ADV 8 / 0, C3, C6 and classic 4 / 0, Basic v2.7 16 / 0, Core2 16 / 8, StickC Plus2 8 / 2, P4 16 / 0, S31 2, mosaico 16 / 16)");
@@ -427,10 +427,26 @@ pub fn run_cli(default_chip: &str) {
         "s3" | "esp32s3" => { let m = setup_s3(&o); run(m, &o) }
         "c3" | "esp32c3" => { let m = setup_c3(&o); run(m, &o) }
         "c6" | "esp32c6" => { let m = setup_c6(&o); run(m, &o) }
+        "c61" | "esp32c61" => {
+            if !matches!(o.board.as_str(), "atech14" | "none" | "m5stack-corematrix") { usage_error("C61 supports --board none or m5stack-corematrix"); }
+            let mac = o.mac.unwrap_or([0x02, 0, 0, 0, 0, 0x61]);
+            let make = if o.board == "m5stack-corematrix" { esp32c61::corematrix } else { esp32c61::machine };
+            let (flash, psram) = (o.flash_mb.unwrap_or(16), o.psram_mb.unwrap_or(0));
+            if !matches!(flash, 2 | 4 | 8 | 16) || !matches!(psram, 0 | 2 | 8) {
+                usage_error("C61 supports 2/4/8/16 MiB Flash and 0/2/8 MiB PSRAM");
+            }
+            let mut m = make(mac, flash << 20, psram << 20);
+            if let Some(strap) = o.strap { m.bus.set_strap(strap); }
+            if let Some(cause) = o.reset_cause { m.bus.set_reset_cause(cause); }
+            let mut flags = esp_soc::DebugFlags::from_env();
+            for d in &o.debug { flags.parse(d); }
+            m.set_debug(&flags);
+            run(m, &o)
+        }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, p4 or s31", c); std::process::exit(2) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c61, p4 or s31", c); std::process::exit(2) }
     }
 }
 

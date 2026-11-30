@@ -1,0 +1,380 @@
+use crate::{periph::{Peripherals, CLIC, GPSPI2, SPI0, SPI1}, rf_startup::RfStartup};
+use esp_soc::{pins::ChipPins, BoardModel, DebugFlags};
+use emu_core::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
+use std::{ops::Range, sync::atomic::{AtomicU32, Ordering}};
+
+// ESP-IDF v5.5.5 soc/esp32c61/include/soc/{soc,ext_mem_defs}.h.
+pub(crate) const ROM: Range<u32> = 0x4000_0000..0x4004_0000;
+const SRAM: Range<u32> = 0x4080_0000..0x4085_0000;
+const XIP: Range<u32> = 0x4200_0000..0x4400_0000;
+const MMIO: Range<u32> = 0x6000_0000..0x6010_0000;
+pub(crate) const PINS: ChipPins = ChipPins { valid: (1 << 30) - 1, input_select: 0x100, output_mask: 0x3ff };
+const MMU_ENTRIES: usize = 512;
+const MMU_VALID: u32 = 1 << 10;
+const MMU_PSRAM: u32 = 1 << 9;
+const MMU_PAGE: u32 = 0x1ff;
+const ROM_CODE: usize = ((SRAM.end - SRAM.start) >> VPAGE_SHIFT) as usize;
+const FLASH_CODE: usize = ROM_CODE + 1;
+const PSRAM_CODE: usize = FLASH_CODE + 1;
+static CODE_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+pub struct SocBus {
+    rom: Vec<u8>,
+    sram: Vec<u8>,
+    flash: Vec<u8>,
+    psram: Vec<u8>,
+    mmu: [u32; MMU_ENTRIES],
+    mmu_index: u32,
+    mmu_power: u32,
+    code_ver: Vec<u32>,
+    pub(crate) periph: Peripherals,
+    pub(crate) irq_dirty: bool,
+    rf: RfStartup,
+    cycles: u64,
+    last_fault: Option<(u32, bool)>,
+    board: esp_soc::Board,
+    debug: DebugFlags,
+    gpio_events: Option<Vec<(u64, u8, bool)>>,
+}
+
+impl SocBus {
+    pub fn new(mac: [u8; 6], flash_bytes: usize, psram_bytes: usize) -> Self {
+        Self {
+            rom: vec![0; ROM.len()], sram: vec![0; SRAM.len()], flash: vec![0xff; flash_bytes], psram: vec![0; psram_bytes],
+            mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power: 0,
+            code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, Ordering::Relaxed); PSRAM_CODE + 1],
+            periph: Peripherals::new(mac, flash_bytes, psram_bytes), irq_dirty: true,
+            rf: RfStartup::default(), cycles: 0, last_fault: None, board: Box::new(esp_soc::NoBoard), debug: DebugFlags::default(),
+            gpio_events: None,
+        }
+    }
+
+    pub fn attach_board(&mut self, board: esp_soc::Board) {
+        self.board = board;
+        self.connect_board();
+    }
+
+    fn connect_board(&mut self) {
+        self.periph.gpio.set_open_drain_readback(self.board.open_drain_readback());
+        self.periph.hp_i2c.clear_devices();
+        for (_, addr, device) in self.board.i2c_devices() { self.periph.hp_i2c.attach(addr, device); }
+        for (pin, level) in self.board.input_levels() { self.periph.gpio.set_input(pin, level); }
+        self.irq_dirty = true;
+    }
+
+    fn board_edges(&mut self) {
+        self.irq_dirty |= esp_soc::gpio::deliver_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles);
+    }
+
+    fn page_shift(&self) -> u32 { 16 - ((self.mmu_power >> 3) & 3) }
+
+    fn xip_page(&self, addr: u32) -> Option<(u32, usize)> {
+        let shift = self.page_shift();
+        let offset = addr.checked_sub(XIP.start)?;
+        let entry = *self.mmu.get((offset >> shift) as usize)?;
+        (entry & MMU_VALID != 0).then_some((entry, (((entry & MMU_PAGE) << shift) | (offset & ((1 << shift) - 1))) as usize))
+    }
+
+    fn read_mem(&self, addr: u32) -> Option<u8> {
+        if SRAM.contains(&addr) { return self.sram.get((addr - SRAM.start) as usize).copied(); }
+        if ROM.contains(&addr) { return self.rom.get((addr - ROM.start) as usize).copied(); }
+        let (entry, off) = self.xip_page(addr)?;
+        if entry & MMU_PSRAM != 0 { self.psram.get(off).copied() } else { self.flash.get(off).copied() }
+    }
+
+    fn read_memory<const N: usize>(&mut self, addr: u32) -> Result<[u8; N], Fault> {
+        let mut buf = [0; N];
+        if let Some(bytes) = addr.checked_sub(SRAM.start).and_then(|off| self.sram.get(off as usize..off as usize + N)) {
+            buf.copy_from_slice(bytes);
+            return Ok(buf);
+        }
+        if let Some(bytes) = addr.checked_sub(ROM.start).and_then(|off| self.rom.get(off as usize..off as usize + N)) {
+            buf.copy_from_slice(bytes);
+            return Ok(buf);
+        }
+        for (i, b) in buf.iter_mut().enumerate() {
+            let a = addr.wrapping_add(i as u32);
+            let Some(value) = self.read_mem(a) else { self.last_fault = Some((a, false)); return Err(Fault::Unmapped); };
+            *b = value;
+        }
+        Ok(buf)
+    }
+
+    fn write_memory(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
+        if SRAM.contains(&addr) {
+            let off = (addr - SRAM.start) as usize;
+            if let Some(bytes) = self.sram.get_mut(off..off + data.len()) {
+                bytes.copy_from_slice(data);
+                let first = ((off as u32).saturating_sub(PREV_PAGE_BYTES) >> VPAGE_SHIFT) as usize;
+                let last = (off + data.len() - 1) >> VPAGE_SHIFT;
+                for v in &mut self.code_ver[first..=last] { *v = v.wrapping_add(1); }
+                return Ok(());
+            }
+        }
+        for (i, &byte) in data.iter().enumerate() {
+            let a = addr.wrapping_add(i as u32);
+            if let Some((entry, offset)) = self.xip_page(a) {
+                if entry & MMU_PSRAM == 0 { self.last_fault = Some((a, true)); return Err(Fault::Prohibited); }
+                if let Some(p) = self.psram.get_mut(offset) {
+                    *p = byte;
+                    self.code_ver[PSRAM_CODE] = self.code_ver[PSRAM_CODE].wrapping_add(1);
+                    continue;
+                }
+            }
+            self.last_fault = Some((a, true));
+            return Err(if ROM.contains(&a) { Fault::Prohibited } else { Fault::Unmapped });
+        }
+        Ok(())
+    }
+
+    fn bump_xip(&mut self) {
+        for v in &mut self.code_ver[FLASH_CODE..=PSRAM_CODE] { *v = v.wrapping_add(1); }
+    }
+    fn is_mmio(addr: u32) -> bool { MMIO.contains(&addr) || (CLIC..CLIC + 0x2000).contains(&addr) }
+
+    fn note_mmio(&mut self, addr: u32, v: u32, write: bool) {
+        let m = &mut self.periph.misc;
+        if let Some(log) = &mut m.mmio_log { log.push((m.cur_pc, addr, v, write)); }
+        if m.log_all { eprintln!("[c61 mmio] pc={:#010x} {} {addr:#010x} {v:#010x}", m.cur_pc, if write { "W" } else { "R" }); }
+    }
+
+    fn mmio_read(&mut self, addr: u32) -> u32 {
+        if matches!(addr, 0x6009_1064 | 0x6009_1074) { self.board_edges(); }
+        let v = match addr {
+            // spi_mem_c_reg.h (MSPI0 item data, index and MMU power controls).
+            0x6000_237c => self.mmu[self.mmu_index as usize],
+            0x6000_2380 => self.mmu_index,
+            0x6000_2384 => self.mmu_power,
+            0x600a_d800 => (self.cycles / 160) as u32,
+            _ if RfStartup::contains(addr) => self.rf.read(addr, self.cycles),
+            _ => self.periph.read(addr),
+        };
+        self.irq_dirty |= matches!(addr, 0x6000_0000 | 0x6000_1000 | 0x6000_6000 | 0x6000_f000);
+        self.note_mmio(addr, v, false);
+        v
+    }
+
+    fn mmio_write(&mut self, addr: u32, v: u32, lanes: u32) {
+        self.note_mmio(addr, v, true);
+        match addr {
+            0x6000_237c => {
+                self.mmu[self.mmu_index as usize] = v & 0xfff;
+                self.bump_xip();
+            }
+            0x6000_2380 => self.mmu_index = v & MMU_PAGE,
+            0x6000_2384 => { self.mmu_power = v; self.bump_xip(); }
+            _ if matches!(addr & !0xfff, SPI0 | SPI1) => {
+                let spi = &mut self.periph.spi[usize::from(addr & !0xfff == SPI1)];
+                if spi.write(addr & 0xfff, v) {
+                    spi.execute(&mut self.flash, &mut self.psram);
+                    if !spi.dirty.is_empty() { self.bump_xip(); }
+                }
+            }
+            _ if RfStartup::contains(addr) => self.rf.write(addr, v, self.cycles),
+            _ => self.periph.write(addr, v, lanes),
+        }
+        if (0x6009_0000..0x6009_2000).contains(&addr) && self.board.observes_gpio_pads() {
+            self.board.gpio_waveform_at(self.cycles, PINS.routes(&self.periph.gpio, &self.periph.mux));
+            let changes = &self.periph.gpio.changes;
+            self.board.gpio_output_at(self.cycles, changes, self.periph.gpio.enable, self.periph.gpio.out);
+            self.periph.gpio.changes.clear();
+            self.board_edges();
+        } else if addr & !0xfff == 0x6000_4000 {
+            self.board_edges();
+        }
+        if addr & !0xfff == GPSPI2 {
+            if let Some(transfer) = self.periph.spi2.take_transfer() {
+                // C61 gpio_sig_map.h: CLK, Q, D, CS0..5. The C158 slot uses matrix routes.
+                let pins = PINS.routes(&self.periph.gpio, &self.periph.mux)
+                    .spi_pins(&self.periph.spi2, [64, 65, 66, 69, 102, 103, 104, 105, 106], 256, &[]);
+                let rx = self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len);
+                self.periph.spi2.finish_transfer(transfer, &rx);
+            }
+        }
+        self.irq_dirty |= self.periph.affects_irq(addr);
+    }
+
+    fn read<const N: usize>(&mut self, addr: u32) -> Result<[u8; N], Fault> {
+        if !Self::is_mmio(addr) { return self.read_memory(addr); }
+        let at = (addr & 3) as usize;
+        if at + N > 4 { return Err(Fault::Misaligned); }
+        let mut data = [0; N];
+        data.copy_from_slice(&self.mmio_read(addr & !3).to_le_bytes()[at..at + N]);
+        Ok(data)
+    }
+
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
+        if !Self::is_mmio(addr) { return self.write_memory(addr, data); }
+        let at = (addr & 3) as usize;
+        if at + data.len() > 4 { return Err(Fault::Misaligned); }
+        let lanes = ((1 << data.len()) - 1) << at;
+        let base = addr & !3;
+        let mut bytes = if data.len() == 4 || (CLIC..CLIC + 0x2000).contains(&addr) { [0; 4] } else { self.mmio_read(base).to_le_bytes() };
+        bytes[at..at + data.len()].copy_from_slice(data);
+        self.mmio_write(base, u32::from_le_bytes(bytes), lanes);
+        Ok(())
+    }
+}
+
+impl Bus for SocBus {
+    fn read8(&mut self, a: u32) -> Result<u8, Fault> { Ok(self.read::<1>(a)?[0]) }
+    fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.read(a).map(u16::from_le_bytes) }
+    fn read32(&mut self, a: u32) -> Result<u32, Fault> { self.read(a).map(u32::from_le_bytes) }
+    fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { self.write(a, &[v]) }
+    fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.write(a, &v.to_le_bytes()) }
+    fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.write(a, &v.to_le_bytes()) }
+    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
+        self.fetch_ahead(pc).ok_or_else(|| { self.last_fault = Some((pc, false)); Fault::Unmapped })
+    }
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> {
+        let low = self.read_mem(pc)?;
+        let high = self.read_mem(pc.wrapping_add(1))?;
+        Some([low, high, self.read_mem(pc.wrapping_add(2)).unwrap_or(0), self.read_mem(pc.wrapping_add(3)).unwrap_or(0)])
+    }
+    fn code_page(&mut self, pc: u32) -> u32 {
+        if SRAM.contains(&pc) { (pc - SRAM.start) >> VPAGE_SHIFT }
+        else if ROM.contains(&pc) { ROM_CODE as u32 }
+        else if self.xip_page(pc).is_some_and(|(entry, _)| entry & MMU_PSRAM != 0) { PSRAM_CODE as u32 }
+        else { FLASH_CODE as u32 }
+    }
+    fn note_code_page(&mut self, _: u32) {}
+    fn block_break(&self) -> bool { self.irq_dirty }
+
+    fn page_versions(&self) -> &[u32] { &self.code_ver }
+    fn note_pc(&mut self, pc: u32) { self.periph.misc.cur_pc = pc; }
+    fn tick(&mut self, cycles: u32) -> u32 {
+        let before = self.cycles;
+        self.cycles += u64::from(cycles);
+        self.periph.tick(before, self.cycles);
+        self.board.advance_to(self.cycles);
+        self.board_edges();
+        self.irq_dirty = true;
+        cycles
+    }
+}
+
+impl esp_soc::SocBus for SocBus {
+    fn audio(&self) -> (&[i16], u32) { self.board.board_audio() }
+    fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
+        if config.timed_bus || !self.board.has_spi_sd_slot() { return Err("C61 supports the CoreMatrix SPI SD slot without timed SDMMC".into()); }
+        let card = esp_periph::sdmmc::SdCard::with_config(image, config)?;
+        let description = format!("{}, {} blocks, in the CoreMatrix SPI socket", card.describe(), card.blocks());
+        self.board.insert_spi_sd(card);
+        Ok(description)
+    }
+    fn irq_sources_of(&self, _: usize, line: u32) -> Vec<usize> { self.periph.irq_sources_of(line) }
+    fn set_flash_size(&mut self, bytes: usize) {
+        self.flash = vec![0xff; bytes];
+        for spi in &mut self.periph.spi { spi.jedec = esp_periph::flash_jedec(false, bytes); }
+        self.bump_xip();
+    }
+    fn cycles(&self) -> u64 { self.cycles }
+    fn next_deadline(&self) -> Option<u64> {
+        let i2c = esp_periph::Device::next_deadline(&self.periph.hp_i2c);
+        i2c.into_iter().chain(self.board.next_deadline().map(|due| due.saturating_sub(self.cycles))).min()
+    }
+    fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
+    fn refresh_irq(&mut self) -> bool { self.periph.refresh(); true }
+    fn misc(&mut self) -> &mut esp_periph::Misc { &mut self.periph.misc }
+
+    fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() { return Ok(()); }
+        if ROM.contains(&addr) {
+            let off = (addr - ROM.start) as usize;
+            let end = off.checked_add(data.len()).ok_or("ROM segment length overflow")?;
+            self.rom.get_mut(off..end).ok_or("segment beyond C61 ROM")?.copy_from_slice(data);
+            self.code_ver[ROM_CODE] = self.code_ver[ROM_CODE].wrapping_add(1);
+            return Ok(());
+        }
+        let end = u32::try_from(data.len()).ok().and_then(|n| addr.checked_add(n));
+        if !SRAM.contains(&addr) || end.is_none_or(|end| end > SRAM.end) { return Err(format!("unmapped segment at {addr:#x}")); }
+        self.write_memory(addr, data).map_err(|err| format!("load {addr:#x}: {err:?}"))
+    }
+
+    fn flash_contents(&self) -> &[u8] { &self.flash }
+    fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
+        let end = offset.checked_add(data.len()).ok_or("Flash write overflow")?;
+        self.flash.get_mut(offset..end).ok_or("write exceeds C61 Flash")?.copy_from_slice(data);
+        self.bump_xip();
+        Ok(())
+    }
+
+    fn boot_app(&mut self, app_off: usize) -> Result<u32, String> {
+        let image = self.flash.get(app_off..).ok_or("app offset beyond Flash")?;
+        let img = esp_soc::image::parse(image)?;
+        let shift = self.page_shift();
+        let mask = (1 << shift) - 1;
+        for seg in img.segments {
+            let start = app_off + seg.file_off as usize;
+            let end = start + seg.len as usize;
+            let data = self.flash.get(start..end).ok_or("app segment exceeds Flash")?;
+            if XIP.contains(&seg.load_addr) {
+                let va = seg.load_addr - XIP.start;
+                if va & mask != start as u32 & mask { return Err("app segment is not MMU-page aligned".into()); }
+                let last = va.checked_add(seg.len).filter(|&end| end <= (MMU_ENTRIES as u32) << shift).ok_or("app segment exceeds MMU aperture")?;
+                for (i, page) in (va >> shift..last.div_ceil(1 << shift)).enumerate() {
+                    self.mmu[page as usize] = MMU_VALID | ((start as u32 >> shift) + i as u32);
+                }
+                self.bump_xip();
+            } else {
+                let copy = data.to_vec();
+                self.load_bytes(seg.load_addr, &copy)?;
+            }
+        }
+        Ok(img.entry)
+    }
+
+    fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        let old = std::mem::replace(&mut self.periph, Peripherals::new(mac, self.flash.len(), self.psram.len()));
+        self.periph.efuse = old.efuse;
+        self.periph.gpio.restore_external(&old.gpio);
+        self.periph.gpio.strap = old.gpio.strap;
+        self.periph.usb.connected = old.usb.connected;
+        self.periph.reset_cause = old.reset.unwrap_or(old.reset_cause);
+        self.rf = RfStartup::default();
+        self.mmu.fill(0);
+        self.mmu_index = 0;
+        self.mmu_power = 0;
+        self.bump_xip();
+        self.irq_dirty = true;
+        self.connect_board();
+        self.set_debug(&self.debug.clone());
+        self.periph.reset_cause
+    }
+    fn sw_reset(&self) -> bool { self.periph.reset.is_some() }
+    fn request_reset(&mut self, cause: u32) { self.periph.reset = Some(cause); }
+    fn reset_cause(&self) -> u32 { self.periph.reset_cause }
+    fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
+    fn console_take(&mut self) -> [Vec<u8>; 4] {
+        let [a, b, c] = &mut self.periph.uart;
+        [std::mem::take(&mut self.periph.usb.tx_out), std::mem::take(&mut a.tx_out), std::mem::take(&mut b.tx_out), std::mem::take(&mut c.tx_out)]
+    }
+    fn serial_input(&mut self, data: &[u8]) { self.periph.usb.host_input(data); self.irq_dirty = true; }
+    fn uart_input(&mut self, n: usize, data: &[u8]) {
+        if let Some(uart) = self.periph.uart.get_mut(n) { uart.host_input(data); self.irq_dirty = true; }
+    }
+    fn gpio_set_input(&mut self, pin: u8, level: bool) {
+        self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        if let Some(events) = &mut self.gpio_events { events.push((self.cycles, pin, level)); }
+    }
+    fn gpio_input(&self) -> u64 { self.periph.gpio.input }
+    fn observe_gpio(&mut self, on: bool) { self.gpio_events = on.then(Vec::new); }
+    fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }
+    fn board_command(&mut self, verb: &str, args: &[&str]) -> bool {
+        let ok = self.board.board_command(self.cycles, verb, args);
+        self.board_edges();
+        ok
+    }
+    fn report(&self) -> String { self.board.report() }
+    fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
+    fn board_ref(&self) -> &dyn BoardModel { &*self.board }
+    fn set_debug(&mut self, f: &DebugFlags) {
+        self.debug = f.clone();
+        self.periph.misc.log_all = f.has("mmio");
+        self.periph.usb.dbg = f.has("usb");
+        esp_periph::Device::debug(&mut self.periph.hp_i2c, f.has("i2c"));
+        for spi in &mut self.periph.spi { spi.log = f.has("spi"); }
+    }
+    fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
+    fn set_reset_cause(&mut self, v: u32) { self.periph.reset_cause = v; }
+}

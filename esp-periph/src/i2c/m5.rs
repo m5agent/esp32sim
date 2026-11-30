@@ -465,6 +465,29 @@ impl M5ioe1 {
 
     pub fn input_bits(&self) -> u16 { self.input_bits }
     pub fn adc1_mv(&self) -> u16 { self.adc1_mv }
+    pub fn output_enabled(&self, mask: u16) -> bool {
+        let r = &self.registers.regs;
+        let direction = u16::from_le_bytes([r[0x03], r[0x04]]);
+        let high_z = u16::from_le_bytes([r[0x13], r[0x14]]);
+        direction & !high_z & mask == mask
+    }
+
+    /// One of the four independently gated PWM channels and the common frequency.
+    pub fn pwm(&self, channel: usize) -> Option<(u16, u16)> {
+        if channel >= 4 { return None; }
+        let r = &self.registers.regs;
+        let at = 0x1b + channel * 2;
+        let duty = u16::from_le_bytes([r[at], r[at + 1] & 15]);
+        let hz = u16::from_le_bytes([r[0x25], r[0x26]]);
+        (hz != 0 && duty != 0 && r[at + 1] & 0x80 != 0).then_some((hz, duty))
+    }
+
+    pub fn set_input(&mut self, index: u8, high: bool) {
+        if index < 14 {
+            let bit = 1 << index;
+            self.input_bits = (self.input_bits & !bit) | (u16::from(high) << index);
+        }
+    }
 
     pub fn set_fixture(&mut self, property: &str, value: &str) -> bool {
         let Ok(value) = value.parse::<u16>() else { return false };

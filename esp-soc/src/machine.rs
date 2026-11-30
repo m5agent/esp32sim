@@ -267,7 +267,7 @@ impl<S: Soc> Machine<S> {
     pub fn load_rom(&mut self, rom_elf: &[u8]) -> Result<(), String> {
         let e = elf::parse(rom_elf)?;
         for s in &e.segments {
-            if s.data.is_empty() { continue; }
+            if s.data.is_empty() || (S::ROM_UNWIND_AT_ZERO && s.vaddr == 0 && s.paddr == 0) { continue; }
             self.bus.load_bytes(s.vaddr, &s.data)?;
             // the mask ROM also holds the initialiser image at paddr (copied by the reset handler)
             if s.paddr != s.vaddr { let _ = self.bus.load_bytes(s.paddr, &s.data); }
@@ -277,7 +277,8 @@ impl<S: Soc> Machine<S> {
         if dbg { eprintln!("[emu] rom: {} segments, {} alloc sections", e.segments.len(), e.sections.len()); }
         for s in &e.sections {
             if dbg { eprintln!("[emu]   section {:<36} addr {:#010x} len {:#x} bss={}", s.name, s.addr, s.data.len(), s.is_bss); }
-            if s.is_bss || s.data.is_empty() { continue; }
+            if s.is_bss || s.data.is_empty()
+                || (S::ROM_UNWIND_AT_ZERO && s.addr < 0x10000 && s.name == ".eh_frame") { continue; }
             if let Err(err) = self.bus.load_bytes(s.addr, &s.data) { eprintln!("[emu] rom section {} @ {:#x}: {}", s.name, s.addr, err); }
         }
         // The reset handler copies RAM initialisers from ROM using a 16-byte-entry table
