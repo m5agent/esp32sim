@@ -147,3 +147,46 @@ fn fft_load_fault_preserves_aliased_inputs_for_restart() {
     assert_eq!(cpu.qr[4], u128::from_le_bytes([0xa5; 16]));
     assert_eq!(cpu.get_ar(2), BASE + 0x63);
 }
+
+#[test]
+fn mac16_uses_the_named_halfwords_and_the_previous_parallel_load_value() {
+    let (mut cpu, mut ram) = fft_state();
+    cpu.m[0] = 0xfffd_0002;
+    cpu.m[2] = 0x000b_0005;
+    cpu.set_ar(3, BASE + 0x3c);
+    ram.mem[0x40..0x44].copy_from_slice(&0x000d_0007_u32.to_le_bytes());
+
+    // mula.dd.hl.ldinc m2,a3,m0,m2 reads both operands before loading m2.
+    let instruction = 0x092304_u32;
+    ram.mem[..4].copy_from_slice(&instruction.to_le_bytes());
+    assert_eq!(decode(BASE, instruction.to_le_bytes()).op, Op::Mac16);
+    step(&mut cpu, &mut ram).unwrap();
+    assert_eq!(cpu.acclo as i32, -15);
+    assert_eq!(cpu.m[2], 0x000d_0007);
+    assert_eq!(cpu.get_ar(3), BASE + 0x40);
+
+    // mula.dd.lh m0,m2 adds 2 * 13 using the newly loaded high half.
+    ram.mem[3..7].copy_from_slice(&0x2a0004_u32.to_le_bytes());
+    step(&mut cpu, &mut ram).unwrap();
+    assert_eq!(cpu.acclo, 11);
+}
+
+#[test]
+fn mac16_fir_shift_preserves_the_sign_of_a_negative_accumulator() {
+    let (mut cpu, mut ram) = fft_state();
+    cpu.set_ar(3, (-48_i32) as u32);
+    cpu.set_ar(2, 2048);
+    let instructions = [
+        0x780324_u32, // mula.aa.ll a3,a2
+        0x031080,     // rsr.acclo a8
+        0x031120,     // rsr.acchi a2
+        0x404f00,     // ssai 15
+        0x812280,     // src a2,a2,a8
+        0x332280,     // clamps a2,a2,15
+    ];
+    for (index, instruction) in instructions.into_iter().enumerate() {
+        ram.mem[index * 3..index * 3 + 3].copy_from_slice(&instruction.to_le_bytes()[..3]);
+    }
+    for _ in instructions { step(&mut cpu, &mut ram).unwrap(); }
+    assert_eq!(cpu.get_ar(2) as i32, -3);
+}

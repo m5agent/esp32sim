@@ -129,7 +129,8 @@ impl Cpu {
     pub fn read_sr(&mut self, n: u32) -> Option<u32> {
         Some(match n {
             sr::LBEG => self.lbeg, sr::LEND => self.lend, sr::LCOUNT => self.lcount, sr::SAR => self.sar, sr::BR => self.br,
-            sr::SCOMPARE1 => self.scompare1, sr::ACCLO => self.acclo, sr::ACCHI => self.acchi,
+            sr::SCOMPARE1 => self.scompare1, sr::ACCLO => self.acclo,
+            sr::ACCHI => self.acchi as i8 as i32 as u32,
             32..=35 => self.m[(n - 32) as usize],
             sr::WINDOWBASE => self.windowbase, sr::WINDOWSTART => self.windowstart,
             sr::IBREAKENABLE => self.ibreakenable, sr::MEMCTL => self.memctl, sr::ATOMCTL => self.atomctl, sr::DDR => self.ddr,
@@ -825,8 +826,8 @@ fn exec_mac16<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> Result<(), Trap> 
         }
         _ => return Err(Trap::Unimplemented(cpu.pc, i.raw)),
     };
-    let xh = half & 2 != 0;
-    let yh = half & 1 != 0;
+    let xh = half & 1 != 0;
+    let yh = half & 2 != 0;
     let kind_eff = if op2 == 0 || op2 == 1 || op2 == 4 || op2 == 5 { 2 } else { kind };   // *.ldinc/lddec forms are always MULA
     let prod = if kind_eff == 0 { uhl(x, xh) * uhl(y, yh) } else { hl(x, xh) * hl(y, yh) };
     let v = match kind_eff { 0 | 1 => prod, 2 => acc(cpu) + prod, _ => acc(cpu) - prod };
