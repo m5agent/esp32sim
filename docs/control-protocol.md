@@ -174,6 +174,22 @@ The `attach` and `detach` actions connect or disconnect the current peer.
 The `{"t":"unit-example-state","unit":"modbus-rtu"}` message returns frame
 counters and the last CRC-validated frame under `value`.
 
+## CoreS3 USB HID examples
+
+The `m5stack-cores3+cardkb` profile puts the original CardKB I²C key FIFO
+at address 0x5f on Port A SDA GPIO2 and SCL GPIO1. Browser text message
+`{"t":"cardkb-key","key":"a"}` queues one printable ASCII key. The
+`{"t":"unit-example-state","unit":"cardkb"}` receipt exposes the queue
+depth and the number of keys consumed through I²C.
+
+After running the stock USB Keyboard or USB Mouse example, send Worker
+`{"op":"usb-hid-host","action":"attach"}` to power and enumerate a local
+USB host through the SoC's modeled device controller. `poll` reads the
+HID interrupt IN endpoint and returns its report in `reportHex`. An idle
+poll has an empty report. `detach` turns off VBUS and releases the host.
+Each operation is limited to the current emulated CoreS3.
+
+
 ## Cardputer-ADV browser radio peers
 
 The `m5stack-cardputer-adv+cc1101`, `m5stack-cardputer-adv+lora1262` and
