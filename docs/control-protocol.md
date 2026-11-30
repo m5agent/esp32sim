@@ -312,3 +312,13 @@ The model uses the codec power, microphone enable and mute register states
 to gate PCM from and to the existing I²S controller. Use
 `unit-example-state` with `unit:"audio-module"` to inspect these gates.
 The controls exercise the digital route and codec registers.
+
+### CoreS3 DoF and BMM350 Unit fixtures
+
+The `m5stack-cores3+dof6`, `+dof9`, `+dof10` and `+bmm350` profiles attach
+only their documented chips on Port A. BMI270 uses `0x68`, BMM350 `0x14`
+and SPL06-001 `0x76`. `dof-sample` accepts `sample:"a"` or `sample:"b"`
+to set the simulated sensor input. The original guest firmware reads the
+registers and applies its own compensation and orientation calculation.
+`unit-example-state` with `unit:"dof"` returns the selected sample and
+per-chip I²C read counts.

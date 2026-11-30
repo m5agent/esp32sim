@@ -16,6 +16,7 @@
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::cores3_audio_module::{self, AudioModule};
 use super::cores3_dual_kmeter::DualKmeter;
+use super::cores3_dof::{self, DofUnit};
 use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_8servos::{self, Servos8, Servos8Port};
@@ -194,6 +195,7 @@ pub struct Cores3 {
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
     rui3: Option<Box<Rui3Module>>,
+    dof: Option<DofUnit>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -215,7 +217,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, hall_magnet: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, hall_magnet: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -231,6 +233,10 @@ impl Cores3 {
     pub(super) fn with_hall_effect(mut self) -> Self {
         self.hall_magnet = Some(false);
         self.edges.push(BoardEdge { cycle: self.cycle, pin: 8, level: true });
+        self
+    }
+    pub(super) fn with_dof(mut self, kind: cores3_dof::Kind) -> Self {
+        self.dof = Some(DofUnit::new(kind));
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {
@@ -518,6 +524,9 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &self.servos8 {
             for bus in 0..2 { v.push((bus, cores3_8servos::ADDRESS, Box::new(Servos8Port(unit.clone())))); }
         }
+        if let Some(unit) = &self.dof {
+            for bus in 0..2 { v.extend(unit.ports().into_iter().map(|(address, device)| (bus, address, device))); }
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -600,6 +609,7 @@ impl BoardModel for Cores3 {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
+            || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
             || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
@@ -644,6 +654,7 @@ impl BoardModel for Cores3 {
                 }
                 true
             }
+            ("dof-sample", [sample]) => self.dof.as_mut().is_some_and(|unit| unit.set_sample(sample)),
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -745,6 +756,7 @@ impl BoardModel for Cores3 {
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
+        if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(present) = self.hall_magnet {
             nodes.push(("hall-effect", Json::object([("output-high", Json::Bool(!present))])));
         }

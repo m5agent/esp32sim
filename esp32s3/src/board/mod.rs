@@ -24,6 +24,7 @@ mod cardputer_adv_cap;
 pub mod cores3;
 mod cores3_audio_module;
 mod cores3_dual_kmeter;
+mod cores3_dof;
 mod cores3_env;
 mod cores3_faces;
 mod cores3_8servos;
@@ -93,6 +94,10 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+acssr-rtu" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::Acssr))),
         "m5stack-cores3+hall-effect" => Some(Box::new(Cores3::new().with_hall_effect())),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
+        "m5stack-cores3+dof6" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Six))),
+        "m5stack-cores3+dof9" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Nine))),
+        "m5stack-cores3+dof10" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Ten))),
+        "m5stack-cores3+bmm350" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Magnetometer))),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),

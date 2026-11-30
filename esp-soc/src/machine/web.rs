@@ -255,13 +255,18 @@ impl<S: Soc> Machine<S> {
                         && self.bus.board_command("hall-magnet", &[&action]));
                     w.send_text(&format!(r#"{{"t":"hall-magnet","ok":{ok}}}"#));
                 }
+                "dof-sample" => {
+                    let ok = field("sample").is_some_and(|sample| self.bus.board_ref().accepts_command("dof-sample")
+                        && self.bus.board_command("dof-sample", &[&sample]));
+                    w.send_text(&format!(r#"{{"t":"dof-sample","ok":{ok}}}"#));
+                }
                 "rui3-payload" => {
                     let ok = field("payload").is_some_and(|payload| self.bus.board_ref().accepts_command("rui3-payload")
                         && self.bus.board_command("rui3-payload", &[&payload]));
                     w.send_text(&format!(r#"{{"t":"rui3-payload","ok":{ok}}}"#));
                 }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof")) = field("unit").as_deref() {
                         let state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));
