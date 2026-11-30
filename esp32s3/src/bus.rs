@@ -337,6 +337,7 @@ impl SocBus {
 
     /// Attach fresh peripheral-side devices and restore the levels driven by the persistent board.
     pub fn attach_board_devices(&mut self) {
+        self.periph.gpio.set_open_drain_readback(self.board.open_drain_readback());
         if self.cycles == 0 && matches!(self.board.name(),
             "m5stack-sticks3" | "m5stack-atoms3r" | "m5stack-atoms3r-gc9107"
             | "m5stack-atoms3r-cam" | "m5stack-atoms3r-m12" | "m5stack-atom-echos3r") {

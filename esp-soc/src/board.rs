@@ -172,6 +172,8 @@ pub trait BoardModel {
     /// The (pin, level) a touch controller's interrupt line takes after the last `touch` call, for
     /// boards whose controller pulls an input low while touched (CYD: XPT2046 T_IRQ on GPIO 36).
     fn touch_irq(&self) -> Option<(u8, bool)> { None }
+    /// Resolve a released open-drain GPIO through the modeled pad pulls.
+    fn open_drain_readback(&self) -> bool { false }
     /// Current board-driven GPIO input levels, used to reconnect a persistent board after reset.
     fn input_levels(&self) -> Vec<(u8, bool)> { Vec::new() }
     /// GPIO pins the board pulls low (bit n = GPIO n), so an undriven pad reads low there rather

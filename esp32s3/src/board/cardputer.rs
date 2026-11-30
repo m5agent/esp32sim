@@ -81,6 +81,7 @@ impl BoardModel for Cardputer {
     fn named_pin(&self, name: &str) -> Option<u8> {
         matches!(name, "a" | "btn" | "boot" | "g0").then_some(0)
     }
+    fn open_drain_readback(&self) -> bool { true }
     fn input_levels(&self) -> Vec<(u8, bool)> {
         [(0, true)].into_iter().chain(self.ir_drive.map(|level| (IR, level)))
             .chain(COLUMNS.into_iter().zip(self.keyboard.drives).filter_map(|(pin, level)| level.map(|level| (pin, level))))

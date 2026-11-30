@@ -19,6 +19,7 @@ pub struct Gpio {
     pub changes: Vec<(u8, bool)>,
     pub strap: u32,
     pull_up: u64, pull_down: u64, open_drain: u64,
+    open_drain_readback: bool,
     external_mask: u64, external_levels: u64,
     pub int_ena_pins: u64,
     matrix_input_pins: u64,
@@ -30,9 +31,19 @@ impl Gpio {
     /// A GPIO with `pins` pins, at most `GPIO_MAX_PINS` (the P4's 57).
     pub fn with_pins(pins: u8) -> Self {
         assert!(pins as usize <= GPIO_MAX_PINS, "{pins} GPIO pins, at most {GPIO_MAX_PINS}");
-        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, open_drain: 0, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80 } }
+        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, open_drain: 0, open_drain_readback: false, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80 } }
     /// The bits of this GPIO's pins.
     fn mask(&self) -> u64 { (1u64 << self.pins) - 1 }
+    /// Enable open-drain output feedback for boards with modeled pad pulls.
+    pub fn set_open_drain_readback(&mut self, enabled: bool) {
+        self.open_drain_readback = enabled;
+        let old_open_drain = self.open_drain;
+        self.open_drain = if enabled {
+            self.pin.iter().enumerate().fold(0, |mask, (pin, value)| mask | (u64::from(value & (1 << 2) != 0) << pin))
+        } else { 0 };
+        self.resolve(old_open_drain ^ self.open_drain, u64::MAX);
+    }
+
     /// A PIN register by pin number (INT_TYPE 9:7, INT_ENA 17:13), for pins past the S3 map.
     pub fn set_pin_config(&mut self, pin: usize, v: u32) {
         if pin >= self.pins as usize { return; }
@@ -40,7 +51,7 @@ impl Gpio {
         let mask = 1 << pin;
         let was_open_drain = self.open_drain & mask;
         // IDF v5.5.4 ESP32-S3 gpio_reg.h: GPIO_PINn.PAD_DRIVER is bit 2.
-        self.open_drain = (self.open_drain & !mask) | (u64::from(v & (1 << 2) != 0) << pin);
+        self.open_drain = (self.open_drain & !mask) | (u64::from(self.open_drain_readback && v & (1 << 2) != 0) << pin);
         let enabled = v & (1 << 13) != 0 && matches!((v >> 7) & 7, 1..=5);
         self.int_ena_pins = (self.int_ena_pins & !mask) | (u64::from(enabled) << pin);
         if was_open_drain != self.open_drain & mask { self.resolve(mask, u64::MAX); }
@@ -203,6 +214,7 @@ mod tests {
     #[test]
     fn released_open_drain_output_resolves_pad_pulls() {
         let mut gpio = Gpio::new();
+        gpio.set_open_drain_readback(true);
         let pin = 8;
         let mask = 1 << pin;
         gpio.set_pad(pin, 1 << 7);
