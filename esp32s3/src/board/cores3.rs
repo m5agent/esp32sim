@@ -15,6 +15,7 @@
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
+use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -159,6 +160,7 @@ pub struct Cores3 {
     pub gpio_events: u64,
     pub spi_bytes: u64,
     stackchan: Option<StackChan>,
+    module_llm: Option<Box<ModuleLlm>>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -177,7 +179,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None }
     }
 
     pub fn stackchan() -> Self {
@@ -243,11 +245,17 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
+        if let Some(module) = &mut self.module_llm {
+            if route.port == 2 && route.transmits_on(module_llm::TX_PIN) && route.matches_baud(module_llm::BAUD) {
+                module.transmit(cycle, byte);
+            }
+        }
     }
     fn uart_rx(&mut self, cycle: u64) -> Vec<esp_soc::uart::UartInput> {
+        if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
     fn observes_ledc(&self) -> bool { self.stackchan.is_some() }
@@ -408,7 +416,8 @@ impl BoardModel for Cores3 {
     fn next_deadline(&self) -> Option<VirtualCycle> {
         let hw = self.hw.borrow();
         hw.rtc.next_deadline().into_iter().chain(hw.pmic.next_deadline())
-            .chain(self.stackchan.as_ref().and_then(StackChan::deadline)).min()
+            .chain(self.stackchan.as_ref().and_then(StackChan::deadline))
+            .chain(self.module_llm.as_ref().and_then(|module| module.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
@@ -439,10 +448,20 @@ impl BoardModel for Cores3 {
         self.update_int();
     }
     fn accepts_command(&self, verb: &str) -> bool {
-        matches!(verb, "pwrkey" | "battery" | "imu" | "als") || self.stackchan.is_some() && StackChan::accepts_command(verb)
+        matches!(verb, "pwrkey" | "battery" | "imu" | "als") ||
+            (self.stackchan.is_none() && verb == "module-llm") ||
+            (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
         self.advance_to(cycle);
+        if verb == "module-llm" && self.stackchan.is_none() {
+            return match args {
+                ["attach"] => { self.module_llm.get_or_insert_with(Default::default); true }
+                ["detach"] => { self.module_llm = None; true }
+                ["utterance", fixture] => self.module_llm.as_mut().is_some_and(|module| module.utterance(cycle, fixture)),
+                _ => false,
+            };
+        }
         if StackChan::accepts_command(verb) {
             return self.stackchan.as_mut().is_some_and(|base| base.command(verb, args));
         }
@@ -529,6 +548,7 @@ impl BoardModel for Cores3 {
             nodes.push(("ltr553", hw.ltr553.service_state()));
             nodes.push(("aw9523", Json::object([("input-bits", Json::Int(hw.aw9523.external.into()))])));
         }
+        if let Some(module) = &self.module_llm { nodes.push(("module-llm", module.state())); }
         nodes
     }
     fn report(&self) -> String {

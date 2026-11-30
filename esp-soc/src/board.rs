@@ -5,6 +5,15 @@ use esp_periph::i2c::I2cDevice;
 
 pub type VirtualCycle = u64;
 
+pub struct RmtOutput<'a> {
+    pub end_cycle: VirtualCycle,
+    pub cycles_per_tick: u64,
+    pub config: u32,
+    pub carrier: u32,
+    pub invert: bool,
+    pub symbols: &'a [u32],
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BoardEdge {
     pub cycle: VirtualCycle,
@@ -250,6 +259,8 @@ pub trait BoardModel {
     fn i2s_buzzer_audio(&mut self, _rate: u32, _samples: &mut [i16]) {}
     /// Observe a short, non-wrapping RMT transfer routed to this pin.
     fn rmt_symbols(&mut self, _pin: u8, _tick_hz: u32, _symbols: &[u32]) {}
+    /// Observe the timing and carrier of a completed single-block RMT transfer.
+    fn rmt_output_at(&mut self, _pin: u8, _output: RmtOutput<'_>) {}
     /// Completed LCD_CAM I80 data phase, in physical bus byte order.
     fn lcd_i80_data(&mut self, _pins: LcdI80Pins, _data: &[u8]) {}
     /// Piezo element wired straight to a serialized single-bit I2S stream.

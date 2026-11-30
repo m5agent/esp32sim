@@ -22,6 +22,7 @@ pub mod cardputer_adv;
 mod cardputer_adv_ir;
 mod cardputer_adv_cap;
 pub mod cores3;
+mod module_llm;
 mod dial;
 mod i2c_wiring;
 mod pm1_wiring;

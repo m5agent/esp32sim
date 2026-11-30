@@ -1,6 +1,6 @@
 //! ESP32-S3 memory map: internal SRAM (512 KiB, IRAM/DRAM aliases), mask ROM, RTC
 //! memories, external flash + PSRAM through the 512-entry cache MMU, peripherals.
-use crate::periph::{Peripherals, PERIPH_BASE, PERIPH_END};
+use crate::periph::{CPU_HZ, Peripherals, PERIPH_BASE, PERIPH_END};
 use crate::board::Board;
 mod dma;
 pub use dma::{DmaDescriptorFault, DmaDescriptorWord};
@@ -53,7 +53,7 @@ pub struct SocBus {
     pub mmu: [u32; MMU_ENTRIES],
     pub periph: Peripherals,
     pub board: Board,
-    uart_pins: bool,
+    pub(crate) uart_pins: bool,
     pub cycles: u64,
     pub last_fault: Option<(u32, bool)>,
     pub spi2_dma_fault: Option<DmaDescriptorFault>,
@@ -1151,6 +1151,14 @@ impl SocBus {
                 self.board.rmt_frame(pin, &bits);
                 if let Some((tick_hz, symbols)) = raw {
                     self.board.rmt_symbols(pin, tick_hz, symbols);
+                    self.board.rmt_output_at(pin, esp_soc::board::RmtOutput {
+                        end_cycle: self.cycles.saturating_sub(channel.acc_cycles.max(0) as u64),
+                        cycles_per_tick: (CPU_HZ / esp_periph::APB_HZ) * u64::from(((channel.conf0 >> 8) & 0xff).max(1)),
+                        config: channel.conf0,
+                        carrier: channel.carrier,
+                        invert: self.periph.gpio.func_out_sel[pin as usize] & (1 << 9) != 0,
+                        symbols,
+                    });
                     if self.debug.has("rmt-symbols") {
                         eprintln!("[rmt-tx] GPIO{pin} cycle={} hz={tick_hz} carrier={:08x} symbols={symbols:08x?}",
                             self.cycles, channel.carrier);

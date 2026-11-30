@@ -131,6 +131,7 @@ impl esp_soc::SocBus for SocBus {
     fn board_command(&mut self, verb: &str, args: &[&str]) -> bool {
         self.flush_ticks();
         let ok = self.board.board_command(self.cycles, verb, args);
+        if ok && verb == "module-llm" { self.uart_pins = self.board.uses_uart_pins(); }
         self.refresh_tick_budget();
         ok
     }

@@ -10,7 +10,7 @@ use esp_soc::pins::PinRoutes;
 use esp_soc::devices::{Bmi270, BMI270_ADDRESS, es8311::Es8311, imu_motion::ImuMotion, tca8418::Tca8418};
 
 use super::cardputer_adv_cap::Cap;
-use super::cardputer_adv_ir::NecReceiver;
+use super::cardputer_adv_ir::{Envelope, NecReceiver, Pulse};
 use super::spi_lcd::{cardputer_lcd, SpiLcd};
 use super::soft_i2c::{SoftI2c, SoftOp};
 use crate::periph::CPU_HZ;
@@ -86,6 +86,7 @@ pub struct CardputerAdv {
     edges: Vec<BoardEdge>,
     ir: NecReceiver,
     ir_pwm: bool,
+    ir_envelope: Envelope,
 }
 
 impl Default for CardputerAdv { fn default() -> Self { Self::new() } }
@@ -100,7 +101,8 @@ impl CardputerAdv {
                imu: Rc::new(RefCell::new(Bmi270::new(motion.clone(), CPU_HZ))), motion,
                codec, soft_codec, sd: None, cap: None, sd_cs_low: false,
                soft: SoftI2c::idle(), soft_acks: 0, sda_drive: Some(true), scl_drive: Some(true),
-               released: 0, cycle: 0, edges: Vec::new(), ir: Default::default(), ir_pwm: false }
+               released: 0, cycle: 0, edges: Vec::new(), ir: Default::default(), ir_pwm: false,
+               ir_envelope: Envelope::default() }
     }
 
     pub fn with_cap(mut self, name: &str, peer: Option<(u16, u16)>) -> Result<Self, String> {
@@ -185,10 +187,15 @@ impl BoardModel for CardputerAdv {
         let bl = pwm(LCD_BL).is_some_and(|(_, duty)| duty != 0);
         self.display.set_backlight(bl);
         let ir = pwm(IR);
+        self.ir_envelope.observe(cycle, ir.filter(|&(_, duty)| (1..65535).contains(&duty))
+            .map(|(hz, duty)| Pulse { hz: hz.round() as u32, duty }));
         if ir.is_some() || self.ir_pwm {
             self.ir.carrier(cycle, ir.is_some_and(|(hz, duty)| (30_000.0..=45_000.0).contains(&hz) && (1..65535).contains(&duty)));
         }
         self.ir_pwm = ir.is_some();
+    }
+    fn rmt_output_at(&mut self, pin: u8, output: esp_soc::board::RmtOutput<'_>) {
+        if pin == IR { self.ir_envelope.observe_rmt(output); }
     }
     fn uses_uart_pins(&self) -> bool { self.cap.as_ref().is_some_and(|cap| cap.uses_uart()) }
     fn uart_rx(&mut self, cycle: VirtualCycle) -> Vec<esp_soc::uart::UartInput> {
@@ -312,6 +319,9 @@ impl BoardModel for CardputerAdv {
     }
     fn display_version(&self) -> u64 { self.display.version() }
     fn gram(&self) -> Option<(Vec<u16>, usize, usize)> { Some((self.display.lcd.gram.clone(), self.display.lcd.cols, self.display.lcd.rows)) }
+    fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
+        vec![("ir-envelope", self.ir_envelope.state())]
+    }
     fn finish_radio_peer(&mut self) -> std::io::Result<()> {
         self.cap.as_mut().map_or(Ok(()), |cap| cap.finish_radio_peer())
     }
