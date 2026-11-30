@@ -192,3 +192,24 @@ Each presentation supplies the deterministic stimulus for the auto and motion
 examples. `unit-example-state` with `unit:"qrcode-module"` reports the active
 mode, trigger states and UART transfer counts. Optical decoding is outside this
 fixture.
+
+### CoreS3 FACES III
+
+Use the optional `m5stack-cores3+faces-calculator`,
+`m5stack-cores3+faces-keyboard` or `m5stack-cores3+faces-gamepad` profile for
+the corresponding M-Bus accessory. All three peripherals use I²C address
+`0x08`. The keyboard and gamepad signal pending input through GPIO10.
+
+Send `{"t":"faces-input","action":"key","value":"9"}` for one printable
+ASCII character in the calculator or keyboard profile. For the gamepad, send
+`{"t":"faces-input","action":"button","value":"up","state":"down"}` and
+then use `"state":"up"` to release it. The model delivers active-low
+gamepad bits through the I²C controller and keeps GPIO10 low while events are
+queued. The response is `{"t":"faces-input","ok":true}` on acceptance, or
+`ok:false` for invalid or duplicate input or a full queue.
+
+Request `unit-example-state` with `unit:"faces-module"` to inspect the
+variant ID, interrupt level, queue depth, register writes and consumed events.
+The model covers the original calculator, normal keyboard and gamepad
+examples. Keyboard Direct-mode packets, LED effects and auxiliary identity
+fields are outside these profiles' current coverage.

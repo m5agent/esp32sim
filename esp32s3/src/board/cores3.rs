@@ -15,6 +15,7 @@
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::cores3_dual_kmeter::DualKmeter;
+use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
@@ -72,6 +73,7 @@ pub struct Cores3Hw {
     pub others: Vec<(u8, Box<dyn I2cDevice>)>,
     dual_kmeter: Option<DualKmeter>,
     qrcode: Option<QrCodeModule>,
+    faces: Option<Faces>,
     sd: Option<Box<SpiSdCard>>,
     lcd_in_reset: bool,
     lcd_id_offset: Option<usize>,
@@ -125,6 +127,8 @@ impl Cores3Hw {
             DualKmeter::ADDRESS => self.dual_kmeter.as_mut().map(|meter| meter as &mut dyn I2cDevice),
             cores3_qrcode::ADDRESS if self.qrcode.is_some() =>
                 self.qrcode.as_mut().map(|module| &mut module.expander as &mut dyn I2cDevice),
+            cores3_faces::ADDRESS if self.faces.is_some() =>
+                self.faces.as_mut().map(|module| module as &mut dyn I2cDevice),
             a => self.others.iter_mut().find(|(o, _)| *o == a).map(|(_, d)| &mut **d as &mut dyn I2cDevice),
         }
     }
@@ -163,6 +167,7 @@ pub struct Cores3 {
     lcd_cs_low: bool,
     sd_cs_low: bool,
     cycle: VirtualCycle,
+    faces_irq: bool,
     int_level: bool,
     powered: bool,
     edges: Vec<BoardEdge>,
@@ -186,10 +191,10 @@ impl Cores3 {
             panel: DcsPanel::new(CORES3_LCD_W, CORES3_LCD_H), aw9523: Aw9523::new(), touch: Ft5x06::new(points.clone()),
             bmi270: Bmi270::new(imu.clone(), crate::periph::CPU_HZ).with_aux_bmm150(Bmm150::new(Default::default())),
             ltr553: Ltr553::new(),
-            points, others, dual_kmeter: None, qrcode: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
+            points, others, dual_kmeter: None, qrcode: None, faces: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
-        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
+        Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
                  edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, relay: None }
     }
 
@@ -221,11 +226,18 @@ impl Cores3 {
         self
     }
 
+    pub(super) fn with_faces(mut self, kind: FacesKind) -> Self {
+        self.hw.borrow_mut().faces = Some(Faces::new(kind));
+        self.edges.push(BoardEdge { cycle: 0, pin: cores3_faces::IRQ_PIN, level: true });
+        self
+    }
+
     fn addresses(&self) -> Vec<u8> {
         let hw = self.hw.borrow_mut();
         let mut v = vec![Aw9523::ADDRESS, FT5X06_ADDRESS, BMI270_ADDRESS, LTR553_ADDRESS, AXP2101_ADDRESS, BM8563_ADDRESS, Gc0308::ADDRESS, Aw88298::ADDRESS, Es7210::ADDRESS];
         if hw.dual_kmeter.is_some() { v.push(DualKmeter::ADDRESS); }
         if hw.qrcode.is_some() { v.push(cores3_qrcode::ADDRESS); }
+        if hw.faces.is_some() { v.push(cores3_faces::ADDRESS); }
         v.extend(hw.others.iter().map(|(a, _)| *a));
         v
     }
@@ -480,6 +492,7 @@ impl BoardModel for Cores3 {
         if self.powered && !powered {
             hw.aw9523.reset();
             if let Some(module) = &mut hw.qrcode { *module = QrCodeModule::default(); }
+            if let Some(faces) = &mut hw.faces { faces.reset(); }
             hw.panel.reset();
             hw.panel.gram.fill(0);
             let transactions = self.soft.transactions;
@@ -500,6 +513,7 @@ impl BoardModel for Cores3 {
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
+            || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -518,6 +532,7 @@ impl BoardModel for Cores3 {
         let mut hw = self.hw.borrow_mut();
         let flag = |s: &str| match s { "0" => Some(false), "1" => Some(true), _ => None };
         match (verb, args) {
+            ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
@@ -554,7 +569,13 @@ impl BoardModel for Cores3 {
             _ => false,
         }
     }
-    fn take_edges(&mut self) -> Vec<BoardEdge> { std::mem::take(&mut self.edges) }
+    fn take_edges(&mut self) -> Vec<BoardEdge> {
+        if let Some(level) = self.hw.borrow().faces.as_ref().map(Faces::irq_high).filter(|level| *level != self.faces_irq) {
+            self.faces_irq = level;
+            self.edges.push(BoardEdge { cycle: self.cycle, pin: cores3_faces::IRQ_PIN, level });
+        }
+        std::mem::take(&mut self.edges)
+    }
     fn set_camera_picture(&mut self, picture: Picture) -> Result<(), &'static str> { self.hw.borrow_mut().camera.set_camera_picture(picture) }
     fn camera_preview(&self, w: u32, h: u32) -> Option<Vec<u8>> { self.hw.borrow().camera.camera_preview(w, h) }
     fn camera_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> { self.hw.borrow_mut().camera.camera_frame() }
@@ -599,6 +620,7 @@ impl BoardModel for Cores3 {
         ];
         if let Some(meter) = &hw.dual_kmeter { nodes.push(("dual-kmeter", meter.state())); }
         if let Some(module) = &hw.qrcode { nodes.push(("qrcode-module", module.state())); }
+        if let Some(module) = &hw.faces { nodes.push(("faces-module", module.state())); }
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(base) = &self.stackchan {
