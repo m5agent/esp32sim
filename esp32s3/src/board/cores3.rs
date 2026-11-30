@@ -25,6 +25,7 @@ use super::cores3_mini_scales::{MiniScales, MiniScalesPort};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
 use super::cores3_fingerprint2::Fingerprint2;
+use super::cores3_switch_encoder::{self, SwitchEncoder};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::{cores3_modbus, cores3_rui3::Rui3Module};
@@ -198,6 +199,7 @@ pub struct Cores3 {
     rui3: Option<Box<Rui3Module>>,
     dof: Option<DofUnit>,
     mbus_radio: Option<Box<Cap>>,
+    switch_encoder: Option<Rc<RefCell<SwitchEncoder>>>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -219,7 +221,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, hall_magnet: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, switch_encoder: None, hall_magnet: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -229,6 +231,11 @@ impl Cores3 {
 
     pub(super) fn with_env(mut self, kind: EnvKind) -> Self {
         self.env = Some(Env::new(kind));
+        self
+    }
+
+    pub(super) fn with_switch_encoder(mut self, kind: cores3_switch_encoder::Kind) -> Self {
+        self.switch_encoder = Some(Rc::new(RefCell::new(SwitchEncoder::new(kind))));
         self
     }
 
@@ -534,6 +541,12 @@ impl BoardModel for Cores3 {
                 v.extend(env.ports().map(|(address, device)| (bus, address, device)));
             }
         }
+        if let Some(unit) = &self.switch_encoder {
+            let address = unit.borrow().kind.address();
+            for bus in 0..2 {
+                v.push((bus, address, Box::new(cores3_switch_encoder::Port::new(unit.clone()))));
+            }
+        }
         if let Some(keyboard) = &self.cardkb {
             v.push((0, cores3_cardkb::ADDRESS, Box::new(cores3_cardkb::Port(keyboard.clone()))));
         }
@@ -633,6 +646,7 @@ impl BoardModel for Cores3 {
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
+            || (self.switch_encoder.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
             || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
@@ -671,6 +685,8 @@ impl BoardModel for Cores3 {
             ("faces-input", args) => hw.faces.as_mut().is_some_and(|module| module.input(args)),
             ("mini-scales-adc", [value]) => self.mini_scales.as_ref().is_some_and(|unit| unit.borrow_mut().sample(value)),
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
+            ("unit-example-value", [name, value]) => self.switch_encoder.as_ref()
+                .is_some_and(|unit| unit.borrow_mut().set_value(name, value)),
             ("hall-magnet", ["present" | "remove"]) => {
                 let Some(previous) = &mut self.hall_magnet else { return false; };
                 let present = args[0] == "present";
@@ -785,6 +801,10 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(state) = self.mbus_radio.as_ref().and_then(|radio| radio.web_state()) { nodes.push(("cap-radio", state)); }
+        if let Some(unit) = &self.switch_encoder {
+            let unit = unit.borrow();
+            nodes.push((unit.kind.name(), unit.state()));
+        }
         if let Some(present) = self.hall_magnet {
             nodes.push(("hall-effect", Json::object([("output-high", Json::Bool(!present))])));
         }
