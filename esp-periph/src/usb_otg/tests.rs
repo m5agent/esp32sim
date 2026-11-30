@@ -730,3 +730,16 @@ fn slave_fifo_flush_and_global_nak_use_level_interrupts() {
     assert_eq!(b.rd(reg::DFIFO0), 0);
     assert_eq!(b.rd(reg::GINTSTS) & gint::RXFLVL, 0);
 }
+
+
+#[test]
+fn s3_full_speed_core_exposes_host_registers_when_forced() {
+    let mut core = Dwc2::new(Dwc2Config::esp32s3_fs(240_000_000));
+    assert_eq!(core.read(reg::GINTSTS) & 1, 0);
+    core.write(reg::GUSBCFG, gusbcfg::FHMOD);
+    assert_eq!(core.read(reg::GINTSTS) & 1, 1);
+    core.write(0x440, 1 << 12); // HPRT.PrtPwr
+    assert_eq!(core.read(0x440), 1 << 12);
+    core.write(reg::GUSBCFG, gusbcfg::FDMOD);
+    assert_eq!(core.read(reg::GINTSTS) & 1, 0);
+}
