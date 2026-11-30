@@ -1,6 +1,6 @@
 //! Fingerprint2 packet peer for the CoreS3 Port A UART. Samples are
 //! deterministic synthetic fixture inputs.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use esp_soc::{json::Json, uart::{UartInput, UartRoute}};
 
@@ -24,12 +24,13 @@ pub(super) struct Fingerprint2 {
     loaded: Vec<u8>,
     download: Vec<u8>,
     input: Vec<u8>,
-    output: Vec<u8>,
+    output: VecDeque<u8>,
     reply_at: Option<u64>,
     work_mode: u8,
     commands: u64,
     rejected: u64,
     captures: u64,
+    features_made: u64,
     image_bytes: u64,
     uploaded_bytes: u64,
     downloaded_bytes: u64,
@@ -98,15 +99,18 @@ impl Fingerprint2 {
             return;
         }
         self.commands += 1;
-        self.output = self.command(&packet[9..length-2]);
+        self.output = self.command(&packet[9..length-2]).into();
         self.reply_at = Some(cycle.saturating_add(CHARACTER_CYCLES * 2));
     }
 
     pub fn deadline(&self) -> Option<u64> { self.reply_at }
     pub fn receive(&mut self, cycle: u64) -> Option<UartInput> {
-        if !self.reply_at.is_some_and(|due| cycle >= due) { return None; }
-        self.reply_at = None;
-        Some(UartInput::new(RX, BAUD, std::mem::take(&mut self.output)))
+        let due = self.reply_at?;
+        if cycle < due { return None; }
+        let count = ((cycle - due) / CHARACTER_CYCLES + 1).min(self.output.len() as u64);
+        let data = self.output.drain(..count as usize).collect();
+        self.reply_at = (!self.output.is_empty()).then(|| due.saturating_add(count * CHARACTER_CYCLES));
+        Some(UartInput::new(RX, BAUD, data))
     }
 
     fn command(&mut self, data: &[u8]) -> Vec<u8> {
@@ -126,6 +130,7 @@ impl Fingerprint2 {
                 let Some(sample) = self.capture else { return ack(6, &[]); };
                 let count = self.features.filter(|(prior,_)| *prior == sample).map_or(1, |(_,count)| count.saturating_add(1));
                 self.features = Some((sample,count));
+                self.features_made += 1;
                 ack(0, &[])
             }
             [0x05] => {
@@ -211,6 +216,7 @@ impl Fingerprint2 {
             ("commands", Json::counter(self.commands)),
             ("rejected", Json::counter(self.rejected)),
             ("captures", Json::counter(self.captures)),
+            ("features", Json::counter(self.features_made)),
             ("present", Json::Bool(self.present.is_some())),
             ("image-bytes", Json::counter(self.image_bytes)),
             ("uploaded-bytes", Json::counter(self.uploaded_bytes)),
