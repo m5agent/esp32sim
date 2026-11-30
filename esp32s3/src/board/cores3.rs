@@ -26,6 +26,7 @@ use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
 use super::cores3_fingerprint2::Fingerprint2;
 use super::cores3_port_a_units::{self, PortAUnit};
+use super::cores3_usb_module::{self, UsbModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::{cores3_modbus, cores3_rui3::Rui3Module};
@@ -200,6 +201,7 @@ pub struct Cores3 {
     dof: Option<DofUnit>,
     mbus_radio: Option<Box<Cap>>,
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
+    usb_module: Option<Box<UsbModule>>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -221,7 +223,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, hall_magnet: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, usb_module: None, hall_magnet: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -248,6 +250,11 @@ impl Cores3 {
         self.dof = Some(DofUnit::new(kind));
         self
     }
+    pub(super) fn with_usb_module(mut self, fixture: esp_periph::usb_otg::Max3421eFixture) -> Self {
+        self.usb_module = Some(Box::new(UsbModule::new(fixture)));
+        self
+    }
+
     pub(super) fn with_mbus_radio(mut self, kind: CoreS3Radio) -> Self {
         let expander = matches!(kind, CoreS3Radio::LoRa1262).then(|| {
             let outputs = Rc::new(std::cell::Cell::new(0));
@@ -403,9 +410,10 @@ impl BoardModel for Cores3 {
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
-    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() }
+    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() }
     fn gpio_waveform_at(&mut self, cycle: VirtualCycle, routes: esp_soc::pins::PinRoutes<'_>) {
         if let Some(radio) = &mut self.mbus_radio { radio.gpio(cycle, &routes); }
+        if let Some(module) = &mut self.usb_module { module.gpio(&routes); }
     }
     fn observes_ledc(&self) -> bool { self.stackchan.is_some() }
     fn ledc_output_at(&mut self, cycle: u64, pwm: &dyn Fn(u8) -> Option<(f64, u32)>) {
@@ -478,6 +486,9 @@ impl BoardModel for Cores3 {
     fn spi_transfer_pins(&mut self, host: u8, pins: SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
         let mut rx = vec![0xff; rx_len];
         if !matches!(host, 2 | 3) { return rx; }
+        if let Some(result) = self.usb_module.as_mut().and_then(|module| module.spi(self.cycle, pins, tx, rx_len)) {
+            return result;
+        }
         if let Some(result) = self.mbus_radio.as_mut().and_then(|radio| radio.spi(self.cycle, pins, tx, rx_len)) {
             return result;
         }
@@ -583,6 +594,7 @@ impl BoardModel for Cores3 {
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let mut levels = vec![(PIN_CORES3_I2C_INT, self.int_level)];
         if let Some(radio) = &self.mbus_radio { levels.extend(radio.levels(self.cycle)); }
+        if let Some(module) = &self.usb_module { levels.push((cores3_usb_module::IRQ, !module.chip.irq_low())); }
         if self.stackchan.is_some() { levels.extend([(IR_RX, true), (10, true), (9, true)]); }
         levels
     }
@@ -605,11 +617,13 @@ impl BoardModel for Cores3 {
             .chain(self.modbus.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.rui3.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.mbus_radio.as_ref().and_then(|radio| radio.deadline(self.cycle)))
+            .chain(self.usb_module.as_ref().and_then(|module| module.chip.deadline()))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
         if let Some(radio) = &mut self.mbus_radio { radio.advance(self.cycle); }
+        if let Some(module) = &mut self.usb_module { module.chip.advance(self.cycle); }
         let mut hw = self.hw.borrow_mut();
         if let Some(base) = &mut self.stackchan {
             base.advance(self.cycle);
@@ -645,6 +659,7 @@ impl BoardModel for Cores3 {
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
+            || (self.usb_module.is_some() && matches!(verb, "usb-module-input" | "unit-example-state"))
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
             || (self.port_a_unit.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
             || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
@@ -696,6 +711,7 @@ impl BoardModel for Cores3 {
                 }
                 true
             }
+            ("usb-module-input", args) => self.usb_module.as_mut().is_some_and(|module| module.input(args)),
             ("dof-sample", [sample]) => self.dof.as_mut().is_some_and(|unit| unit.set_sample(sample)),
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
@@ -741,6 +757,7 @@ impl BoardModel for Cores3 {
     }
     fn take_edges(&mut self) -> Vec<BoardEdge> {
         if let Some(radio) = &mut self.mbus_radio { radio.edges(self.cycle, &mut self.edges); }
+        self.edges.extend(self.usb_module.as_mut().and_then(|module| module.interrupt_edge(self.cycle)));
         if let Some(level) = self.hw.borrow().faces.as_ref().map(Faces::irq_high).filter(|level| *level != self.faces_irq) {
             self.faces_irq = level;
             self.edges.push(BoardEdge { cycle: self.cycle, pin: cores3_faces::IRQ_PIN, level });
@@ -800,6 +817,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
+        if let Some(module) = &self.usb_module { nodes.push((module.name(), module.state())); }
         if let Some(state) = self.mbus_radio.as_ref().and_then(|radio| radio.web_state()) { nodes.push(("cap-radio", state)); }
         if let Some(unit) = &self.port_a_unit {
             let unit = unit.borrow();

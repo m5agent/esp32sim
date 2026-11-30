@@ -190,15 +190,21 @@ const KEYBOARD: &[u8] = &[
     0x05,1,0x09,6,0xa1,1,0x05,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,0x75,1,0x95,8,0x81,2,
     0x75,8,0x95,1,0x81,1,0x19,0,0x29,0x65,0x15,0,0x25,0x65,0x75,8,0x95,6,0x81,0,0xc0,
 ];
+const BOOT_MOUSE: &[u8] = &[
+    0x05,1,0x09,2,0xa1,1,0x09,1,0xa1,0,0x05,9,0x19,1,0x29,3,0x15,0,0x25,1,0x95,3,
+    0x75,1,0x81,2,0x95,1,0x75,5,0x81,1,0x05,1,0x09,0x30,0x09,0x31,0x09,0x38,
+    0x15,0x81,0x25,0x7f,0x75,8,0x95,3,0x81,6,0xc0,0xc0,
+];
 const GAMEPAD: &[u8] = &[
     0x05,1,0x09,5,0xa1,1,0x09,0x30,0x09,0x31,0x15,0x81,0x25,0x7f,0x75,8,0x95,2,0x81,2,
     0x05,9,0x19,1,0x29,8,0x15,0,0x25,1,0x75,1,0x95,8,0x81,2,0xc0,
 ];
 
 #[derive(Default)]
-struct UsbDevice {
+pub(super) struct UsbDevice {
     msc: Option<Msc>,
     gamepad: bool,
+    mouse: bool,
     full_speed: bool,
     address: u8,
     pending_address: Option<u8>,
@@ -207,13 +213,21 @@ struct UsbDevice {
     report: Option<Vec<u8>>,
 }
 impl UsbDevice {
-    fn report_len(&self) -> usize { if self.gamepad { 3 } else { 8 } }
-    fn bus_reset(&mut self) {
+    pub(super) fn boot_hid(mouse: bool) -> Self { Self { mouse, full_speed: true, ..Self::default() } }
+    pub(super) fn at_address(&self, address: u8) -> bool { self.address == address }
+    pub(super) fn configured(&self) -> bool { self.configuration != 0 }
+    pub(super) fn queue_hid_report(&mut self, bytes: &[u8]) -> bool {
+        if !self.configured() || self.report.is_some() || bytes.len() != self.report_len() { return false; }
+        self.report = Some(bytes.to_vec());
+        true
+    }
+    fn report_len(&self) -> usize { if self.gamepad { 3 } else if self.mouse { 4 } else { 8 } }
+    pub(super) fn bus_reset(&mut self) {
         let mut msc = self.msc.take();
         if let Some(device) = &mut msc { device.reset(); }
-        *self = Self { msc, gamepad: self.gamepad, full_speed: self.full_speed, ..Self::default() };
+        *self = Self { msc, gamepad: self.gamepad, mouse: self.mouse, full_speed: self.full_speed, ..Self::default() };
     }
-    fn input(&mut self, ep: u8, len: usize) -> Result<Vec<u8>, u32> {
+    pub(super) fn input(&mut self, ep: u8, len: usize) -> Result<Vec<u8>, u32> {
         let data = match ep {
             0 if len == 0 => {
                 if let Some(addr) = self.pending_address.take() { self.address = addr; }
@@ -228,7 +242,7 @@ impl UsbDevice {
         };
         Ok(data.into_iter().take(len).collect())
     }
-    fn output(&mut self, ep: u8, setup: bool, data: &[u8]) -> Result<(), u32> {
+    pub(super) fn output(&mut self, ep: u8, setup: bool, data: &[u8]) -> Result<(), u32> {
         if !setup {
             if ep == 0 && data.is_empty() { return Ok(()); }
             if ep == 2 && self.configuration != 0 {
@@ -238,7 +252,7 @@ impl UsbDevice {
         }
         let &[typ, request, low, high, _, _, len0, len1] = data else { return Err(1 << 3) };
         let [mps0, mps1] = (if self.full_speed { 64u16 } else { 512u16 }).to_le_bytes();
-        let report = if self.gamepad { GAMEPAD } else { KEYBOARD };
+        let report = if self.gamepad { GAMEPAD } else if self.mouse { BOOT_MOUSE } else { KEYBOARD };
         self.response.clear();
         match (typ, request, high) {
             (0x80, 6, 1) => self.response.extend([18,1,0,2,0,0,0,64,0x09,0x12,0x01,0x00,0,1,0,0,0,1]),
@@ -247,7 +261,7 @@ impl UsbDevice {
                 7,5,0x81,2,mps0,mps1,0, 7,5,0x02,2,mps0,mps1,0,
             ]),
             (0x80, 6, 2) => self.response.extend([
-                9,2,34,0,1,1,0,0x80,25, 9,4,0,0,1,3,if self.gamepad { 0 } else { 1 },if self.gamepad { 0 } else { 1 },0,
+                9,2,34,0,1,1,0,0x80,25, 9,4,0,0,1,3,if self.gamepad { 0 } else { 1 },if self.gamepad { 0 } else if self.mouse { 2 } else { 1 },0,
                 9,0x21,0x11,1,0,1,0x22,report.len() as u8,0, 7,5,0x81,3,self.report_len() as u8,0,4,
             ]),
             (0x81, 6, 0x22) => self.response.extend_from_slice(report),

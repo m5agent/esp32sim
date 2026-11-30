@@ -271,8 +271,18 @@ impl<S: Soc> Machine<S> {
                         && self.bus.board_command("unit-example-value", &[&unit, &value]));
                     w.send_text(&format!(r#"{{"t":"unit-example-value","ok":{ok}}}"#));
                 }
+                "usb-module-input" => {
+                    let ok = field("action").is_some_and(|action| {
+                        if !self.bus.board_ref().accepts_command("usb-module-input") { return false; }
+                        match field("value") {
+                            Some(value) => self.bus.board_command("usb-module-input", &[&action, &value]),
+                            None => self.bus.board_command("usb-module-input", &[&action]),
+                        }
+                    });
+                    w.send_text(&format!(r#"{{"t":"usb-module-input","ok":{ok}}}"#));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "usb-module-gpio" | "usb-module-mouse" | "usb-module-keyboard")) = field("unit").as_deref() {
                         let state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));

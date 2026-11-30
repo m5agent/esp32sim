@@ -13,6 +13,8 @@
 //! decides when they happen. The P4 host port has a separate descriptor-DMA path.
 mod fifo;
 mod host;
+mod max3421e;
+pub use max3421e::{Max3421e, Max3421eFixture};
 mod host_msc;
 pub mod link;
 pub use link::{BusEvent, Completion, Handshake, InReply, LinkFault, LinkStats, Outcome, PortStatus, Request, Speed, UsbFunction, UsbLink, UsbTiming};
