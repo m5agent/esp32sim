@@ -145,7 +145,7 @@ for image in "$firmware"/*/sketch.merged.bin; do
             stopwatch:m5pm1_m5ioe1-6)
                 flags+=(--elf "$elf" --debug i2c1 --trace-fn _ZN2m59M5Unified29_speaker_enabled_cb_stopwatchEPvb) ;;
         esac
-        if [[ " ${flags[*]} " == *" --elf "* ]]; then
+        if [[ " ${flags[*]+${flags[*]}} " == *" --elf "* ]]; then
             shasum -a 256 "$elf" >>"$out/inputs.sha256"
         fi
     fi
