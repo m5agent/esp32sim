@@ -292,7 +292,7 @@ impl<S: Soc> Machine<S> {
                     w.send_text(&format!(r#"{{"t":"port-b-adc","ok":{ok}}}"#));
                 }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse" | "glass" | "glass2" | "mini-oled" | "oled")) = field("unit").as_deref() {
                         let mut state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         if kind == "fader-unit" {
