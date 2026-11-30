@@ -85,7 +85,6 @@ pub struct ScsclPair {
     frame: Vec<u8>,
     response: Option<(u64, Vec<u8>)>,
     hz: u64,
-    last_byte: u64,
     pub reads: u64,
     pub writes: u64,
 }
@@ -93,7 +92,7 @@ pub struct ScsclPair {
 impl ScsclPair {
     pub fn new(hz: u64, zeros: [u16; 2]) -> Self {
         Self { devices: [Servo::new(1, zeros[0]), Servo::new(2, zeros[1])], frame: Vec::with_capacity(32),
-               response: None, hz, last_byte: 0, reads: 0, writes: 0 }
+               response: None, hz, reads: 0, writes: 0 }
     }
     /// Apply a manual displacement in encoder counts for a home calibration fixture.
     pub fn pose(&mut self, positions: [u16; 2]) {
@@ -114,8 +113,8 @@ impl ScsclPair {
         for servo in &mut self.devices { servo.advance(cycle, self.hz); }
     }
     pub fn transmit(&mut self, cycle: u64, byte: u8) {
-        if cycle.saturating_sub(self.last_byte) > self.hz / 1000 { self.frame.clear(); }
-        self.last_byte = cycle;
+        // FT-SCS frames use the header, length and checksum. A gap between
+        // emulated UART writes does not delimit a packet.
         if self.frame.len() < 2 && byte != 0xff {
             self.frame.clear();
             return;
@@ -188,6 +187,54 @@ impl ScsclPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PING: [u8; 6] = [0xff, 0xff, 1, 2, 1, 0xfb];
+    const PING_ACK: [u8; 6] = [0xff, 0xff, 1, 2, 0, 0xfc];
+
+    #[test]
+    fn split_frame_survives_gaps_at_every_byte_boundary() {
+        const HZ: u64 = 240_000_000;
+        for gap in [0, HZ / 1000 + 1, HZ * 60, u64::MAX / 2] {
+            for split in 1..PING.len() {
+                let mut pair = ScsclPair::new(HZ, [460, 620]);
+                for &byte in &PING[..split] { pair.transmit(0, byte); }
+                pair.advance(gap);
+                assert!(pair.receive(gap).is_none(), "partial packet at split {split}");
+                for &byte in &PING[split..] { pair.transmit(gap, byte); }
+                assert_eq!(pair.deadline(), Some(gap + HZ / 20_000));
+                assert_eq!(pair.receive(gap + HZ / 20_000).unwrap(), PING_ACK);
+            }
+        }
+    }
+
+    #[test]
+    fn resynchronizes_after_garbage_and_invalid_length() {
+        let mut pair = ScsclPair::new(1_000_000, [460, 620]);
+        for byte in [0x33, 0xff, 0x34, 0xff, 0xff, 1, 1, 0x35, 0xff] {
+            pair.transmit(0, byte);
+        }
+        assert!(pair.deadline().is_none());
+        for byte in PING { pair.transmit(100, byte); }
+        assert_eq!(pair.receive(150).unwrap(), PING_ACK);
+    }
+
+    #[test]
+    fn checksum_rejects_write_and_header_bytes_are_valid_payload() {
+        let mut pair = ScsclPair::new(1_000_000, [460, 620]);
+        // Write 0xffff at address 30. The two data bytes resemble a header.
+        let mut write = [0xff, 0xff, 1, 5, 3, 30, 0xff, 0xff, 0xdb];
+        for byte in write { pair.transmit(0, byte); }
+        assert!(pair.receive(100).is_none());
+        assert_eq!(pair.writes, 0);
+        assert_eq!(pair.devices[0].regs[30..32], [0, 0]);
+
+        write[8] = 0xda;
+        for byte in write { pair.transmit(100, byte); }
+        assert_eq!(pair.receive(150).unwrap(), PING_ACK);
+        assert_eq!(pair.writes, 1);
+        assert_eq!(pair.devices[0].regs[30..32], [0xff, 0xff]);
+    }
+
     #[test]
     fn addressed_reads_motion_and_checksum_rejection() {
         let mut pair = ScsclPair::new(1_000_000, [460, 620]);
