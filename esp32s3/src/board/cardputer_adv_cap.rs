@@ -39,9 +39,10 @@ pub(super) enum CoreS3Radio { Cc1101, LoRa868V12, LoRa1262 }
 const GPS_RX: u8 = 15;
 const GPS_BAUD: u32 = 115_200;
 const GPS_BYTE_CYCLES: u64 = (CPU_HZ * 10).div_ceil(GPS_BAUD as u64);
-const MODULE_RESET: u16 = 1 << 2;
-const MODULE_SWITCH: u16 = 1 << 3;
-const MODULE_POWER: u16 = 1 << 5;
+// M5IOE1 names its pins G1–G14; G1 is bit zero of the GPIO registers.
+const MODULE_RESET: u16 = 1 << (2 - 1);
+const MODULE_SWITCH: u16 = 1 << (3 - 1);
+const MODULE_POWER: u16 = 1 << (5 - 1);
 const US: u64 = CPU_HZ / 1_000_000;
 const MS: u64 = CPU_HZ / 1_000;
 
@@ -344,5 +345,41 @@ impl Cap {
         format!("[emu] CAP {}: {} SPI bytes, {} TX ({} peer), {} RX, {} GPS UART bytes, {} NFC selections",
                 self.name, self.spi_bytes, self.tx, self.linked_tx, self.rx, self.gps_bytes,
                 self.nfc.as_ref().map_or(0, |nfc| nfc.uid_reads))
+    }
+}
+
+#[cfg(test)]
+mod module_io_tests {
+    use super::*;
+    use esp_periph::i2c::{m5::M5ioe1, I2cDevice};
+
+    #[test]
+    fn cores3_lora1262_follows_the_expanders_g2_g3_and_g5() {
+        let output = Rc::new(Cell::new(0));
+        let mut expander = M5ioe1::new(Default::default(), 0).with_outputs(output.clone());
+        let mut module = Cap::with_cores3_wiring(CoreS3Radio::LoRa1262, Some(output));
+        let mut write = |register, value| {
+            assert!(expander.start(false));
+            assert!(expander.write(register));
+            assert!(expander.write(value));
+            expander.stop();
+        };
+
+        module.advance(0);
+        assert!(!module.active());
+        write(0x13, 0xe9); // Push-pull on G2, G3 and G5.
+        write(0x03, 0x16);
+        write(0x05, 0x16);
+        module.advance(US);
+        assert!(module.active());
+        write(0x05, 0x14);
+        module.advance(2 * US);
+        assert!(!module.active());
+        write(0x05, 0x16);
+        module.advance(3 * US);
+        assert!(module.active());
+        write(0x05, 0x06);
+        module.advance(4 * US);
+        assert!(!module.active());
     }
 }
