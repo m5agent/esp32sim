@@ -44,6 +44,37 @@ pub unsafe extern "C" fn esp32sim_wifi(e: *mut Emu, spec: *const u8, len: usize)
     0
 }
 
+/// Attach a local virtual station to the guest's own access point, with
+/// the same authentication and association path as the CLI's `--wifi-sta`.
+///
+/// # Safety
+/// `e` must be live and exclusively owned. `spec` must be readable for
+/// `len` bytes, or null with length zero.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_wifi_station(e: *mut Emu, spec: *const u8, len: usize) -> u32 {
+    let e = unsafe { &mut *e };
+    let Ok(spec) = std::str::from_utf8(unsafe { bytes(spec, len) }) else { return 1; };
+    let result = esp_soc::wifi::sta::StaConfig::parse(spec)
+        .and_then(|config| e.m.bus().attach_wifi_station(config));
+    if let Err(reason) = result {
+        log(&format!("[emu] wifi station: {reason}"));
+        return 1;
+    }
+    0
+}
+
+/// The local station's presence and association status (absent, joining,
+/// joined). No network transport or host sockets are opened.
+///
+/// # Safety
+/// `e` must be live and exclusively owned.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_wifi_station_state(e: *mut Emu) -> u32 {
+    let e = unsafe { &mut *e };
+    e.m.bus().wifi_link().and_then(|link| link.station()).map_or(0, |station|
+        if station.state == esp_soc::wifi::sta::StaLink::Joined { 2 } else { 1 })
+}
+
 /// The page's Network panel (`web/netmon.js`), as the CLI's `--web` gives it with `--wifi`: from
 /// now on every Ethernet frame the WiFi station sends and receives goes to the page as a binary
 /// message of type 5 (`[5][dir: 0 from the station, 1 to it][emulated µs, u64 le][frame]`), after

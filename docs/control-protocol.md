@@ -242,3 +242,18 @@ in hundredths of a degree Celsius and humidity in hundredths of percent RH.
 Valid inputs are 0–6000 and 0–10000 respectively. The acknowledgement
 reports whether the sample was accepted. Use `unit-example-state` with
 `unit:"env"` to inspect the profile and the real I²C read-byte counter.
+
+### CoreS3 restricted browser network fixtures
+
+The Worker accepts `wifi-station` with a `StaConfig` string before boot.
+This attaches the same local virtual station as the CLI's `--wifi-sta`.
+Query `wifi-station-state` for the association state. Values 0, 1 and 2
+mean absent, joining and joined.
+
+For the original CoreS3 TCP client, `review-tcp` starts an isolated
+`M5ExampleNet` access point with DHCP and a memory-only transport for
+the example's socket on port 8001. The relay checks the exact
+demonstration destination before accepting a flow. A decimal counter
+receives its value prefixed by `fixture:`. Other TCP destinations are
+refused and DNS and UDP have no external transport. Query
+`review-tcp-state` for the connection, exchange and refusal counters.
