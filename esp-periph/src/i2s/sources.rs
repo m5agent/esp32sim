@@ -127,8 +127,8 @@ fn parse_pcm16<T>(bytes: &[u8], tdm: bool, pack: impl Fn([i16; 4]) -> T) -> Resu
             let (channels, rate) = fmt.ok_or("data chunk before fmt chunk")?;
             let frames = body.chunks_exact(2 * channels).map(|f| {
                 let mut frame = [0; 4];
-                for (sample, word) in frame.iter_mut().zip(f.chunks_exact(2)) {
-                    *sample = i16::from_le_bytes([word[0], word[1]]);
+                for (sample, word) in frame.iter_mut().zip(f.as_chunks::<2>().0) {
+                    *sample = i16::from_le_bytes(*word);
                 }
                 if channels == 1 { frame[1] = frame[0]; }
                 pack(frame)
