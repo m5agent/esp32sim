@@ -36,6 +36,7 @@ use super::cores3_oled_units::{self, OledUnit};
 use super::cores3_thermal::{self, Thermal};
 use super::cores3_drive_modules::{self, DriveModule};
 use super::cores3_usb_module::{self, UsbModule};
+use super::cores3_zigbee::Zigbee;
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::{cores3_instruments::{self, Instrument}, cores3_modbus, cores3_rs232::Rs232, cores3_rui3::Rui3Module};
@@ -50,6 +51,7 @@ use esp_periph::i2c::I2cDevice;
 use esp_periph::sdmmc::{SdCard, SpiSdCard};
 use esp_soc::board::{BoardEdge, BoardModel, I2sCodecs, SpiPins, VirtualCycle};
 use esp_soc::camera::Gc0308;
+use esp_soc::devices::hx711::Hx711;
 use esp_soc::picture::Picture;
 use esp_soc::devices::aw9523::Aw9523;
 use esp_soc::devices::{aw88298::Aw88298, es7210::Es7210};
@@ -224,6 +226,8 @@ pub struct Cores3 {
     rs232: Option<Box<Rs232>>,
     mqtt_unit: Option<Box<MqttUnit>>,
     nbiot: Option<Box<Modem>>,
+    weight_unit: Option<Hx711>,
+    zigbee: Option<Zigbee>,
     hall_magnet: Option<bool>,
     pdm_unit: bool,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
@@ -248,7 +252,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -297,6 +301,15 @@ impl Cores3 {
 
     pub(super) fn with_nfc(mut self) -> Self {
         self.nfc = Some(Rc::default());
+        self
+    }
+
+    pub(super) fn with_weight_unit(mut self) -> Self {
+        self.weight_unit = Some(Hx711::new(crate::periph::CPU_HZ));
+        self
+    }
+    pub(super) fn with_zigbee(mut self, uart: u8) -> Self {
+        self.zigbee = Some(Zigbee::new(uart));
         self
     }
 
@@ -479,7 +492,7 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.finger.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.mqtt_unit.is_some() || self.nbiot.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.finger.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.mqtt_unit.is_some() || self.nbiot.is_some() || self.zigbee.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
@@ -489,6 +502,7 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &mut self.mqtt_unit { unit.transmit(cycle, route, byte); }
         if let Some(modem) = &mut self.nbiot { modem.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.finger { sensor.transmit(cycle, route, byte); }
+        if let Some(peer) = &mut self.zigbee { peer.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.fingerprint2 { sensor.transmit(cycle, route, byte); }
         if let Some(unit) = &mut self.uart_example { unit.transmit(route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
@@ -506,17 +520,22 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &mut self.mqtt_unit { return unit.receive(cycle).into_iter().collect(); }
         if let Some(modem) = &mut self.nbiot { return modem.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.finger { return sensor.receive(cycle).into_iter().collect(); }
+        if let Some(peer) = &mut self.zigbee { return peer.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
         if let Some(unit) = &mut self.uart_example { return unit.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
-    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() || self.port_b_unit.is_some() }
+    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() || self.port_b_unit.is_some() || self.weight_unit.is_some() }
     fn gpio_waveform_at(&mut self, cycle: VirtualCycle, routes: esp_soc::pins::PinRoutes<'_>) {
         if let Some(radio) = &mut self.mbus_radio { radio.gpio(cycle, &routes); }
         if let Some(module) = &mut self.usb_module { module.gpio(&routes); }
         if let Some(unit) = &mut self.port_b_unit {
             unit.gpio(cycle, routes.software_pad_output(cores3_port_b_units::OUTPUT));
+        }
+        if let Some(level) = self.weight_unit.as_mut().and_then(|unit|
+            unit.clock(cycle, routes.software_pad_output(cores3_port_b_units::OUTPUT))) {
+            self.edges.push(BoardEdge { cycle, pin: cores3_port_b_units::INPUT, level });
         }
     }
     fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
@@ -736,6 +755,7 @@ impl BoardModel for Cores3 {
         if let Some(unit) = self.port_b_unit.as_ref().filter(|unit| unit.kind == cores3_port_b_units::Kind::Key) {
             levels.push((cores3_port_b_units::INPUT, !unit.pressed));
         }
+        if let Some(unit) = &self.weight_unit { levels.push((cores3_port_b_units::INPUT, unit.data())); }
         if let Some(radio) = &self.mbus_radio { levels.extend(radio.levels(self.cycle)); }
         if let Some(module) = &self.usb_module { levels.push((cores3_usb_module::IRQ, !module.chip.irq_low())); }
         if self.stackchan.is_some() { levels.extend([(IR_RX, true), (10, true), (9, true)]); }
@@ -769,6 +789,8 @@ impl BoardModel for Cores3 {
             .chain(self.mqtt_unit.as_deref().and_then(MqttUnit::deadline))
             .chain(self.nbiot.as_deref().and_then(Modem::deadline))
             .chain(self.finger.as_deref().and_then(Finger::deadline))
+            .chain(self.weight_unit.as_ref().and_then(Hx711::deadline))
+            .chain(self.zigbee.as_ref().and_then(Zigbee::deadline))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -779,6 +801,9 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &mut self.port_b_unit { unit.advance(self.cycle); }
         if let Some(unit) = &self.thermal { unit.borrow_mut().advance(self.cycle); }
         if let Some(nfc) = &self.nfc { nfc.borrow_mut().advance(self.cycle); }
+        if let Some(level) = self.weight_unit.as_mut().and_then(|unit| unit.advance(self.cycle)) {
+            self.edges.push(BoardEdge { cycle: self.cycle, pin: cores3_port_b_units::INPUT, level });
+        }
         let mut hw = self.hw.borrow_mut();
         if let Some(base) = &mut self.stackchan {
             base.advance(self.cycle);
@@ -818,6 +843,8 @@ impl BoardModel for Cores3 {
             || (self.pwm_unit.is_some() && verb == "unit-example-state")
             || (self.thermal.is_some() && matches!(verb, "unit-example-state" | "thermal-scene"))
             || (self.nfc.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
+            || (self.weight_unit.is_some() && matches!(verb, "unit-example-state" | "weight-unit-sample"))
+            || (self.zigbee.is_some() && verb == "unit-example-state")
             || self.port_b_unit.as_ref().is_some_and(|unit| verb == "unit-example-state" || match unit.kind {
                 cores3_port_b_units::Kind::Key => verb == "port-b-key",
                 kind => kind.has_adc() && verb == "port-b-adc",
@@ -902,6 +929,8 @@ impl BoardModel for Cores3 {
             ("drive-module-sample", args) => self.drive_module.as_ref().is_some_and(|module| module.borrow_mut().sample(args)),
             ("usb-module-input", args) => self.usb_module.as_mut().is_some_and(|module| module.input(args)),
             ("thermal-scene", [scene]) => self.thermal.as_ref().is_some_and(|sensor| sensor.borrow_mut().set_scene(scene)),
+            ("weight-unit-sample", [raw]) => self.weight_unit.as_mut()
+                .is_some_and(|unit| raw.parse().is_ok_and(|sample| unit.set_sample(sample))),
             ("dof-sample", [sample]) => self.dof.as_mut().is_some_and(|unit| unit.set_sample(sample)),
             ("instrument-sample", [sample]) => self.instrument.as_ref()
                 .is_some_and(|unit| unit.borrow_mut().sample(sample)),
@@ -1028,6 +1057,8 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &self.port_b_unit { nodes.push((unit.kind.name(), unit.state())); }
         if let Some(unit) = &self.thermal { nodes.push(("thermal-unit", unit.borrow().state())); }
         if let Some(nfc) = &self.nfc { nodes.push(("nfc-unit", nfc.borrow().state())); }
+        if let Some(unit) = &self.weight_unit { nodes.push(("weight-unit", unit.state())); }
+        if let Some(peer) = &self.zigbee { nodes.push((peer.name(), peer.state())); }
         if let Some(state) = self.mbus_radio.as_ref().and_then(|radio| radio.web_state()) { nodes.push(("cap-radio", state)); }
         if let Some(unit) = &self.port_a_unit {
             let unit = unit.borrow();

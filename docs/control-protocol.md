@@ -583,3 +583,29 @@ in its own session. The fixture has no host network connection.
 without double quotes after the guest subscribes. The Unit serializes each
 publication as a `+MQRECV` line. `unit-example-state` returns the command,
 delivered byte and publication counters for `mqtt-unit` or `mqttpoe-unit`.
+
+### CoreS3 Weight Unit
+
+`m5stack-cores3+weight-unit` attaches an HX711 to Port B with GPIO9 clock
+and GPIO8 data. The guest clocks the signed 24-bit sample most-significant
+bit first. Data goes high after the transfer and returns low at the next
+conversion deadline.
+
+`{"t":"weight-unit-sample","raw":250}` supplies a signed 24-bit sample for
+the next transfer. A transfer retains a single word when the sample is
+updated mid-read. Other profiles and values outside the signed 24-bit
+range reject the command. `unit-example-state` with `unit:"weight-unit"`
+reports the setpoint, last transferred word, conversion count and data
+level. The signed sample represents ADC counts.
+
+### CoreS3 Zigbee send examples
+
+`m5stack-cores3+zigbee-unit` uses UART1 and `m5stack-cores3+zigbee-module`
+uses UART2. Both original examples use RX18, TX17 and 38,400 baud.
+Each session has a DRF1609H command endpoint that responds to checksummed
+identification, parameter read/write and restart requests. After the guest
+has configured and restarted its adapter, the endpoint records writes to
+the documented local peer at `0x0066` and broadcast address `0xffff`.
+`unit-example-state` with the corresponding Unit or Module name reports
+actual sent payloads and counters. The fixture covers the adapter's UART
+exchange and local transmit observation.

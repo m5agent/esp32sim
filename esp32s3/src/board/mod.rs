@@ -33,6 +33,7 @@ mod cores3_pwm_units;
 mod cores3_port_b_units;
 mod cores3_thermal;
 mod cores3_nfc;
+mod cores3_zigbee;
 mod cores3_qrcode;
 mod cores3_modbus;
 mod cores3_rui3;
@@ -143,6 +144,9 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+grove2grove-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Grove2Grove))),
         "m5stack-cores3+catch-unit" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Catch))),
         "m5stack-cores3+thermal-unit" => Some(Box::new(Cores3::new().with_thermal())),
+        "m5stack-cores3+weight-unit" => Some(Box::new(Cores3::new().with_weight_unit())),
+        "m5stack-cores3+zigbee-unit" => Some(Box::new(Cores3::new().with_zigbee(1))),
+        "m5stack-cores3+zigbee-module" => Some(Box::new(Cores3::new().with_zigbee(2))),
         "m5stack-cores3+servo180" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo180))),
         "m5stack-cores3+servo360" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo360))),
         "m5stack-cores3+mqtt-unit" => Some(Box::new(Cores3::new().with_mqtt_unit(cores3_mqtt_units::Kind::Mqtt))),
