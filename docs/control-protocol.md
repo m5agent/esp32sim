@@ -364,3 +364,25 @@ the guest's USB interrupt endpoint after enumeration. The command returns
 Query `unit-example-state` using the profile name after `+` to observe
 connection, configuration, GPIO input/output bitmaps, SPI bytes, USB
 transfers and consumed HID reports. State belongs to the selected session.
+
+### CoreS3 PWM Units
+
+The `m5stack-cores3+servo180` profile observes the
+routed LEDC signal on Port B GPIO9. The `m5stack-cores3+servo360` profile
+observes Port A GPIO2. Read `unit-example-state` with the matching
+`unit` to obtain the current frequency, pulse high time and completed
+burst duration from the guest-controlled register state. The model
+observes the digital output configuration and burst timing.
+
+### CoreS3 Port B GPIO and ADC Units
+
+`m5stack-cores3+key-unit` takes `{"t":"port-b-key","action":"press"}` or
+`"release"` and drives GPIO8 active low. A separate `m5stack-cores3+fader-unit`
+accepts `{"t":"port-b-adc","raw":2048}` with a raw 12-bit ADC sample on GPIO8.
+Both decode their routed GPIO9 SK6812 stream. `m5stack-cores3+flashlight-unit`
+captures the GPIO9 high intervals emitted by the original flash program.
+The input commands reject unsupported profiles.
+
+`unit-example-state` reports observed key/LED, ADC conversion, or flash
+duration state according to the selected Unit. LED colors and timed
+GPIO states represent inputs and outputs of the digital model.

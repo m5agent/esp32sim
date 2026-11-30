@@ -281,10 +281,26 @@ impl<S: Soc> Machine<S> {
                     });
                     w.send_text(&format!(r#"{{"t":"usb-module-input","ok":{ok}}}"#));
                 }
+                "port-b-key" => {
+                    let ok = field("action").is_some_and(|action| self.bus.board_command("port-b-key", &[&action]));
+                    w.send_text(&format!(r#"{{"t":"port-b-key","ok":{ok}}}"#));
+                }
+                "port-b-adc" => {
+                    let ok = self.bus.board_ref().accepts_command("port-b-adc")
+                        && field("raw").and_then(|value| value.parse::<u16>().ok())
+                            .is_some_and(|raw| self.bus.adc_set_raw(8, raw));
+                    w.send_text(&format!(r#"{{"t":"port-b-adc","ok":{ok}}}"#));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "usb-module-gpio" | "usb-module-mouse")) = field("unit").as_deref() {
-                        let state = self.bus.board_ref().service_state().into_iter()
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse")) = field("unit").as_deref() {
+                        let mut state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
+                        if kind == "fader-unit" {
+                            if let (crate::json::Json::Obj(values), Some(adc)) = (&mut state, self.bus.adc_observation(8)) {
+                                values.push(("adc-raw".into(), crate::json::Json::Int(adc.raw.into())));
+                                values.push(("adc-conversions".into(), crate::json::Json::counter(adc.generation)));
+                            }
+                        }
                         w.send_text(&format!(r#"{{"t":"unit-example-state","unit":"{kind}","value":{}}}"#, state.encode()));
                     }
                 }

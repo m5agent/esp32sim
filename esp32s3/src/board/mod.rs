@@ -29,6 +29,8 @@ mod cores3_env;
 mod cores3_faces;
 mod cores3_8servos;
 mod cores3_mini_scales;
+mod cores3_pwm_units;
+mod cores3_port_b_units;
 mod cores3_qrcode;
 mod cores3_modbus;
 mod cores3_rui3;
@@ -108,6 +110,11 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+lora1262" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa1262))),
         "m5stack-cores3+usb-module-gpio" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Gpio))),
         "m5stack-cores3+usb-module-mouse" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Mouse))),
+        "m5stack-cores3+key-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Key))),
+        "m5stack-cores3+fader-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Fader))),
+        "m5stack-cores3+flashlight-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Flashlight))),
+        "m5stack-cores3+servo180" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo180))),
+        "m5stack-cores3+servo360" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo360))),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),

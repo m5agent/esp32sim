@@ -22,6 +22,8 @@ use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
 use super::cores3_8servos::{self, Servos8, Servos8Port};
 use super::cores3_mini_scales::{MiniScales, MiniScalesPort};
+use super::cores3_pwm_units::{self, PwmUnit};
+use super::cores3_port_b_units::{self, PortBUnit};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
 use super::cores3_fingerprint2::Fingerprint2;
@@ -202,6 +204,8 @@ pub struct Cores3 {
     mbus_radio: Option<Box<Cap>>,
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
     usb_module: Option<Box<UsbModule>>,
+    pwm_unit: Option<PwmUnit>,
+    port_b_unit: Option<PortBUnit>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -223,7 +227,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, usb_module: None, hall_magnet: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, hall_magnet: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -246,6 +250,16 @@ impl Cores3 {
         self.edges.push(BoardEdge { cycle: self.cycle, pin: 8, level: true });
         self
     }
+    pub(super) fn with_port_b_unit(mut self, kind: cores3_port_b_units::Kind) -> Self {
+        self.port_b_unit = Some(PortBUnit::new(kind));
+        self
+    }
+
+    pub(super) fn with_pwm_unit(mut self, kind: cores3_pwm_units::Kind) -> Self {
+        self.pwm_unit = Some(PwmUnit::new(kind));
+        self
+    }
+
     pub(super) fn with_dof(mut self, kind: cores3_dof::Kind) -> Self {
         self.dof = Some(DofUnit::new(kind));
         self
@@ -410,13 +424,20 @@ impl BoardModel for Cores3 {
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
-    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() }
+    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() || self.port_b_unit.is_some() }
     fn gpio_waveform_at(&mut self, cycle: VirtualCycle, routes: esp_soc::pins::PinRoutes<'_>) {
         if let Some(radio) = &mut self.mbus_radio { radio.gpio(cycle, &routes); }
         if let Some(module) = &mut self.usb_module { module.gpio(&routes); }
+        if let Some(unit) = &mut self.port_b_unit {
+            unit.gpio(cycle, routes.software_pad_output(cores3_port_b_units::OUTPUT));
+        }
     }
-    fn observes_ledc(&self) -> bool { self.stackchan.is_some() }
+    fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
+        if let Some(unit) = &mut self.port_b_unit { unit.rmt_frame(pin, bits); }
+    }
+    fn observes_ledc(&self) -> bool { self.stackchan.is_some() || self.pwm_unit.is_some() }
     fn ledc_output_at(&mut self, cycle: u64, pwm: &dyn Fn(u8) -> Option<(f64, u32)>) {
+        if let Some(unit) = &mut self.pwm_unit { unit.observe(cycle, pwm); }
         if let Some(level) = self.stackchan.as_mut().and_then(|base| base.pwm_ir(cycle, pwm(IR_TX))) {
             self.edges.push(BoardEdge { cycle, pin: IR_RX, level });
         }
@@ -593,6 +614,9 @@ impl BoardModel for Cores3 {
     fn imu_motion(&self) -> u32 { self.imu.mode.load(std::sync::atomic::Ordering::Relaxed) }
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let mut levels = vec![(PIN_CORES3_I2C_INT, self.int_level)];
+        if let Some(unit) = self.port_b_unit.as_ref().filter(|unit| unit.kind == cores3_port_b_units::Kind::Key) {
+            levels.push((cores3_port_b_units::INPUT, !unit.pressed));
+        }
         if let Some(radio) = &self.mbus_radio { levels.extend(radio.levels(self.cycle)); }
         if let Some(module) = &self.usb_module { levels.push((cores3_usb_module::IRQ, !module.chip.irq_low())); }
         if self.stackchan.is_some() { levels.extend([(IR_RX, true), (10, true), (9, true)]); }
@@ -618,12 +642,14 @@ impl BoardModel for Cores3 {
             .chain(self.rui3.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.mbus_radio.as_ref().and_then(|radio| radio.deadline(self.cycle)))
             .chain(self.usb_module.as_ref().and_then(|module| module.chip.deadline()))
+            .chain(self.port_b_unit.as_ref().and_then(PortBUnit::deadline))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
         if let Some(radio) = &mut self.mbus_radio { radio.advance(self.cycle); }
         if let Some(module) = &mut self.usb_module { module.chip.advance(self.cycle); }
+        if let Some(unit) = &mut self.port_b_unit { unit.advance(self.cycle); }
         let mut hw = self.hw.borrow_mut();
         if let Some(base) = &mut self.stackchan {
             base.advance(self.cycle);
@@ -658,6 +684,12 @@ impl BoardModel for Cores3 {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
+            || (self.pwm_unit.is_some() && verb == "unit-example-state")
+            || self.port_b_unit.as_ref().is_some_and(|unit| verb == "unit-example-state" || match unit.kind {
+                cores3_port_b_units::Kind::Key => verb == "port-b-key",
+                cores3_port_b_units::Kind::Fader => verb == "port-b-adc",
+                cores3_port_b_units::Kind::Flashlight => false,
+            })
             || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
             || (self.usb_module.is_some() && matches!(verb, "usb-module-input" | "unit-example-state"))
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
@@ -702,6 +734,17 @@ impl BoardModel for Cores3 {
             ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
             ("unit-example-value", [name, value]) => self.port_a_unit.as_ref()
                 .is_some_and(|unit| unit.borrow_mut().set_value(name, value)),
+            ("port-b-key", ["press" | "release"]) => {
+                let Some(unit) = self.port_b_unit.as_mut().filter(|unit| unit.kind == cores3_port_b_units::Kind::Key) else {
+                    return false;
+                };
+                let pressed = args[0] == "press";
+                if unit.pressed != pressed {
+                    unit.pressed = pressed;
+                    self.edges.push(BoardEdge { cycle, pin: cores3_port_b_units::INPUT, level: !pressed });
+                }
+                true
+            }
             ("hall-magnet", ["present" | "remove"]) => {
                 let Some(previous) = &mut self.hall_magnet else { return false; };
                 let present = args[0] == "present";
@@ -818,6 +861,8 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(module) = &self.usb_module { nodes.push((module.name(), module.state())); }
+        if let Some(unit) = &self.pwm_unit { nodes.push((unit.kind.name(), unit.state())); }
+        if let Some(unit) = &self.port_b_unit { nodes.push((unit.kind.name(), unit.state())); }
         if let Some(state) = self.mbus_radio.as_ref().and_then(|radio| radio.web_state()) { nodes.push(("cap-radio", state)); }
         if let Some(unit) = &self.port_a_unit {
             let unit = unit.borrow();
