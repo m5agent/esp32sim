@@ -25,7 +25,7 @@ impl Servos8 {
         Json::object([
             ("mode", Json::register_bytes(regs[MODE..MODE + CHANNELS].iter().copied())),
             ("angle", Json::register_bytes(regs[ANGLE..ANGLE + CHANNELS].iter().copied())),
-            ("rgb", Json::Arr(regs[RGB..RGB + CHANNELS * 3].chunks_exact(3)
+            ("rgb", Json::Arr(regs[RGB..RGB + CHANNELS * 3].as_chunks::<3>().0.iter()
                 .map(|color| Json::register_bytes(color.iter().copied())).collect())),
         ])
     }
