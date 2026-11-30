@@ -15,6 +15,7 @@
 //! - Touch INT -> AW9523 P1_2 -> AW9523 INTN -> GPIO 21 (active low). M5GFX only reads the touch
 //!   controller while GPIO 21 is low and clears INTN by reading AW9523 input registers 0x00/0x01.
 use super::cores3_dual_kmeter::DualKmeter;
+use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::module_llm::{self, ModuleLlm};
@@ -70,6 +71,7 @@ pub struct Cores3Hw {
     mic: Es7210,
     pub others: Vec<(u8, Box<dyn I2cDevice>)>,
     dual_kmeter: Option<DualKmeter>,
+    qrcode: Option<QrCodeModule>,
     sd: Option<Box<SpiSdCard>>,
     lcd_in_reset: bool,
     lcd_id_offset: Option<usize>,
@@ -78,6 +80,7 @@ pub struct Cores3Hw {
 
 impl Cores3Hw {
     fn sync(&mut self) {
+        if let Some(qrcode) = &mut self.qrcode { qrcode.sync_pins(); }
         // CoreS3 K128 schematic v1.0: AW_RST is driven by AW9523 P0_2.
         self.amp.set_reset_released(self.aw9523.outputs() & !self.aw9523.directions() & (1 << 2) != 0);
         let backlight = self.pmic.backlight_on();
@@ -120,6 +123,8 @@ impl Cores3Hw {
             AXP2101_ADDRESS => Some(&mut self.pmic),
             BM8563_ADDRESS => Some(&mut self.rtc),
             DualKmeter::ADDRESS => self.dual_kmeter.as_mut().map(|meter| meter as &mut dyn I2cDevice),
+            cores3_qrcode::ADDRESS if self.qrcode.is_some() =>
+                self.qrcode.as_mut().map(|module| &mut module.expander as &mut dyn I2cDevice),
             a => self.others.iter_mut().find(|(o, _)| *o == a).map(|(_, d)| &mut **d as &mut dyn I2cDevice),
         }
     }
@@ -181,7 +186,7 @@ impl Cores3 {
             panel: DcsPanel::new(CORES3_LCD_W, CORES3_LCD_H), aw9523: Aw9523::new(), touch: Ft5x06::new(points.clone()),
             bmi270: Bmi270::new(imu.clone(), crate::periph::CPU_HZ).with_aux_bmm150(Bmm150::new(Default::default())),
             ltr553: Ltr553::new(),
-            points, others, dual_kmeter: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
+            points, others, dual_kmeter: None, qrcode: None, camera: Gc0308::default(), amp: Aw88298::new(), mic: Es7210::new(), pmic: Axp2101::new(crate::periph::CPU_HZ), rtc: Bm8563::new(crate::periph::CPU_HZ), backlight: false,
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, int_level: true, powered: true,
@@ -211,10 +216,16 @@ impl Cores3 {
         self
     }
 
+    pub(super) fn with_qrcode_module(self) -> Self {
+        self.hw.borrow_mut().qrcode = Some(QrCodeModule::default());
+        self
+    }
+
     fn addresses(&self) -> Vec<u8> {
         let hw = self.hw.borrow_mut();
         let mut v = vec![Aw9523::ADDRESS, FT5X06_ADDRESS, BMI270_ADDRESS, LTR553_ADDRESS, AXP2101_ADDRESS, BM8563_ADDRESS, Gc0308::ADDRESS, Aw88298::ADDRESS, Es7210::ADDRESS];
         if hw.dual_kmeter.is_some() { v.push(DualKmeter::ADDRESS); }
+        if hw.qrcode.is_some() { v.push(cores3_qrcode::ADDRESS); }
         v.extend(hw.others.iter().map(|(a, _)| *a));
         v
     }
@@ -267,8 +278,11 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
+        if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
+            if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
+        }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
         if let Some(module) = &mut self.module_llm {
             if route.port == 2 && route.transmits_on(module_llm::TX_PIN) && route.matches_baud(module_llm::BAUD) {
@@ -277,6 +291,7 @@ impl BoardModel for Cores3 {
         }
     }
     fn uart_rx(&mut self, cycle: u64) -> Vec<esp_soc::uart::UartInput> {
+        if let Some(module) = &mut self.hw.borrow_mut().qrcode { return module.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
@@ -445,6 +460,7 @@ impl BoardModel for Cores3 {
         let hw = self.hw.borrow();
         hw.rtc.next_deadline().into_iter().chain(hw.pmic.next_deadline())
             .chain(self.stackchan.as_ref().and_then(StackChan::deadline))
+            .chain(hw.qrcode.as_ref().and_then(QrCodeModule::deadline))
             .chain(self.module_llm.as_ref().and_then(|module| module.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -463,6 +479,7 @@ impl BoardModel for Cores3 {
         let powered = hw.pmic.powered();
         if self.powered && !powered {
             hw.aw9523.reset();
+            if let Some(module) = &mut hw.qrcode { *module = QrCodeModule::default(); }
             hw.panel.reset();
             hw.panel.gram.fill(0);
             let transactions = self.soft.transactions;
@@ -482,6 +499,7 @@ impl BoardModel for Cores3 {
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
+            || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -500,6 +518,7 @@ impl BoardModel for Cores3 {
         let mut hw = self.hw.borrow_mut();
         let flag = |s: &str| match s { "0" => Some(false), "1" => Some(true), _ => None };
         match (verb, args) {
+            ("qrcode-module-result", [payload]) => hw.qrcode.as_mut().is_some_and(|module| module.present(cycle, payload)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
@@ -579,6 +598,7 @@ impl BoardModel for Cores3 {
                                               ("backlight", Json::Bool(hw.backlight)), ("reset", Json::Bool(hw.lcd_in_reset))])),
         ];
         if let Some(meter) = &hw.dual_kmeter { nodes.push(("dual-kmeter", meter.state())); }
+        if let Some(module) = &hw.qrcode { nodes.push(("qrcode-module", module.state())); }
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(base) = &self.stackchan {
