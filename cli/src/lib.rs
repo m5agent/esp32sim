@@ -353,7 +353,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     if let Some(spec) = &o.wifi_sta {
         if let Err(e) = esp_soc::wifi::sta::StaConfig::parse(spec) { usage_error(&format!("--wifi-sta: {e}")); }
         if !o.wifi.is_empty() && o.fixture_fd.is_none() {
-            usage_error("--wifi-sta with --wifi requires the isolated fixture socket");
+            usage_error("--wifi-sta and --wifi together (a virtual access point and a virtual station at once) are not modelled yet");
         }
         if o.net_given && o.wifi.is_empty() { usage_error("--net configures the network behind --wifi's access point; with --wifi-sta the network is the guest's own"); }
         if matches!(o.chip.as_str(), "p4" | "esp32p4") && o.coproc.is_none() { usage_error("--wifi-sta: the P4 needs a WiFi co-processor (--coproc)"); }
