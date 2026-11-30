@@ -151,8 +151,8 @@ impl Peer {
                 data[..6].to_vec()
             }),
             16 if extra.len() == value * 2 + 1 && usize::from(extra[0]) == value * 2 => span(value).map(|range| {
-                for (cell, bytes) in self.holding[range].iter_mut().zip(extra[1..].chunks_exact(2)) {
-                    *cell = u16::from_be_bytes([bytes[0],bytes[1]]);
+                for (cell, bytes) in self.holding[range].iter_mut().zip(extra[1..].as_chunks::<2>().0) {
+                    *cell = u16::from_be_bytes(*bytes);
                 }
                 data[..6].to_vec()
             }),
