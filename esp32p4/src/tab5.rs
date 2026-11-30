@@ -27,6 +27,7 @@ impl DevicePort {
     fn new(device: impl I2cDevice + 'static) -> Self { Self(Rc::new(RefCell::new(device))) }
 }
 impl I2cDevice for DevicePort {
+    fn pins(&self) -> Option<(u8, u8)> { Some((SDA, SCL)) }
     fn start(&mut self, read: bool) -> bool { self.0.borrow_mut().start(read) }
     fn write(&mut self, b: u8) -> bool { self.0.borrow_mut().write(b) }
     fn read(&mut self) -> u8 { self.0.borrow_mut().read() }
@@ -180,14 +181,34 @@ impl BoardModel for Tab5 {
     fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
         use esp_soc::json::Json;
         let rtc = self.rtc.borrow();
+        let contact = self.contacts.lock().unwrap()[0];
         vec![
+            ("pi4ioe-43", self.rails.borrow().service_state()),
+            ("pi4ioe-44", self.charger.borrow().service_state()),
+            ("ina226", self.battery.borrow().service_state()),
             ("rtc", Json::object([("registers", Json::register_bytes(rtc.registers().iter().copied())), ("irq", Json::Bool(rtc.irq()))])),
             ("imu", self.imu.borrow().service_state()),
+            ("touch", Json::object([
+                ("controller", Json::Str(if self.panel == Panel::Ili9881c { "gt911" } else { "st7123" }.into())),
+                ("x", Json::Int(contact.x.into())),
+                ("y", Json::Int(contact.y.into())),
+                ("press_seen", Json::Bool(contact.seen)),
+                ("release_seen", Json::Bool(contact.seen_release)),
+            ])),
             ("panel/controller", Json::object([
                 ("scans", Json::counter(self.scans)), ("reads", Json::counter(self.reads)),
                 ("sleeping", Json::Bool(self.sleeping)), ("on", Json::Bool(self.on)),
             ])),
         ]
+    }
+    fn set_service_property(&mut self, path: &str, property: &str, value: &str) -> bool {
+        match (path, property) {
+            ("/board/ina226", "bus-voltage-mv" | "current-ma") =>
+                self.battery.borrow_mut().set_service_property(property, value),
+            ("/board/imu", _) => self.imu.borrow_mut().set_service_axis(property, value),
+            ("/board/rtc", "unix-time") => self.rtc.borrow_mut().set_unix_time(value),
+            _ => false,
+        }
     }
     fn has_spi_sd_slot(&self) -> bool { true }
     fn uses_spi_pins(&self) -> bool { self.sd_spi.is_some() }
@@ -242,7 +263,9 @@ impl BoardModel for Tab5 {
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> {
         self.soft = SoftI2c::idle();
         self.released.push(SDA);
-        self.bus.iter().map(|(addr, device)| (0, *addr, Box::new(device.clone()) as Box<dyn I2cDevice>)).collect()
+        // M5Unified selects I2C1 while the UserDemo BSP selects I2C0 on the same pads.
+        self.bus.iter().flat_map(|(addr, device)| [0, 1].map(|bus|
+            (bus, *addr, Box::new(device.clone()) as Box<dyn I2cDevice>))).collect()
     }
     fn input_levels(&self) -> Vec<(u8, bool)> { vec![(INT, self.touch_irq)] }
     fn soc_powered(&self) -> Option<bool> { Some(self.powered) }

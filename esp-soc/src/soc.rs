@@ -231,6 +231,7 @@ pub trait SocBus: Bus {
     fn gpio_input(&self) -> u64;
     /// GPIO latch, enable and IO_MUX pulls. None for an unavailable pin or unsupported chip.
     /// Pulls describe the programmed bits; they do not change the input level.
+    fn rmt_tx_counts(&self, _channel: usize) -> Option<[u64; 3]> { None }
     fn gpio_state(&self, _pin: u8) -> Option<GpioState> { None }
     /// Averaged PWM at a GPIO-matrix output: frequency in Hz and high-time fraction scaled to 0..65535.
     /// `None` means no supported running PWM snapshot: unrouted, disabled, paused or unsupported.
@@ -252,6 +253,8 @@ pub trait SocBus: Bus {
     fn attach_pcm_sources(&mut self) -> Option<&mut esp_periph::i2s::PcmSources> { None }
     /// Captured audio so far (left channel) and its sample rate.
     fn audio(&self) -> (&[i16], u32);
+    fn service_stereo_audio(&self) -> Option<(&[i16], u32)> { None }
+    fn restart_service_stereo_audio(&mut self) -> bool { false }
     fn camera_frames(&self) -> u64 { 0 }
     /// Peripheral source numbers routed to CPU interrupt `line` of `core` (for the end-of-run report).
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize>;

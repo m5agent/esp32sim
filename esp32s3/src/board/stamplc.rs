@@ -366,6 +366,46 @@ impl BoardModel for StamPlc {
         self.irq();
         true
     }
+    fn set_service_property(&mut self, path: &str, property: &str, value: &str) -> bool {
+        let mut devices = self.devices.borrow_mut();
+        match (path, property) {
+            ("/board/lm75", "temperature-c") => {
+                let Ok(celsius) = value.parse::<f64>() else { return false; };
+                if !celsius.is_finite() { return false; }
+                devices.temp.set_millicelsius((celsius * 1000.0).round() as i32);
+                drop(devices);
+                self.irq();
+                true
+            }
+            ("/board/ina226", _) => devices.ina.set_service_property(property, value),
+            ("/board/rtc", "unix-time") => devices.rtc.set_unix_time(value),
+            ("/board/aw9523", "input-bits") => match value.parse() {
+                Ok(bits) => { devices.plc.external = bits; true }
+                Err(_) => false,
+            },
+            ("/board/pi4ioe", "input-bits") => match value.parse::<u8>() {
+                Ok(bits) => {
+                    for pin in 0..8 { devices.front.set_input(pin, Some(bits & (1 << pin) != 0)); }
+                    true
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
+        use esp_soc::json::Json;
+        let devices = self.devices.borrow();
+        vec![
+            ("lm75", Json::object([("temperature-c", Json::Float(devices.temp.temperature_c()))])),
+            ("ina226", devices.ina.service_state()),
+            ("rtc", Json::object([("unix-time", Json::Int(devices.rtc.unix_time()))])),
+            ("aw9523", Json::object([("input-bits", Json::Int(devices.plc.external.into()))])),
+            ("pi4ioe", Json::object([("input-bits", Json::Int(devices.front.levels().into()))])),
+        ]
+    }
+
     fn report(&self) -> String {
         let d = self.devices.borrow();
         let mut report = format!("[emu] StamPLC: {} RAMWR, {} pixels, on={} sleep={} madctl={:#04x}, rgb={:#x}, rgb-seen={:#04x}, relays={:#x}, relay-states={:#06x}, io={:#06x}, soft-i2c={}, modbus-requests={}, modbus-echoes={}",

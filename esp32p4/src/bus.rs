@@ -460,7 +460,11 @@ impl SocBus {
             self.periph.usb_otg.cfg.gsnpsid = 0x4f54_400a;
         }
         for (bus, address, device) in self.board.i2c_devices() {
-            if bus == 0 { self.periph.i2c1.attach(address, device); }
+            match bus {
+                0 => self.periph.i2c1.attach(address, device),
+                1 => self.periph.i2c0.attach(address, device),
+                _ => {}
+            }
         }
         for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
     }
@@ -516,17 +520,28 @@ impl SocBus {
         }
         self.irq_dirty = true;
         // a frame cut short by the chain's end, an error or the step budget is dropped
-        // ESP-IDF v5.5.4 gpio_sig_map.h I2S0 output BCK/MCLK/WS/SD = 25/26/27/28.
-        let connected = self.board.i2s_codecs().filter(|codec| codec.port == port as usize).is_none_or(|codec| {
+        // ESP-IDF v5.4.2/v5.5.4 gpio_sig_map.h: I2S0 BCK/MCLK/WS/SD = 25..28, I2S1 = 31..34.
+        let signal = 25 + port * 6;
+        let connected = self.board.i2s_codecs().is_none_or(|codec| {
             let gpio = &self.periph.gpio;
-            codec.speaker_gain > 0.0 && gpio.out_signal(codec.bck) == 25 && gpio.out_signal(codec.ws) == 27 &&
-                gpio.out_signal(codec.dout) == 28 && codec.mck.is_none_or(|pin| gpio.out_signal(pin) == 26)
+            codec.speaker_gain > 0.0 && gpio.out_signal(codec.bck) == signal && gpio.out_signal(codec.ws) == signal + 2 &&
+                gpio.out_signal(codec.dout) == signal + 3 && codec.mck.is_none_or(|pin| gpio.out_signal(pin) == signal + 1)
         });
-        let samples: Vec<i16> = stream.chunks_exact(bpf).map(|f| {
+        let decode = |sample: &[u8]| {
             if !connected { 0 }
-            else if sample_bytes == 1 { (f[0] as i8 as i16) << 8 }
-            else { i16::from_le_bytes([f[sample_bytes - 2], f[sample_bytes - 1]]) }
-        }).collect();
+            else if sample_bytes == 1 { (sample[0] as i8 as i16) << 8 }
+            else { i16::from_le_bytes([sample[sample_bytes - 2], sample[sample_bytes - 1]]) }
+        };
+        let slots = i.stereo_slots();
+        if let Some(stereo) = &mut i.stereo_pcm {
+            // The service retains at most 16 MiB of PCM for one lease.
+            const MAX_STEREO_FRAMES: usize = 16 * 1024 * 1024 / 4;
+            let remaining = MAX_STEREO_FRAMES.saturating_sub(stereo.len() / 2);
+            stereo.extend(stream.chunks_exact(bpf).take(remaining).flat_map(|frame| slots.map(|slot| {
+                slot.and_then(|index| frame.chunks_exact(sample_bytes).nth(index)).map_or(0, decode)
+            })));
+        }
+        let samples: Vec<i16> = stream.chunks_exact(bpf).map(decode).collect();
         if !samples.is_empty() { i.frames_out += samples.len() as u64; i.pcm.extend_from_slice(&samples); }
     }
 

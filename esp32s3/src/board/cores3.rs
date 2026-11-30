@@ -391,7 +391,7 @@ impl BoardModel for Cores3 {
     fn imu_motion(&self) -> u32 { self.imu.mode.load(std::sync::atomic::Ordering::Relaxed) }
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let mut levels = vec![(PIN_CORES3_I2C_INT, self.int_level)];
-        if self.stackchan.is_some() { levels.push((IR_RX, true)); }
+        if self.stackchan.is_some() { levels.extend([(IR_RX, true), (10, true), (9, true)]); }
         levels
     }
     fn touch(&mut self, x: u16, y: u16, down: bool) {
@@ -412,7 +412,10 @@ impl BoardModel for Cores3 {
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
         let mut hw = self.hw.borrow_mut();
-        if let Some(base) = &mut self.stackchan { base.advance(self.cycle); }
+        if let Some(base) = &mut self.stackchan {
+            base.advance(self.cycle);
+            base.advance_ir_input(self.cycle, &mut self.edges);
+        }
         hw.rtc.advance_to(self.cycle);
         hw.pmic.advance_to(self.cycle);
         // CoreS3 schematic v1.0: BM8563 INT pulls down the AXP_WAKEUP net at AXP2101 IRQ.
@@ -485,18 +488,47 @@ impl BoardModel for Cores3 {
     // M5GFX 0.3.0 board data and M5CoreS3 examples/Basic/camera/camera.ino.
     // The board supplies XCLK independently (pin_xclk = -1 in the sketch).
     fn camera_dvp_pins(&self) -> Option<[u8; 11]> { Some([39, 40, 41, 42, 15, 16, 48, 47, 45, 38, 46]) }
-    fn named_pin(&self, _name: &str) -> Option<u8> { None }
+    fn named_pin(&self, name: &str) -> Option<u8> {
+        // Legacy m5stackchan panel key injection drives GPIO10 (A) and GPIO9 (B).
+        self.stackchan.as_ref()?;
+        match name { "a" => Some(10), "b" => Some(9), _ => None }
+    }
+    fn set_service_property(&mut self, path: &str, property: &str, value: &str) -> bool {
+        let mut hw = self.hw.borrow_mut();
+        match (path, property) {
+            ("/board/imu" | "/board/magnetometer", _) => hw.bmi270.set_service_axis(property, value),
+            ("/board/pmic", _) => hw.pmic.set_supply_property(property, value),
+            ("/board/rtc", "unix-time") => hw.rtc.set_unix_time(value),
+            ("/board/ltr553", _) => hw.ltr553.set_service_property(property, value),
+            ("/board/aw9523", "input-bits") => match value.parse() {
+                Ok(bits) => { hw.aw9523.external = bits; true }
+                Err(_) => false,
+            },
+            _ => self.stackchan.as_mut().is_some_and(|base| base.set_service_property(path, property, value)),
+        }
+    }
+
     fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
         use esp_soc::json::Json;
         let hw = self.hw.borrow();
-        vec![
-            ("pmic", Json::object([("registers", Json::register_bytes((0..=255).map(|register| hw.pmic.reg(register))))])),
-            ("rtc", Json::object([("registers", Json::register_bytes(hw.rtc.registers().iter().copied()))])),
+        let mut pmic = hw.pmic.supply_state().to_vec();
+        pmic.push(("registers", Json::register_bytes((0..=255).map(|register| hw.pmic.reg(register)))));
+        let mut nodes = vec![
+            ("pmic", Json::Obj(pmic.into_iter().map(|(key, value)| (key.into(), value)).collect())),
+            ("rtc", Json::object([("registers", Json::register_bytes(hw.rtc.registers().iter().copied())),
+                                 ("unix-time", Json::Int(hw.rtc.unix_time()))])),
             ("imu", hw.bmi270.service_state()),
             ("touch", Json::object([("report_reads", Json::counter(hw.touch.reads))])),
             ("panel/controller", Json::object([("pixels_written", Json::counter(hw.panel.pixels_written)),
                                               ("backlight", Json::Bool(hw.backlight)), ("reset", Json::Bool(hw.lcd_in_reset))])),
-        ]
+        ];
+        if let Some(base) = &self.stackchan {
+            nodes.extend(base.service_state());
+            if let Some(mag) = hw.bmi270.magnetometer_state() { nodes.push(("magnetometer", mag)); }
+            nodes.push(("ltr553", hw.ltr553.service_state()));
+            nodes.push(("aw9523", Json::object([("input-bits", Json::Int(hw.aw9523.external.into()))])));
+        }
+        nodes
     }
     fn report(&self) -> String {
         let hw = self.hw.borrow_mut();

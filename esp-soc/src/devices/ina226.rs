@@ -30,6 +30,29 @@ impl Ina226 {
     }
     pub fn supply(&mut self, mv: u16, ma: i16) { self.mv = mv; self.ma = ma; }
 
+    pub fn set_service_property(&mut self, property: &str, value: &str) -> bool {
+        match property {
+            "bus-voltage-mv" => match value.parse() { Ok(mv) => self.mv = mv, Err(_) => return false },
+            "current-ma" => match value.parse() { Ok(ma) => self.ma = ma, Err(_) => return false },
+            "shunt-ohms" => {
+                let Ok(ohms) = value.parse::<f64>() else { return false };
+                if !(0.000_001..=1.0).contains(&ohms) { return false; }
+                self.shunt_microohms = (ohms * 1_000_000.0).round() as u32;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn service_state(&self) -> crate::json::Json {
+        use crate::json::Json;
+        Json::object([
+            ("bus-voltage-mv", Json::Int(self.mv.into())),
+            ("current-ma", Json::Int(self.ma.into())),
+            ("shunt-ohms", Json::Float(f64::from(self.shunt_microohms) / 1_000_000.0)),
+        ])
+    }
+
     fn period(&self) -> Option<u64> {
         let config = self.regs[0];
         let shunt = if config & 1 != 0 { CONVERSION_US[usize::from((config >> 3) & 7)] } else { 0 };

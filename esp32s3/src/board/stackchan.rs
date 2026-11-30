@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use esp_periph::i2c::I2cDevice;
-use esp_soc::{devices::{ina226::Ina226, scscl::ScsclPair, st25r3916::St25r3916}, uart::{UartInput, UartRoute}};
+use esp_soc::{board::BoardEdge, devices::{ina226::Ina226, scscl::ScsclPair, st25r3916::St25r3916}, uart::{UartInput, UartRoute}};
 
 use super::cardputer_adv_ir::NecReceiver;
 use crate::periph::CPU_HZ;
@@ -143,6 +143,8 @@ pub struct StackChan {
     updates: u64,
     ir_active: bool,
     ir_pwm: bool,
+    ir_input: Vec<BoardEdge>,
+    ir_input_high: bool,
 }
 
 impl StackChan {
@@ -154,6 +156,7 @@ impl StackChan {
             })),
             servo: ScsclPair::new(CPU_HZ, SERVO_ZERO),
             ir: NecReceiver::default(), leds: [[0; 3]; 12], updates: 0, ir_active: false, ir_pwm: false,
+            ir_input: Vec::new(), ir_input_high: true,
         }
     }
 
@@ -182,13 +185,36 @@ impl StackChan {
         self.servo.advance(cycle);
     }
     pub fn deadline(&self) -> Option<u64> {
-        self.servo.deadline().into_iter().chain(self.hw.borrow().nfc.deadline()).min()
+        self.servo.deadline().into_iter().chain(self.hw.borrow().nfc.deadline())
+            .chain(self.ir_input.first().map(|edge| edge.cycle)).min()
+    }
+    pub fn advance_ir_input(&mut self, cycle: u64, edges: &mut Vec<BoardEdge>) {
+        let due = self.ir_input.partition_point(|edge| edge.cycle <= cycle);
+        for edge in self.ir_input.drain(..due) {
+            self.ir_input_high = edge.level;
+            if !self.ir_active { edges.push(edge); }
+        }
+    }
+    fn inject_nec(&mut self, cycle: u64, address: u16, command: u8) -> bool {
+        if !self.ir_input.is_empty() { return false; }
+        let [low, high] = address.to_le_bytes();
+        let frame = u32::from_le_bytes([low, if high == 0 { !low } else { high }, command, !command]);
+        let mut next = cycle.saturating_add(1);
+        let mut emit = |level, duration| {
+            self.ir_input.push(BoardEdge { cycle: next, pin: IR_RX, level });
+            next = next.saturating_add(duration * (CPU_HZ / 1_000_000));
+        };
+        // The StackChan PinMap wires the active-low demodulated IR receiver to GPIO10.
+        emit(false, 9000); emit(true, 4500);
+        for bit in 0..32 { emit(false, 560); emit(true, if frame & (1 << bit) != 0 { 1690 } else { 560 }); }
+        emit(false, 560); emit(true, 0);
+        true
     }
     pub fn carrier_at(&mut self, cycle: u64, active: bool) -> Option<bool> {
         if self.ir_active == active { return None; }
         self.ir_active = active;
         self.ir.carrier(cycle, active);
-        Some(!active)
+        self.ir_input_high.then_some(!active)
     }
     pub fn gpio_ir(&mut self, cycle: u64, active: bool) -> Option<bool> {
         if self.ir_pwm { return None; }
@@ -202,11 +228,17 @@ impl StackChan {
     pub fn leds(&self) -> (&[[u8; 3]], u64) { (&self.leds, self.updates) }
 
     pub fn accepts_command(verb: &str) -> bool {
-        matches!(verb, "head-touch" | "base-supply" | "nfc-tag" | "nfc-field" | "nfc-reader" | "nfc-reply" | "servo-angle" | "servo-pose")
+        matches!(verb, "head-touch" | "base-supply" | "nfc-tag" | "nfc-field" | "nfc-reader" | "nfc-reply" | "servo-angle" | "servo-pose" | "ir-nec")
     }
     pub fn command(&mut self, verb: &str, args: &[&str]) -> bool {
         let mut hw = self.hw.borrow_mut();
         match (verb, args) {
+            ("ir-nec", [address, command]) => {
+                let (Ok(address), Ok(command)) = (u16::from_str_radix(address, 16), u8::from_str_radix(command, 16)) else { return false; };
+                let cycle = hw.cycle;
+                drop(hw);
+                return self.inject_nec(cycle, address, command);
+            }
             ("head-touch", [pad, strength]) => {
                 let (Ok(pad @ 0..=2), Ok(level @ 0..=3)) = (pad.parse::<u8>(), strength.parse::<u8>()) else { return false };
                 let shift = 2 * (2 - pad);
@@ -256,6 +288,25 @@ impl StackChan {
         let positions = self.servo.positions();
         std::array::from_fn(|i| (f64::from(positions[i]) - f64::from(SERVO_ZERO[i])) * 0.3125)
     }
+    pub fn set_service_property(&mut self, path: &str, property: &str, value: &str) -> bool {
+        let mut hw = self.hw.borrow_mut();
+        match (path, property) {
+            ("/board/ina226", _) => hw.ina.set_service_property(property, value),
+            ("/board/si12t", "touch-bits") => match value.parse::<u8>() {
+                Ok(bits @ 0..=63) => { hw.touch[0x10] = bits; true }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub fn service_state(&self) -> [(&'static str, esp_soc::json::Json); 2] {
+        use esp_soc::json::Json;
+        let hw = self.hw.borrow();
+        [("ina226", hw.ina.service_state()),
+         ("si12t", Json::object([("touch-bits", Json::Int(hw.touch[0x10].into()))]))]
+    }
+
     pub fn report(&self) -> String {
         let hw = self.hw.borrow();
         let [yaw, pitch] = self.angles();
