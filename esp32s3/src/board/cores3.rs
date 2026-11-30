@@ -412,7 +412,10 @@ impl BoardModel for Cores3 {
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
         let mut hw = self.hw.borrow_mut();
-        if let Some(base) = &mut self.stackchan { base.advance(self.cycle); }
+        if let Some(base) = &mut self.stackchan {
+            base.advance(self.cycle);
+            base.advance_ir_input(self.cycle, &mut self.edges);
+        }
         hw.rtc.advance_to(self.cycle);
         hw.pmic.advance_to(self.cycle);
         // CoreS3 schematic v1.0: BM8563 INT pulls down the AXP_WAKEUP net at AXP2101 IRQ.
