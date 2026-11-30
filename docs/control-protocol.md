@@ -216,10 +216,9 @@ fields are outside these profiles' current coverage.
 
 ### CoreS3 ENV examples
 
-The optional `m5stack-cores3+env-family`, `m5stack-cores3+env-iii`, and
-`m5stack-cores3+env-pro` profiles attach the appropriate sensors on Port A
-(GPIO2 SDA, GPIO1 SCL). The multi-Unit example shares the SHT30 and BMP280
-addresses across its three ENV instances. The chart uses SHT30 and QMP6988.
+The optional `m5stack-cores3+env-iii` and `m5stack-cores3+env-pro` profiles
+attach the sensors on Port A (GPIO2 SDA, GPIO1 SCL). The chart uses
+SHT30 and QMP6988.
 The ENV Pro uses BME688 at 0x77 and supplies an inverted fixture ADC sample
 for the guest's normal temperature, humidity and barometric compensation.
 Pressure is fixed. The gas heater and IAQ path are outside the fixture.
