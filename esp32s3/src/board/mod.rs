@@ -45,6 +45,7 @@ pub mod stopwatch;
 mod stamplc;
 mod stamplc_modbus;
 mod cores3_cardkb;
+mod cores3_fingerprint2;
 mod stackchan;
 pub mod waveshare_amoled18;
 pub mod waveshare_cam;
@@ -88,6 +89,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+dual-kmeter" => Some(Box::new(Cores3::new().with_dual_kmeter())),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
+        "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),
         "m5stack-cores3+ultrasonic-i2c" => Some(Box::new(Cores3::new().with_ultrasonic())),
         "m5stack-cores3+relay" => Some(Box::new(Cores3::new().with_relay())),
         "m5stack-cores3+mini-scales" => Some(Box::new(Cores3::new().with_mini_scales())),
