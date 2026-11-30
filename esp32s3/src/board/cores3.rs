@@ -17,6 +17,7 @@
 use super::cores3_dual_kmeter::DualKmeter;
 use super::cores3_env::{Env, EnvKind};
 use super::cores3_faces::{self, Faces, FacesKind};
+use super::cores3_8servos::{self, Servos8, Servos8Port};
 use super::cores3_mini_scales::{MiniScales, MiniScalesPort};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
@@ -182,6 +183,7 @@ pub struct Cores3 {
     module_llm: Option<Box<ModuleLlm>>,
     ultrasonic: Option<Rc<RefCell<Ultrasonic>>>,
     mini_scales: Option<Rc<RefCell<MiniScales>>>,
+    servos8: Option<Rc<RefCell<Servos8>>>,
     relay: Option<Relay>,
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
@@ -205,7 +207,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, relay: None, env: None, modbus: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, cardkb: None, fingerprint2: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -251,6 +253,10 @@ impl Cores3 {
         self
     }
 
+    pub(super) fn with_servos8(mut self) -> Self {
+        self.servos8 = Some(Rc::default());
+        self
+    }
     pub(super) fn with_mini_scales(mut self) -> Self {
         self.mini_scales = Some(Rc::default());
         self
@@ -483,6 +489,9 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &self.mini_scales {
             for bus in 0..2 { v.push((bus, MiniScales::ADDRESS, Box::new(MiniScalesPort(unit.clone())))); }
         }
+        if let Some(unit) = &self.servos8 {
+            for bus in 0..2 { v.push((bus, cores3_8servos::ADDRESS, Box::new(Servos8Port(unit.clone())))); }
+        }
         v
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
@@ -564,6 +573,7 @@ impl BoardModel for Cores3 {
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
             || (self.mini_scales.is_some() && matches!(verb, "mini-scales-adc" | "unit-example-state"))
+            || (self.servos8.is_some() && verb == "unit-example-state")
             || (verb == "dual-kmeter-temperature" && self.hw.borrow().dual_kmeter.is_some())
             || (matches!(verb, "qrcode-module-result" | "unit-example-state") && self.hw.borrow().qrcode.is_some())
             || (matches!(verb, "faces-input" | "unit-example-state") && self.hw.borrow().faces.is_some())
@@ -688,6 +698,7 @@ impl BoardModel for Cores3 {
         if let Some(module) = &hw.faces { nodes.push(("faces-module", module.state())); }
         if let Some(sensor) = &self.ultrasonic { nodes.push(("ultrasonic-i2c", sensor.borrow().state())); }
         if let Some(unit) = &self.mini_scales { nodes.push(("mini-scales", unit.borrow().state())); }
+        if let Some(unit) = &self.servos8 { nodes.push(("8servos", unit.borrow().state())); }
         if let Some(relay) = &self.relay { nodes.push(("relay", relay.state())); }
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }

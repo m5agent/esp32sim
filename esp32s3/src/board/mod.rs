@@ -25,6 +25,7 @@ pub mod cores3;
 mod cores3_dual_kmeter;
 mod cores3_env;
 mod cores3_faces;
+mod cores3_8servos;
 mod cores3_mini_scales;
 mod cores3_qrcode;
 mod cores3_modbus;
@@ -92,6 +93,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),
         "m5stack-cores3+ultrasonic-i2c" => Some(Box::new(Cores3::new().with_ultrasonic())),
         "m5stack-cores3+relay" => Some(Box::new(Cores3::new().with_relay())),
+        "m5stack-cores3+8servos" => Some(Box::new(Cores3::new().with_servos8())),
         "m5stack-cores3+mini-scales" => Some(Box::new(Cores3::new().with_mini_scales())),
         "m5stack-cores3+qrcode-module" => Some(Box::new(Cores3::new().with_qrcode_module())),
         "m5stack-cores3+env-pro" => Some(Box::new(Cores3::new().with_env(cores3_env::EnvKind::EnvPro))),
