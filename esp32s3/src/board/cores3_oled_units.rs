@@ -158,7 +158,7 @@ impl Glass {
             }
             (0xa0, [inverse]) => self.inverse = *inverse != 0,
             // The M5GFX driver copies one vertical 8-row slice per blit.
-            (0xb0, [x, y, width, 8, 1]) if *x < 128 && *y < 64 && *y % 8 == 0 => {
+            (0xb0, [x, y, width, 8, 1]) if *x < 128 && *y < 64 && y & 7 == 0 => {
                 let column = usize::from(*x);
                 let start = usize::from(*y / 8) * 128 + column;
                 let width = usize::from(*width).min(128 - column);
@@ -192,6 +192,7 @@ pub(super) struct OledUnit {
     panel: Panel,
     commands: u64,
     data_bytes: u64,
+    read_bytes: u64,
 }
 
 impl OledUnit {
@@ -201,7 +202,7 @@ impl OledUnit {
             Kind::Glass2 | Kind::MiniOled => Panel::Ssd(Box::default()),
             Kind::Oled => Panel::Sh(Box::default()),
         };
-        Self { kind, panel, commands: 0, data_bytes: 0 }
+        Self { kind, panel, commands: 0, data_bytes: 0, read_bytes: 0 }
     }
 
     pub(super) fn state(&self) -> Json {
@@ -227,6 +228,7 @@ impl OledUnit {
             ("height", Json::Int(height as i64)),
             ("commands", Json::counter(self.commands)),
             ("data-bytes", Json::counter(self.data_bytes)),
+            ("read-bytes", Json::counter(self.read_bytes)),
             ("frame", Json::register_bytes(frame)),
         ])
     }
@@ -247,9 +249,9 @@ impl Port {
 impl I2cDevice for Port {
     fn pins(&self) -> Option<(u8, u8)> { Some((2, 1)) }
 
-    fn start(&mut self, read: bool) -> bool {
+    fn start(&mut self, _read: bool) -> bool {
         self.stop();
-        !read || self.unit.borrow().kind == Kind::Glass
+        true
     }
 
     fn write(&mut self, byte: u8) -> bool {
@@ -287,9 +289,12 @@ impl I2cDevice for Port {
     }
 
     fn read(&mut self) -> u8 {
-        match &self.unit.borrow().panel {
+        let mut unit = self.unit.borrow_mut();
+        unit.read_bytes += 1;
+        match &unit.panel {
             Panel::Glass(panel) => panel.read(),
-            _ => 0xff,
+            // Panel_1bitOLED::init checks for the ACK on a one-byte read.
+            _ => 0,
         }
     }
 }
@@ -308,7 +313,8 @@ mod tests {
     fn ssd_command_prefixes_and_ram_window() {
         let unit = Rc::new(RefCell::new(OledUnit::new(Kind::MiniOled)));
         let mut port = Port::new(unit.clone());
-        assert!(!port.start(true));
+        assert!(port.start(true));
+        assert_eq!(port.read(), 0);
         send(&mut port, &[0x80, 0xaf, 0x00, 0x20, 0, 0x21, 28, 29, 0x22, 1, 2]);
         send(&mut port, &[0x40, 1, 2, 4, 8]);
         let u = unit.borrow();
@@ -317,6 +323,7 @@ mod tests {
         assert!(panel.pixel(28, 18) && panel.pixel(29, 19));
         assert!(!panel.pixel(29, 8));
         assert_eq!(u.data_bytes, 4);
+        assert_eq!(u.read_bytes, 1);
     }
 
     #[test]

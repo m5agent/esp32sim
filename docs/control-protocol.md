@@ -386,3 +386,16 @@ The input commands reject unsupported profiles.
 `unit-example-state` reports observed key/LED, ADC conversion, or flash
 duration state according to the selected Unit. LED colors and timed
 GPIO states represent inputs and outputs of the digital model.
+
+### CoreS3 monochrome display Units
+
+`m5stack-cores3+glass`, `+glass2`, `+mini-oled`, and `+oled` attach a
+single display on Port A (SDA2 and SCL1). The original GLASS uses address
+`0x3d` and the distinct STM32 picture-buffer, blit and show commands.
+GLASS2 and MiniOLED use SSD1306-compatible page/window addressing at
+`0x3c`; OLED uses SH1107 at `0x3c`. The simulated read phase supports the
+one-byte presence check in the bundled M5GFX driver.
+
+Query `unit-example-state` with the Unit name to read the dimensions,
+I²C counters, and controller frame. Each byte of `frame` stores eight
+consecutive pixels in a row with the leftmost pixel in bit 0.
