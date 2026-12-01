@@ -2,7 +2,7 @@
 //! M5GFX 28d47949 Panel_EPD.inl sends two bits per pixel, most significant first.
 //! Legacy scans latch every row and publish at boost shutdown. Pipelined scans
 //! latch the previous row before transferring the next, leaving the last row
-//! driven through the inter-scan dwell. Optical changes publish at idle or rail loss.
+//! driven through the inter-scan dwell. Optical changes publish at a board deadline or rail loss.
 //! Reflectance and temperature dependence are outside this digital model.
 
 const COLUMNS: usize = 960;
@@ -18,7 +18,7 @@ const GRAY_SIGNATURES: [[u64; 16]; 2] = [
 
 // FastEPD 59cd6135 u8M5Matrix, chronological symbols packed MSB first.
 // A scalar pulse integral coalesces distinct four-bit waveforms. Preserve
-// their calibrated levels only for a complete eight-pass draw in this burst.
+// their calibrated levels when a pixel completes a matching eight-drive window.
 const GRAY4_SIGNATURES: [u16; 16] = [
     0x5555, 0xa595, 0xa559, 0xa5a5, 0xaa59, 0xa569, 0xa596, 0xa996, 0xaa99, 0x555a, 0xa55a, 0x559a, 0xa59a, 0x969a, 0xa69a, 0xaaaa,
 ];
@@ -30,14 +30,18 @@ pub struct Et047tc1 {
     line: Option<[u8; LINE_BYTES]>,
     wave: Vec<u64>,
     endpoint: Vec<u8>,
+    legacy_wave_active: bool,
     scanning: bool,
     pipelined: bool,
     optical: Vec<u8>,
-    burst_wave: Vec<u16>,
+    pixel_wave: Vec<u16>,
+    pixel_passes: Vec<u8>,
+    applied_bytes: usize,
     burst_active: bool,
     draw_scans: usize,
     after_neutral: bool,
     draw_has_preamble: bool,
+    erase_like: bool,
     pub scans: u64,
     pub latched_lines: u64,
     pub frames: u64,
@@ -49,10 +53,11 @@ impl Default for Et047tc1 {
         Self {
             frame: vec![0xffff; COLUMNS * ROWS], pending: vec![0xffff; COLUMNS * ROWS],
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
-            wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS],
+            wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS], legacy_wave_active: false,
             pipelined: false, optical: vec![15; COLUMNS * ROWS],
-            burst_wave: vec![0; COLUMNS * ROWS], burst_active: false,
-            draw_scans: 0, after_neutral: false, draw_has_preamble: false,
+            pixel_wave: vec![0; COLUMNS * ROWS], pixel_passes: vec![0; COLUMNS * ROWS],
+            applied_bytes: 0, burst_active: false,
+            draw_scans: 0, after_neutral: false, draw_has_preamble: false, erase_like: true,
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
     }
@@ -65,6 +70,7 @@ impl Et047tc1 {
     pub fn start_scan(&mut self) {
         self.finish_pipeline_scan();
         self.pipelined = false;
+        self.applied_bytes = 0;
         self.scan.clear();
         self.line = None;
         self.scanning = true;
@@ -76,16 +82,21 @@ impl Et047tc1 {
 
     pub fn latch(&mut self) {
         let Some(line) = self.line.take() else { return; };
-        if self.pipelined { self.integrate_line(self.scan.len(), &line); }
+        if self.pipelined {
+            self.integrate_line(self.scan.len(), &line);
+            self.applied_bytes = self.scan.len() + LINE_BYTES;
+        }
         self.scan.extend_from_slice(&line);
         self.latched_lines += 1;
         if self.scan.len() == LINE_BYTES * ROWS {
             self.scanning = false;
             self.scans += 1;
-            if self.pipelined {
+            if self.pipelined || self.applied_bytes != 0 {
                 self.record_pipeline_pass();
                 return;
             }
+            self.settle_pipeline_refresh();
+            self.legacy_wave_active = true;
             for index in 0..self.scan.len() {
                 let byte = self.scan[index];
                 for offset in 0..4 {
@@ -105,14 +116,18 @@ impl Et047tc1 {
     pub fn enable_pipelined_scan(&mut self) {
         if !self.scanning || self.pipelined { return; }
         self.pipelined = true;
+        if self.applied_bytes == 0 && self.legacy_wave_active {
+            self.flush_legacy_wave();
+        }
         self.burst_active = true;
         // Qualification needs several DMA/latch pairs. Apply the rows that
         // arrived before the board had enough evidence.
-        for offset in (0..self.scan.len()).step_by(LINE_BYTES) {
+        for offset in (self.applied_bytes..self.scan.len()).step_by(LINE_BYTES) {
             let mut line = [0; LINE_BYTES];
             line.copy_from_slice(&self.scan[offset..offset + LINE_BYTES]);
             self.integrate_line(offset, &line);
         }
+        self.applied_bytes = self.scan.len();
     }
 
     pub fn disable_pipelined_scan(&mut self) {
@@ -136,54 +151,83 @@ impl Et047tc1 {
     fn integrate_line(&mut self, offset: usize, bytes: &[u8]) {
         self.burst_active = true;
         for (index, &byte) in bytes.iter().enumerate() {
-            if byte == 0 || byte == 0xff { continue; }
             for lane in 0..4 {
-                let level = &mut self.optical[(offset + index) * 4 + lane];
-                match (byte >> (6 - 2 * lane)) & 3 {
-                    1 => *level = level.saturating_sub(5),
-                    2 => *level = level.saturating_add(5).min(15),
+                let pixel = (offset + index) * 4 + lane;
+                let symbol = (byte >> (6 - 2 * lane)) & 3;
+                match symbol {
+                    1 | 2 => {
+                        self.pixel_wave[pixel] = (self.pixel_wave[pixel] << 2) | u16::from(symbol);
+                        self.pixel_passes[pixel] = (self.pixel_passes[pixel] + 1).min(8);
+                        let level = &mut self.optical[pixel];
+                        *level = if symbol == 1 {
+                            level.saturating_sub(5)
+                        } else {
+                            level.saturating_add(5).min(15)
+                        };
+                    }
+                    _ if self.pixel_passes[pixel] != 0 => self.finish_pixel_matrix(pixel),
                     _ => {}
                 }
             }
         }
     }
 
+    fn finish_pixel_matrix(&mut self, pixel: usize) {
+        if std::mem::take(&mut self.pixel_passes[pixel]) == 8 {
+            if let Some(shade) = GRAY4_SIGNATURES.iter().position(|&signature| signature == self.pixel_wave[pixel]) {
+                self.optical[pixel] = shade as u8;
+            }
+        }
+        self.pixel_wave[pixel] = 0;
+    }
+
     fn record_pipeline_pass(&mut self) {
-        if self.scan.iter().all(|byte| (byte ^ (byte >> 1)) & 0x55 == 0) {
+        let polarity = self.scan.iter().fold(0, |polarity, &byte| {
+            let active = (byte ^ (byte >> 1)) & 0x55;
+            polarity | ((byte & active) != 0) as u8 | ((((byte >> 1) & active) != 0) as u8) << 1
+        });
+        if polarity == 0 {
             self.after_neutral = true;
             return;
         }
         if self.after_neutral || self.draw_scans == 0 {
             self.draw_scans = 0;
             self.draw_has_preamble = self.after_neutral;
+            self.erase_like = true;
         }
         self.after_neutral = false;
+        self.erase_like &= polarity != 3;
         self.draw_scans += 1;
-        for (index, &byte) in self.scan.iter().enumerate() {
-            for lane in 0..4 {
-                let symbol = (byte >> (6 - 2 * lane)) & 3;
-                let history = &mut self.burst_wave[index * 4 + lane];
-                *history = (*history << 2) | u16::from(symbol);
-            }
-        }
     }
+
+    // A short gap after a discharge distinguishes the common full draws
+    // from continued scans. Other timing profiles use the board backstops.
+    pub fn pipeline_has_discharge(&self) -> bool {
+        self.burst_active && !self.scanning && self.after_neutral && self.draw_scans != 0
+    }
+
+    pub fn pipeline_terminal_candidate(&self) -> bool {
+        self.pipeline_has_discharge() && self.draw_has_preamble && matches!(self.draw_scans, 5 | 6)
+    }
+
+    pub fn pipeline_erase_pause(&self) -> bool {
+        self.burst_active && self.after_neutral && !self.draw_has_preamble
+            && self.draw_scans >= 8 && self.draw_scans % 8 == 0 && self.erase_like
+    }
+
+    pub fn pipeline_has_activity(&self) -> bool { self.burst_active }
 
     pub fn settle_pipeline_refresh(&mut self) {
         if !self.burst_active { return; }
-        let calibrate = self.draw_has_preamble && self.draw_scans == 8 && self.after_neutral;
-        for (pixel, level) in self.optical.iter_mut().enumerate() {
-            if calibrate {
-                if let Some(shade) = GRAY4_SIGNATURES.iter().position(|&signature| signature == self.burst_wave[pixel]) {
-                    *level = shade as u8;
-                }
-            }
-            self.pending[Self::portrait(pixel)] = Self::rgb(u16::from(*level));
+        for pixel in 0..self.optical.len() {
+            self.finish_pixel_matrix(pixel);
+            self.pending[Self::portrait(pixel)] = Self::rgb(u16::from(self.optical[pixel]));
         }
         self.burst_active = false;
-        self.burst_wave.fill(0);
         self.draw_scans = 0;
         self.after_neutral = false;
         self.draw_has_preamble = false;
+        self.erase_like = true;
         self.publish();
     }
 
@@ -210,12 +254,17 @@ impl Et047tc1 {
         self.pending[portrait] = (gray >> 3) << 11 | (gray >> 2) << 5 | (gray >> 3);
     }
 
+    fn flush_legacy_wave(&mut self) {
+        self.legacy_wave_active = false;
+        for pixel in 0..self.wave.len() { self.finish_pixel(pixel); }
+    }
+
     pub fn power_off(&mut self) {
         self.finish_pipeline_scan();
         self.settle_pipeline_refresh();
         self.scanning = false;
         self.line = None;
-        for pixel in 0..self.wave.len() { self.finish_pixel(pixel); }
+        self.flush_legacy_wave();
         self.publish();
     }
 

@@ -12,7 +12,8 @@ const PIXELS: usize = WIDTH * HEIGHT;
 fn panel() -> Et047tc1 {
     let mut panel = Et047tc1::default();
     panel.optical.truncate(PIXELS);
-    panel.burst_wave.truncate(PIXELS);
+    panel.pixel_wave.truncate(PIXELS);
+    panel.pixel_passes.truncate(PIXELS);
     let end = Et047tc1::portrait(PIXELS - 1) + 1;
     panel.frame.truncate(end);
     panel.pending.truncate(end);

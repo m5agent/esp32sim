@@ -23,21 +23,25 @@ first 240 bytes carry source pixels and the rest are padding.
 
 For qualified rows, black and white drive symbols move the optical level
 by five steps on a saturated 0–15 scale. Both neutral symbols leave it in
-place. This gives the binary and four-shade schedules their endpoint and
-fine adjustments without keeping a guess about the preceding update.
-A complete eight-pass draw matching the pinned four-bit matrix uses the
-matrix's calibrated levels, because distinct four-bit waveforms can have
-the same final pulse integral. Calibration history resets at publication.
-Explicit final LE and the pipelined final-row convention can occur in the
-same update, as in a smooth update.
+place. The model matches each pixel's most recent eight consecutive
+active symbols against the pinned FastEPD four-bit matrix when that
+pixel receives a neutral symbol or the frame is published. The match
+supplies the matrix shade. An unmatched sequence retains its scalar
+integral. A later rectangle leaves undriven pixels at their calibrated
+levels. Explicit and inferred final LE can occur in the same update,
+as in a smooth update. Physical reflectance accuracy is unestablished.
 
-FastEPD explicitly waits 230 µs between successive source scans and also
-does guest-side waveform preparation between erase and draw. The model
-uses 100 ms of virtual inactivity to allow for that preparation and then
-publishes once if the optical frame changed. Rail loss also publishes the
-accumulated optical state. Close successive updates with no rail drop or
-idle gap can coalesce. A guest stall longer than the dwell can expose an
-intermediate drive state.
+FastEPD explicitly waits 230 µs between source scans. After a neutral
+preamble and five or six active scans, a discharge followed by 3 ms of
+virtual quiet completes the common full-update sequences. Starting a new
+scan inside this interval cancels early publication. Other sequences use
+100 ms of virtual idle or rail loss. For continuously driven sequences,
+a 250 ms deadline from the first discharge makes the next eligible
+discharge publish, including when the budget expires between scans.
+An erase-like pause defers publication to avoid flashing a cleared
+frame. Closely spaced updates without a recognizable boundary can
+coalesce. A continuous stream with no discharge needs an idle or rail
+edge. Rail loss can expose a partially driven frame.
 
 For the final DMA row of a qualified scan, the model accepts the retained
 source data at the next SPV edge, rail shutdown or a 2 ms virtual dwell

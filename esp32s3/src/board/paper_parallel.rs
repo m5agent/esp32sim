@@ -21,6 +21,8 @@ const LE: u64 = 1 << 15;
 // Includes guest-side waveform preparation between the erase and draw scans.
 // The driver's explicit inter-pass wait is 230 us.
 const PANEL_IDLE_CYCLES: VirtualCycle = CPU_HZ / 10;
+const PANEL_TERMINAL_CYCLES: VirtualCycle = CPU_HZ * 3 / 1000;
+const PANEL_MAX_LATENCY_CYCLES: VirtualCycle = CPU_HZ / 4;
 const SD: SpiPins = SpiPins { sclk: 1 << 39, mosi: 1 << 38, miso: Some(40), cs: 1 << 47 };
 
 struct Clock(Rc<RefCell<Bm8563>>);
@@ -49,6 +51,9 @@ pub struct PaperParallel {
     row_latched: bool,
     panel_dwell: Option<VirtualCycle>,
     panel_idle: Option<VirtualCycle>,
+    panel_terminal: Option<VirtualCycle>,
+    panel_max_latency: Option<VirtualCycle>,
+    panel_max_due: bool,
     panel_max_gap: VirtualCycle,
     edges: Vec<BoardEdge>,
 }
@@ -61,7 +66,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_max_gap: 0, edges: Vec::new(),
+            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_terminal: None, panel_max_latency: None, panel_max_due: false, panel_max_gap: 0, edges: Vec::new(),
         }
     }
 
@@ -75,10 +80,28 @@ impl PaperParallel {
         let on = power && self.output & BOOST != 0;
         if self.panel_on && !on {
             self.panel_dwell = None;
-            self.panel_idle = None;
+            self.clear_panel_publication();
             self.panel.power_off();
         }
         self.panel_on = on;
+    }
+
+    fn clear_panel_publication(&mut self) {
+        self.panel_idle = None;
+        self.panel_terminal = None;
+        self.panel_max_latency = None;
+        self.panel_max_due = false;
+    }
+
+    fn arm_panel_publication(&mut self, cycle: VirtualCycle) {
+        if !self.panel.pipeline_has_activity() { return; }
+        self.panel_idle = Some(cycle.saturating_add(PANEL_IDLE_CYCLES));
+        if self.panel.pipeline_has_discharge() && !self.panel_max_due {
+            self.panel_max_latency.get_or_insert(cycle.saturating_add(PANEL_MAX_LATENCY_CYCLES));
+        }
+        if self.panel.pipeline_terminal_candidate() {
+            self.panel_terminal = Some(cycle.saturating_add(PANEL_TERMINAL_CYCLES));
+        }
     }
 
     fn sync_touch_irq(&mut self) {
@@ -122,6 +145,7 @@ impl BoardModel for PaperParallel {
         self.sync_panel_power();
         if self.panel_on && previous & SPV != 0 && self.output & SPV == 0 {
             self.panel_dwell = None;
+            self.panel_terminal = None;
             self.padded_rows = 0;
             self.row_latched = true;
             self.panel.start_scan();
@@ -135,6 +159,7 @@ impl BoardModel for PaperParallel {
             self.panel_dwell = None;
             self.panel.latch();
             self.row_latched = true;
+            if self.padded_rows >= 4 { self.arm_panel_publication(cycle); }
         }
     }
 
@@ -144,16 +169,19 @@ impl BoardModel for PaperParallel {
             && (pins.select & SPH != 0 || (!self.diy && pins.dc & SPH != 0))
             && DATA.iter().enumerate().all(|(signal, pin)| pins.data[signal] & (1 << pin) != 0)
         {
+            // A repeated padded DMA without LE replaces the staged source
+            // row. It neither advances the scan nor restarts qualification.
+            let row_latched = std::mem::take(&mut self.row_latched);
             self.panel.shift(bytes);
             // The pinned PaperS3 waveform sends 240 source bytes plus 16
             // padding bytes. Require matching DMA rows separated by LE;
             // SPV timing and steady-state LE/DMA ordering alone are shared
             // with the legacy path and can be stretched by guest scheduling.
-            if !self.diy && bytes.len() == 256 && std::mem::take(&mut self.row_latched) {
-                self.padded_rows = self.padded_rows.saturating_add(1);
+            if !self.diy && bytes.len() == 256 {
+                if row_latched { self.padded_rows = self.padded_rows.saturating_add(1); }
                 if self.padded_rows >= 4 {
                     self.panel.enable_pipelined_scan();
-                    self.panel_idle = Some(self.cycle.saturating_add(PANEL_IDLE_CYCLES));
+                    self.arm_panel_publication(self.cycle);
                 }
             } else {
                 self.padded_rows = 0;
@@ -233,7 +261,10 @@ impl BoardModel for PaperParallel {
         self.diy.then(|| !self.pmic.lock().unwrap().power_off_requested)
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
-        if !self.diy { return self.panel_dwell.into_iter().chain(self.panel_idle).min(); }
+        if !self.diy {
+            return [self.panel_dwell, self.panel_idle, self.panel_terminal, self.panel_max_latency]
+                .into_iter().flatten().min();
+        }
         self.pmic.lock().unwrap().power_deadline()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -242,13 +273,23 @@ impl BoardModel for PaperParallel {
             self.pmic.lock().unwrap().advance_power_timer(cycle);
             self.sync_panel_power();
         } else {
-            if self.panel_dwell.is_some_and(|deadline| cycle >= deadline) {
+            if let Some(deadline) = self.panel_dwell.filter(|&deadline| cycle >= deadline) {
                 self.panel_dwell = None;
                 self.panel.finish_pipeline_scan();
+                self.arm_panel_publication(deadline.saturating_sub(CPU_HZ / 500));
             }
-            if self.panel_idle.is_some_and(|deadline| cycle >= deadline) {
-                self.panel_idle = None;
+            let idle = self.panel_idle.is_some_and(|deadline| cycle >= deadline);
+            let terminal = self.panel_terminal.is_some_and(|deadline| cycle >= deadline);
+            if self.panel_max_latency.is_some_and(|deadline| cycle >= deadline) {
+                self.panel_max_latency = None;
+                self.panel_max_due = true;
+            }
+            let at_discharge = self.panel.pipeline_has_discharge() && !self.panel.pipeline_erase_pause();
+            if terminal || (self.panel_max_due && at_discharge) || (idle && !self.panel.pipeline_erase_pause()) {
+                self.clear_panel_publication();
                 self.panel.settle_pipeline_refresh();
+            } else if idle {
+                self.panel_idle = None;
             }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
