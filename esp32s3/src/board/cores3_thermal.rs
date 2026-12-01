@@ -238,6 +238,7 @@ mod tests {
         state.borrow_mut().write(STATUS, 0x0030);
         let next_due = state.borrow().deadline().unwrap();
         state.borrow_mut().advance(next_due);
-        assert_eq!(read_word(&mut port, RAM + 11 * 32 + 23), 165);
+        assert_eq!(read_word(&mut port, RAM + 11 * 32 + 8), 20);
+        assert_eq!(read_word(&mut port, RAM + 11 * 32 + 23), 140);
     }
 }
