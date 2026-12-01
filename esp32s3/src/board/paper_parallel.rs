@@ -15,6 +15,7 @@ const DATA: [u8; 8] = [6, 14, 7, 12, 9, 11, 8, 10];
 const BOOST: u64 = 1 << 46;
 const OE: u64 = 1 << 45;
 const SPV: u64 = 1 << 17;
+const SPH: u64 = 1 << 13;
 const CKV: u64 = 1 << 18;
 const LE: u64 = 1 << 15;
 const SD: SpiPins = SpiPins { sclk: 1 << 39, mosi: 1 << 38, miso: Some(40), cs: 1 << 47 };
@@ -41,6 +42,7 @@ pub struct PaperParallel {
     output: u64,
     sd_selected: bool,
     panel_on: bool,
+    panel_dwell: Option<VirtualCycle>,
     edges: Vec<BoardEdge>,
 }
 
@@ -52,7 +54,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, edges: Vec::new(),
+            sd_selected: false, panel_on: false, panel_dwell: None, edges: Vec::new(),
         }
     }
 
@@ -64,7 +66,10 @@ impl PaperParallel {
             self.output & OE != 0
         };
         let on = power && self.output & BOOST != 0;
-        if self.panel_on && !on { self.panel.power_off(); }
+        if self.panel_on && !on {
+            self.panel_dwell = None;
+            self.panel.power_off();
+        }
         self.panel_on = on;
     }
 
@@ -108,19 +113,27 @@ impl BoardModel for PaperParallel {
         self.sd_selected = selected;
         self.sync_panel_power();
         if self.panel_on && previous & SPV != 0 && self.output & SPV == 0 {
+            self.panel_dwell = None;
             self.panel.start_scan();
         }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
+            self.panel_dwell = None;
             self.panel.latch();
         }
     }
 
     fn lcd_i80_data(&mut self, pins: LcdI80Pins, bytes: &[u8]) {
         if self.panel_on && self.output & (LE | CKV) == CKV && pins.width == 8
-            && pins.write & (1 << 16) != 0 && pins.select & (1 << 13) != 0
+            && pins.write & (1 << 16) != 0
+            && (pins.select & SPH != 0 || (!self.diy && pins.dc & SPH != 0))
             && DATA.iter().enumerate().all(|(signal, pin)| pins.data[signal] & (1 << pin) != 0)
         {
             self.panel.shift(bytes);
+            // Give the source driver its inter-scan dwell before accepting a
+            // final row with no LE edge. A normal LE edge cancels the deadline.
+            if !self.diy && self.panel.has_pipeline_tail() {
+                self.panel_dwell = Some(self.cycle.saturating_add(CPU_HZ / 500));
+            }
         }
     }
 
@@ -189,7 +202,7 @@ impl BoardModel for PaperParallel {
         self.diy.then(|| !self.pmic.lock().unwrap().power_off_requested)
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
-        if !self.diy { return None; }
+        if !self.diy { return self.panel_dwell; }
         self.pmic.lock().unwrap().power_deadline()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -198,6 +211,10 @@ impl BoardModel for PaperParallel {
             self.pmic.lock().unwrap().advance_power_timer(cycle);
             self.sync_panel_power();
         } else {
+            if self.panel_dwell.is_some_and(|deadline| cycle >= deadline) {
+                self.panel_dwell = None;
+                self.panel.finish_pipeline_scan();
+            }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
             self.sync_touch_irq();

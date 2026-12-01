@@ -69,7 +69,7 @@ impl SocBus {
             let mask = |signal| routes.output_pins(signal).fold(0, |mask, pin| mask | (1 << pin));
             let pins = esp_soc::board::LcdI80Pins {
                 data: std::array::from_fn(|index| mask(133 + index as u32)),
-                write: mask(154), select: mask(132), width: if wide { 16 } else { 8 },
+                write: mask(154), select: mask(132), dc: mask(153), width: if wide { 16 } else { 8 },
             };
             self.board.lcd_i80_data(pins, &data);
         }

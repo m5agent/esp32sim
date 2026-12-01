@@ -1,6 +1,8 @@
 //! Digital endpoint of the ED047TC1/ET047TC1 source and gate driver.
 //! M5GFX 28d47949 Panel_EPD.inl sends two bits per pixel, most significant first.
-//! We decode completed waveform sequences and publish only when the boost rail drops.
+//! Legacy scans latch every row and publish at boost shutdown. Pipelined scans
+//! latch the previous row before transferring the next, leaving the last row
+//! driven through the inter-scan dwell. A neutral scan ends the refresh.
 //! Reflectance and temperature dependence are outside this digital model.
 
 const COLUMNS: usize = 960;
@@ -14,6 +16,16 @@ const GRAY_SIGNATURES: [[u64; 16]; 2] = [
     [0xaa95d5, 0xaaaf55, 0xaaafd5, 0xaa95a5, 0xaa56a5, 0xaa96a5, 0xaa9569, 0xaa9d69, 0xaabd69, 0xaab5a9, 0xaa96a9, 0x2a555a, 0x2aad5a, 0x2aaf5a, 0x2aa56a, 0x556aea],
 ];
 
+// FastEPD 59cd6135 FastEPD.inl, bbep2BppPartial: old shades index rows,
+// drives (five coarse scans and one fine scan) index pairs in each row.
+const SHADE_RGB565: [u16; 4] = [0, 0x52aa, 0xad55, 0xffff];
+const TRANSITIONS: [[(u8, u8); 4]; 4] = [
+    [(0, 0), (0, 2), (2, 1), (2, 0)],
+    [(1, 0), (0, 0), (0, 2), (2, 0)],
+    [(1, 0), (0, 1), (0, 0), (2, 2)],
+    [(1, 0), (1, 2), (0, 1), (0, 0)],
+];
+
 pub struct Et047tc1 {
     pub frame: Vec<u16>,
     pending: Vec<u16>,
@@ -22,6 +34,9 @@ pub struct Et047tc1 {
     wave: Vec<u64>,
     endpoint: Vec<u8>,
     scanning: bool,
+    pipelined_scans: usize,
+    pipelined_wave: Vec<u16>,
+    pipelined_base: Vec<u8>,
     pub scans: u64,
     pub latched_lines: u64,
     pub frames: u64,
@@ -34,6 +49,8 @@ impl Default for Et047tc1 {
             frame: vec![0xffff; COLUMNS * ROWS], pending: vec![0xffff; COLUMNS * ROWS],
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
             wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS],
+            pipelined_scans: 0, pipelined_wave: vec![0; COLUMNS * ROWS],
+            pipelined_base: vec![3; COLUMNS * ROWS],
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
     }
@@ -44,6 +61,7 @@ impl Et047tc1 {
     pub const HEIGHT: u32 = COLUMNS as u32;
 
     pub fn start_scan(&mut self) {
+        self.finish_pipeline_scan();
         self.scan.clear();
         self.line = None;
         self.scanning = true;
@@ -76,6 +94,76 @@ impl Et047tc1 {
         }
     }
 
+    pub fn has_pipeline_tail(&self) -> bool {
+        self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
+    }
+
+    pub fn finish_pipeline_scan(&mut self) {
+        if !self.has_pipeline_tail() { return; }
+        let Some(line) = self.line.take() else { return; };
+        self.scan.extend_from_slice(&line);
+        self.scanning = false;
+        self.scans += 1;
+
+        if self.scan.iter().all(|&byte| byte == 0) {
+            self.finish_pipeline_refresh();
+            self.publish();
+            return;
+        }
+
+        for (index, &byte) in self.scan.iter().enumerate() {
+            for offset in 0..4 {
+                let pixel = index * 4 + offset;
+                let history = &mut self.pipelined_wave[pixel];
+                // Fold older erase/conditioning passes into the starting shade.
+                let expired = (*history >> 10) & 3;
+                if expired == 1 || expired == 2 {
+                    let shade = if expired == 1 { 0 } else { 3 };
+                    self.pipelined_base[pixel] = shade;
+                    self.pending[Self::portrait(pixel)] = SHADE_RGB565[usize::from(shade)];
+                }
+                *history = ((*history << 2) | u16::from((byte >> (6 - 2 * offset)) & 3)) & 0xfff;
+            }
+        }
+        self.pipelined_scans += 1;
+    }
+
+    fn finish_pipeline_refresh(&mut self) {
+        if self.pipelined_scans == 0 { return; }
+        for pixel in 0..self.pipelined_wave.len() {
+            let history = std::mem::take(&mut self.pipelined_wave[pixel]);
+            if history == 0 { continue; }
+            let base = &mut self.pipelined_base[pixel];
+            let fine = (history & 3) as u8;
+            let coarse = ((history >> 2) & 3) as u8;
+            let repeated = (history >> 2) == u16::from(coarse) * 0x155;
+            let shade = if self.pipelined_scans >= 6 && repeated {
+                match (coarse, fine) {
+                    // Full refresh drives both endpoints directly.
+                    (1, 1) => 0,
+                    (1, 2) => 1,
+                    (2, 1) => 2,
+                    (2, 2) => 3,
+                    pair => TRANSITIONS[usize::from(*base)].iter()
+                        .position(|&transition| transition == pair).map_or(*base, |shade| shade as u8),
+                }
+            } else {
+                (0..6).find_map(|slot| match (history >> (2 * slot)) & 3 {
+                    1 => Some(0),
+                    2 => Some(3),
+                    _ => None,
+                }).unwrap_or(*base)
+            };
+            *base = shade;
+            self.pending[Self::portrait(pixel)] = SHADE_RGB565[usize::from(shade)];
+        }
+        self.pipelined_scans = 0;
+    }
+
+    fn portrait(pixel: usize) -> usize {
+        (pixel % COLUMNS) * ROWS + ROWS - 1 - pixel / COLUMNS
+    }
+
     fn finish_pixel(&mut self, pixel: usize) {
         let mut signature = std::mem::take(&mut self.wave[pixel]);
         let endpoint = std::mem::take(&mut self.endpoint[pixel]);
@@ -85,14 +173,21 @@ impl Et047tc1 {
             mode.iter().position(|&pattern| pattern == signature)
         }).unwrap_or(if endpoint == 1 { 0 } else { 15 });
         let gray = (level * 17) as u16;
-        let portrait = (pixel % COLUMNS) * ROWS + ROWS - 1 - pixel / COLUMNS;
+        let portrait = Self::portrait(pixel);
+        self.pipelined_base[pixel] = ((level + 2) / 5) as u8;
         self.pending[portrait] = (gray >> 3) << 11 | (gray >> 2) << 5 | (gray >> 3);
     }
 
     pub fn power_off(&mut self) {
+        self.finish_pipeline_scan();
+        self.finish_pipeline_refresh();
         self.scanning = false;
         self.line = None;
         for pixel in 0..self.wave.len() { self.finish_pixel(pixel); }
+        self.publish();
+    }
+
+    fn publish(&mut self) {
         if self.pending != self.frame {
             self.frame.copy_from_slice(&self.pending);
             self.version += 1;
@@ -133,6 +228,50 @@ mod tests {
         panel.endpoint[0] = 1;
         panel.power_off();
         assert_eq!(panel.frame[539], 0xbdd7);
+    }
+
+    fn pipeline_scan(panel: &mut Et047tc1, pixel_codes: u8) {
+        panel.start_scan();
+        for row in 0..ROWS {
+            if row != 0 { panel.latch(); }
+            let mut line = [0; LINE_BYTES];
+            if row == ROWS - 1 { line[0] = pixel_codes; }
+            panel.shift(&line);
+        }
+        assert!(panel.has_pipeline_tail());
+        panel.finish_pipeline_scan();
+    }
+
+    #[test]
+    fn two_bit_full_and_partial_publish_after_neutral_without_rail_drop() {
+        let mut panel = Et047tc1::default();
+        for _ in 0..5 { pipeline_scan(&mut panel, 0x5a); }
+        pipeline_scan(&mut panel, 0x66);
+        assert_eq!(panel.version, 0);
+        pipeline_scan(&mut panel, 0);
+        let pixels = |panel: &Et047tc1| std::array::from_fn::<_, 4, _>(|i| panel.frame[i * ROWS]);
+        assert_eq!(pixels(&panel), [0, 0x52aa, 0xad55, 0xffff]);
+        // Black -> dark gray, dark gray unchanged, light gray -> black,
+        // white -> light gray. The fine-only transitions have neutral coarse drives.
+        for _ in 0..5 { pipeline_scan(&mut panel, 0x04); }
+        pipeline_scan(&mut panel, 0x81);
+        assert_eq!(panel.version, 1);
+        pipeline_scan(&mut panel, 0);
+        assert_eq!(pixels(&panel), [0x52aa, 0x52aa, 0, 0xad55]);
+        assert_eq!(panel.version, 2);
+    }
+
+    #[test]
+    fn one_bit_partial_preserves_unaddressed_pixels() {
+        let mut panel = Et047tc1::default();
+        for _ in 0..3 { pipeline_scan(&mut panel, 0x50); }
+        pipeline_scan(&mut panel, 0);
+        assert_eq!(panel.frame[0], 0);
+        assert_eq!(panel.frame[ROWS], 0);
+        for _ in 0..3 { pipeline_scan(&mut panel, 0x80); }
+        panel.power_off();
+        assert_eq!(panel.frame[0], 0xffff);
+        assert_eq!(panel.frame[ROWS], 0);
     }
 
 }
