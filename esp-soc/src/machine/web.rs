@@ -285,6 +285,20 @@ impl<S: Soc> Machine<S> {
                     let ok = field("action").is_some_and(|action| self.bus.board_command("port-b-key", &[&action]));
                     w.send_text(&format!(r#"{{"t":"port-b-key","ok":{ok}}}"#));
                 }
+                "cores3-sensor-sample" => {
+                    let sensor = field("sensor");
+                    let sample = field("sample");
+                    let arguments: &[&str] = match (sensor.as_deref(), sample.as_deref()) {
+                        (Some("imu"), Some("a")) => &["0", "0", "1", "0", "0", "0"],
+                        (Some("imu"), Some("b")) => &["0.5", "-0.25", "0.75", "32", "-16", "8"],
+                        (Some("als"), Some("a")) => &["100", "10", "17"],
+                        (Some("als"), Some("b")) => &["1000", "300", "17"],
+                        _ => &[],
+                    };
+                    let ok = !arguments.is_empty() && self.bus.board_ref().name() == "m5stack-cores3"
+                        && self.bus.board_command(sensor.as_deref().unwrap_or_default(), arguments);
+                    w.send_text(&format!(r#"{{"t":"cores3-sensor-sample","ok":{ok}}}"#));
+                }
                 "port-b-adc" => {
                     let ok = self.bus.board_ref().accepts_command("port-b-adc")
                         && field("raw").and_then(|value| value.parse::<u16>().ok())

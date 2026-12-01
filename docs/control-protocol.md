@@ -424,3 +424,10 @@ heat pattern at the next pair boundary. `unit-example-state` with
 `unit:"thermal-unit"` reports the active scene, subpage count, refresh
 register and RAM/EEPROM transfer counts. The fixture supplies raw words
 for the guest's existing temperature algorithm.
+
+### CoreS3 built-in sensor examples
+
+`cores3-sensor-sample` selects sample `a` or `b` for `sensor:"imu"` or
+`sensor:"als"` on CoreS3. The existing BMI270 and LTR553 bus models
+provide register values to the firmware. These controller inputs
+exercise the example displays without a physical sensor.
