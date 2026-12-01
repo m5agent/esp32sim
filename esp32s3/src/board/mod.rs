@@ -57,6 +57,7 @@ mod stamplc;
 mod stamplc_modbus;
 mod cores3_cardkb;
 mod cores3_fingerprint2;
+mod cores3_uart_examples;
 mod stackchan;
 pub mod waveshare_amoled18;
 pub mod waveshare_cam;
@@ -130,6 +131,10 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),
+        "m5stack-cores3+laser-tx" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::LaserTx))),
+        "m5stack-cores3+midi-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Midi))),
+        "m5stack-cores3+synth-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Synth))),
+        "m5stack-cores3+asr-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Asr))),
         "m5stack-cores3+ultrasonic-i2c" => Some(Box::new(Cores3::new().with_ultrasonic())),
         "m5stack-cores3+relay" => Some(Box::new(Cores3::new().with_relay())),
         "m5stack-cores3+8servos" => Some(Box::new(Cores3::new().with_servos8())),

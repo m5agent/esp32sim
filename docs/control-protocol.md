@@ -440,3 +440,23 @@ address `0x50` and starts with the virtual tag absent. Use
 present or remove the same synthetic Classic tag for the session. Repeating the same state
 keeps the current modeled tag memory. `unit-example-state` with
 `unit:"nfc-unit"` reports tag presence and the number of guest selections.
+
+### CoreS3 UART Unit examples
+
+The profiles `m5stack-cores3+laser-tx`, `m5stack-cores3+midi-unit`,
+`m5stack-cores3+synth-unit`, and `m5stack-cores3+asr-unit` expose separate
+session fixtures. The first three observe guest UART1 bytes on the
+configured output pin and baud. MIDI uses GPIO17 at 31,250 baud. Synth
+uses GPIO2 at 31,250 baud. Laser TX uses GPIO2 at 9,600 baud.
+
+Only the ASR profile accepts a `uart-example-sample` message with a sample
+field of `hello` or `up`. The fixture emits the documented five-byte ASR
+frame on GPIO1 at 115,200 baud. The guest's configured UART receives
+those bytes through its normal RX FIFO. An in-flight frame rejects a
+second sample.
+
+Query `unit-example-state` with the matching fixture name to read the
+number of transmitted and received bytes and the last 64 guest TX
+bytes. The fixtures model the digital UART data plane. Optical output,
+speech recognition, instrument synthesis and acoustics remain outside
+these profiles.

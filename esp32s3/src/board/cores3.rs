@@ -27,6 +27,7 @@ use super::cores3_port_b_units::{self, PortBUnit};
 use super::cores3_qrcode::{self, QrCodeModule};
 use super::cores3_cardkb;
 use super::cores3_fingerprint2::Fingerprint2;
+use super::cores3_uart_examples::{self, UartExample};
 use super::cores3_nfc::{self, Nfc};
 use super::cores3_port_a_units::{self, PortAUnit};
 use super::cores3_oled_units::{self, OledUnit};
@@ -215,6 +216,7 @@ pub struct Cores3 {
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
+    uart_example: Option<UartExample>,
 }
 
 impl Default for Cores3 { fn default() -> Self { Self::new() } }
@@ -233,7 +235,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, hall_magnet: None, cardkb: None, fingerprint2: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -320,6 +322,11 @@ impl Cores3 {
 
     pub(super) fn with_fingerprint2(mut self) -> Self {
         self.fingerprint2 = Some(Box::default());
+        self
+    }
+
+    pub(super) fn with_uart_example(mut self, kind: cores3_uart_examples::Kind) -> Self {
+        self.uart_example = Some(UartExample::new(kind));
         self
     }
 
@@ -421,7 +428,7 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
@@ -429,6 +436,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &mut self.modbus { peer.transmit(cycle, route, byte); }
         if let Some(peer) = &mut self.rui3 { peer.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.fingerprint2 { sensor.transmit(cycle, route, byte); }
+        if let Some(unit) = &mut self.uart_example { unit.transmit(route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
         if let Some(module) = &mut self.module_llm {
             if route.port == 2 && route.transmits_on(module_llm::TX_PIN) && route.matches_baud(module_llm::BAUD) {
@@ -441,6 +449,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &mut self.modbus { return peer.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.rui3 { return peer.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
+        if let Some(unit) = &mut self.uart_example { return unit.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
@@ -681,6 +690,7 @@ impl BoardModel for Cores3 {
             .chain(self.port_b_unit.as_ref().and_then(PortBUnit::deadline))
             .chain(self.thermal.as_ref().and_then(|sensor| sensor.borrow().deadline()))
             .chain(self.nfc.as_ref().and_then(|nfc| nfc.borrow().deadline()))
+            .chain(self.uart_example.as_ref().and_then(UartExample::deadline))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -749,6 +759,8 @@ impl BoardModel for Cores3 {
             || (matches!(verb, "rtu-peer" | "unit-example-state") && self.modbus.is_some())
             || (matches!(verb, "cardkb-key" | "unit-example-state") && self.cardkb.is_some())
             || (matches!(verb, "fingerprint2-input" | "unit-example-state") && self.fingerprint2.is_some())
+            || self.uart_example.as_ref().is_some_and(|unit|
+                verb == "unit-example-state" || (verb == "uart-example-sample" && unit.kind == cores3_uart_examples::Kind::Asr))
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -812,6 +824,7 @@ impl BoardModel for Cores3 {
             }),
             ("cardkb-key", [key]) => self.cardkb.as_ref().is_some_and(|keyboard| keyboard.borrow_mut().queue(key)),
             ("fingerprint2-input", [action]) => self.fingerprint2.as_mut().is_some_and(|sensor| sensor.input(action)),
+            ("uart-example-sample", [sample]) => self.uart_example.as_mut().is_some_and(|unit| unit.asr_sample(cycle, sample)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),
@@ -928,6 +941,7 @@ impl BoardModel for Cores3 {
         }
         if let Some(keyboard) = &self.cardkb { nodes.push(("cardkb", keyboard.borrow().state())); }
         if let Some(sensor) = &self.fingerprint2 { nodes.push(("fingerprint2", sensor.state())); }
+        if let Some(unit) = &self.uart_example { nodes.push((unit.kind.key(), unit.state())); }
         if let Some(module) = &hw.audio_module { nodes.push(("audio-module", module.state())); }
         if let Some(base) = &self.stackchan {
             nodes.extend(base.service_state());
