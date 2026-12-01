@@ -146,7 +146,7 @@ fn decode_rf433t(hz: u32, words: &[u32]) -> Option<Vec<u8>> {
     };
     if pulse(sync) != Some((9_000, 4_500)) { return None; }
     let mut bytes = Vec::with_capacity(data.len() / 8);
-    for octet in data.chunks_exact(8) {
+    for octet in data.as_chunks::<8>().0 {
         let mut byte = 0;
         for &symbol in octet {
             let bit = match pulse(symbol)? {
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn rf433t_checks_sync_levels_length_and_tail() {
-        let symbol = |high, low| high | 0x8000 | low << 16;
+        let symbol = |high: u32, low: u32| high | 0x8000 | (low << 16);
         let mut words = vec![symbol(9000, 4500)];
         for byte in [0xaa, 3, 0, 0, 2, 0xa0] {
             words.extend((0..8).rev().map(|bit| symbol(500, if byte & (1 << bit) == 0 { 500 } else { 1500 })));
