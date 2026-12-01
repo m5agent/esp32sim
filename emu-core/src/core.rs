@@ -102,6 +102,9 @@ pub trait Core {
     /// Halted by `waiti`/`wfi` until an interrupt arrives.
     fn waiting(&self) -> bool;
     fn insn_count(&self) -> u64;
+    /// Cumulative instructions retired by the core, excluding idle time and trapping instructions.
+    /// Implementations preserve this counter across core reset.
+    fn retired_count(&self) -> u64;
     /// Present the SoC's interrupt state. Called after the machine re-derives it; must be cheap.
     fn set_irq(&mut self, irq: Self::Irq);
     /// An interrupt could be taken now (the idle skip is only allowed when this is false).

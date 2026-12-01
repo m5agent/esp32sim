@@ -147,6 +147,8 @@ pub struct Cpu {
     /// Previous external interrupt input levels, used to detect rising edges.
     pub ext_irq_lines: u32,
     pub insn_count: u64,
+    // insn_count also charges instructions that trap during execution. Preserve both across reset.
+    pub(crate) trapping_insns: u64,
     /// decoded-instruction cache: direct-mapped on pc, validated by the page write-version
     pub icache: Vec<crate::decode::CacheEntry>,
     /// basic-block cache used by `block::run_block` (the fast path)
@@ -221,7 +223,7 @@ impl Cpu {
             configid: [0xC2ECFAFE, 0x22F86EDF],   // reported by real S3 (informational)
             fr: [0; 16], fcr: 0, fsr: 0,
             qr: [0; 8], accx: [0; 2], qacc_h: [0; 5], qacc_l: [0; 5], sar_byte: 0, fft_bit_width: 0, ua_state: [0; 4], gpio_out: 0,
-            waiting: false, ext_irq_lines: 0, insn_count: 0,
+            waiting: false, ext_irq_lines: 0, insn_count: 0, trapping_insns: 0,
             icache: vec![crate::decode::CacheEntry::EMPTY; crate::decode::ICACHE_SIZE],
             #[cfg(target_arch = "wasm32")]
             jit_helped: false,

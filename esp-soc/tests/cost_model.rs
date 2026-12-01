@@ -66,6 +66,7 @@ impl Core for TestCore {
     fn set_pc(&mut self, pc: u32) { self.pc = pc; }
     fn waiting(&self) -> bool { self.waiting }
     fn insn_count(&self) -> u64 { self.insns }
+    fn retired_count(&self) -> u64 { self.insns }
     fn set_irq(&mut self, irq: bool) { self.irq = irq; }
     fn irq_pending(&self) -> bool { self.irq }
     fn irq_bits(irq: &bool) -> u32 { *irq as u32 }
