@@ -488,3 +488,30 @@ Send `nbiot-mqtt-message` with a 1–64-character printable ASCII `message` afte
 guest subscribes. The next receive polls deliver the MQTT publication over
 the same AT socket. `unit-example-state` with `unit:"sim7020"` or
 `unit:"sim7028"` reports the current session's UART, HTTP and MQTT counters.
+
+### CoreS3 BLDC Driver and HBridge Units
+
+`m5stack-cores3+bldc-driver` and `m5stack-cores3+hbridge` each attach one
+Unit to Port A (SDA2 and SCL1). The BLDC Driver uses `0x65`; its example
+writes the loop mode, signed 16-bit open-loop PWM and signed 32-bit target
+RPM. The HBridge uses `0x20`; its example writes PWM frequency, 8-bit duty
+and direction. Multi-byte registers use little-endian order.
+
+`unit-example-state` with `unit:"bldc-driver"` or `unit:"hbridge"`
+reports the guest's last register values and bus byte counts. The values
+are digital commands to the modeled Unit.
+
+### CoreS3 M-Bus drive modules
+
+`m5stack-cores3+dc-motor-module` exposes the DC Motor module's signed
+command and encoder registers at address 0x56 on CoreS3 M-Bus I²C1. The
+fixture `{"t":"drive-module-sample","step":-125}` sets the signed encoder
+increment per complete channel 1 command. It does not derive mechanical
+speed from PWM.
+
+`m5stack-cores3+fan-module` exposes the Fan module control and tachometer
+registers on the same bus at 0x18. The fixture
+`{"t":"drive-module-sample","rpm":2340,"frequency":78}` provides the two
+independent 16-bit feedback readings. They read zero while the guest has
+disabled the fan. `unit-example-state` reports the actual register reads and
+writes, output settings and fixture feedback.

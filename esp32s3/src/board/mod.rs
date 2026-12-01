@@ -42,6 +42,7 @@ mod cores3_port_a_units;
 mod cores3_oled_units;
 mod cores3_nbiot;
 mod cores3_unit_examples;
+mod cores3_drive_modules;
 mod cores3_usb_module;
 mod module_llm;
 mod dial;
@@ -106,6 +107,8 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+byteswitch" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::ByteSwitch))),
         "m5stack-cores3+step16" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::Step16))),
         "m5stack-cores3+ncir2" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::Ncir2))),
+        "m5stack-cores3+bldc-driver" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::BldcDriver))),
+        "m5stack-cores3+hbridge" => Some(Box::new(Cores3::new().with_port_a_unit(cores3_port_a_units::Kind::Hbridge))),
         "m5stack-cores3+glass" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::Glass))),
         "m5stack-cores3+glass2" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::Glass2))),
         "m5stack-cores3+mini-oled" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::MiniOled))),
@@ -122,6 +125,8 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+cc1101" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::Cc1101))),
         "m5stack-cores3+lora868-v12" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa868V12))),
         "m5stack-cores3+lora1262" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa1262))),
+        "m5stack-cores3+dc-motor-module" => Some(Box::new(Cores3::new().with_drive_module(cores3_drive_modules::Kind::DcMotor))),
+        "m5stack-cores3+fan-module" => Some(Box::new(Cores3::new().with_drive_module(cores3_drive_modules::Kind::Fan))),
         "m5stack-cores3+usb-module-gpio" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Gpio))),
         "m5stack-cores3+usb-module-mouse" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Mouse))),
         "m5stack-cores3+key-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Key))),

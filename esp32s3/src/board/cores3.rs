@@ -32,6 +32,7 @@ use super::cores3_nfc::{self, Nfc};
 use super::cores3_port_a_units::{self, PortAUnit};
 use super::cores3_oled_units::{self, OledUnit};
 use super::cores3_thermal::{self, Thermal};
+use super::cores3_drive_modules::{self, DriveModule};
 use super::cores3_usb_module::{self, UsbModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
@@ -211,6 +212,7 @@ pub struct Cores3 {
     oled_unit: Option<Rc<RefCell<OledUnit>>>,
     usb_module: Option<Box<UsbModule>>,
     pwm_unit: Option<PwmUnit>,
+    drive_module: Option<Rc<RefCell<DriveModule>>>,
     port_b_unit: Option<PortBUnit>,
     thermal: Option<Rc<RefCell<Thermal>>>,
     nfc: Option<Rc<RefCell<Nfc>>>,
@@ -239,7 +241,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -292,6 +294,13 @@ impl Cores3 {
     }
     pub(super) fn with_usb_module(mut self, fixture: esp_periph::usb_otg::Max3421eFixture) -> Self {
         self.usb_module = Some(Box::new(UsbModule::new(fixture)));
+        self
+    }
+
+    pub(super) fn with_drive_module(mut self, kind: cores3_drive_modules::Kind) -> Self {
+        let module = Rc::new(RefCell::new(DriveModule::new(kind)));
+        self.hw.borrow_mut().others.push((kind.address(), Box::new(cores3_drive_modules::Port::new(module.clone()))));
+        self.drive_module = Some(module);
         self
     }
 
@@ -771,6 +780,7 @@ impl BoardModel for Cores3 {
             })
             || (self.dof.is_some() && matches!(verb, "dof-sample" | "unit-example-state"))
             || (self.usb_module.is_some() && matches!(verb, "usb-module-input" | "unit-example-state"))
+            || (self.drive_module.is_some() && matches!(verb, "drive-module-sample" | "unit-example-state"))
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
             || (self.port_a_unit.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
             || (self.oled_unit.is_some() && verb == "unit-example-state")
@@ -843,6 +853,7 @@ impl BoardModel for Cores3 {
                 }
                 true
             }
+            ("drive-module-sample", args) => self.drive_module.as_ref().is_some_and(|module| module.borrow_mut().sample(args)),
             ("usb-module-input", args) => self.usb_module.as_mut().is_some_and(|module| module.input(args)),
             ("thermal-scene", [scene]) => self.thermal.as_ref().is_some_and(|sensor| sensor.borrow_mut().set_scene(scene)),
             ("dof-sample", [sample]) => self.dof.as_mut().is_some_and(|unit| unit.set_sample(sample)),
@@ -962,6 +973,10 @@ impl BoardModel for Cores3 {
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(module) = &self.usb_module { nodes.push((module.name(), module.state())); }
         if let Some(unit) = &self.pwm_unit { nodes.push((unit.kind.name(), unit.state())); }
+        if let Some(module) = &self.drive_module {
+            let module = module.borrow();
+            nodes.push((module.kind.name(), module.state()));
+        }
         if let Some(unit) = &self.port_b_unit { nodes.push((unit.kind.name(), unit.state())); }
         if let Some(unit) = &self.thermal { nodes.push(("thermal-unit", unit.borrow().state())); }
         if let Some(nfc) = &self.nfc { nodes.push(("nfc-unit", nfc.borrow().state())); }
