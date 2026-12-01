@@ -595,7 +595,10 @@ impl BoardModel for Cores3 {
             match pin {
                 PIN_CORES3_LCD_CS => {
                     self.lcd_cs_low = !level;
-                    if level { hw.lcd_id_offset = None; }
+                    if level {
+                        hw.lcd_id_offset = None;
+                        hw.panel.end_gram_read();
+                    }
                 }
                 PIN_CORES3_LCD_DC => hw.panel.dc = level,
                 _ => {}
@@ -686,6 +689,8 @@ impl BoardModel for Cores3 {
                         let n = rest.len().min(rx_len);
                         rx[..n].copy_from_slice(&rest[..n]);
                         *offset += n;
+                    } else {
+                        hw.panel.read_ili9342c_gram(&mut rx);
                     }
                 }
             }
@@ -1211,6 +1216,37 @@ mod sd_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ramrd_returns_window_pixels_over_split_spi_reads() {
+        for host in [2, 3] {
+            let mut board = Cores3::new();
+            let write = SpiPins { sclk: 1 << PIN_SPI_SCLK, mosi: 1 << PIN_SPI_MOSI,
+                cs: 1 << PIN_CORES3_LCD_CS, miso: None };
+            let read = SpiPins { mosi: 0, miso: Some(PIN_SPI_MOSI), ..write };
+            board.gpio_changes(&[(PIN_CORES3_LCD_CS, false)]);
+            let command = |board: &mut Cores3, cmd, data: &[u8]| {
+                board.gpio_changes(&[(PIN_CORES3_LCD_DC, false)]);
+                board.spi_transfer_pins(host, write, &[cmd], 0);
+                board.gpio_changes(&[(PIN_CORES3_LCD_DC, true)]);
+                board.spi_transfer_pins(host, write, data, 0);
+            };
+            command(&mut board, 0x36, &[0xe8]);
+            command(&mut board, 0x2a, &[0, 2, 0, 3]);
+            command(&mut board, 0x2b, &[0, 1, 0, 1]);
+            command(&mut board, 0x2c, &[0xa9, 0x5d, 0x07, 0xe0]);
+            command(&mut board, 0x2e, &[]);
+            if host == 3 {
+                assert_eq!(board.spi_transfer_pins(host, SpiPins { miso: None, ..read }, &[], 1), [0xff]);
+            }
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 2), [0, 0xa8]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 4), [0x28, 0xe8, 0, 0xfc]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 1), [0]);
+            assert_eq!(board.hw.borrow().panel.pixels_written, 2);
+            board.gpio_changes(&[(PIN_CORES3_LCD_CS, true)]);
+            assert_eq!(board.spi_transfer_pins(host, read, &[], 2), [0xff; 2]);
+        }
+    }
 
     #[test]
     fn rddid_is_readable_across_spi_phases_until_deselect() {

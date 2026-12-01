@@ -18,6 +18,7 @@ pub struct DcsPanel {
     cmd: u8, args: [u8; 4], argn: u8,
     x0: u16, x1: u16, y0: u16, y1: u16, xc: u16, yc: u16,
     pixel_hi: Option<u8>,
+    gram_read_phase: Option<u8>,
     /// RAMWR commands seen
     pub frames: u64,
     pub pixels_written: u64,
@@ -30,7 +31,7 @@ impl DcsPanel {
     pub fn new(cols: usize, rows: usize) -> Self {
         DcsPanel { cols, rows, gram: vec![0; cols * rows], madctl: 0, colmod: 0x66, inverted: false, sleeping: true, on: false, dc: false,
                    little_endian: false, ramctrl: false, cmd: 0, args: [0; 4], argn: 0, x0: 0, x1: cols as u16 - 1, y0: 0, y1: rows as u16 - 1, xc: 0, yc: 0,
-                   pixel_hi: None, frames: 0, pixels_written: 0, resets: 0 }
+                   pixel_hi: None, gram_read_phase: None, frames: 0, pixels_written: 0, resets: 0 }
     }
     /// ST7735: 132 × 162 of RAM behind the 0.96" and 1.8" modules.
     pub fn st7735() -> Self { Self::new(132, 162) }
@@ -48,12 +49,14 @@ impl DcsPanel {
     pub fn byte(&mut self, b: u8) {
         if !self.dc {
             self.cmd = b; self.argn = 0; self.pixel_hi = None;
+            self.gram_read_phase = None;
             match b {
                 0x01 => self.reset(),
                 0x11 => self.sleeping = false, 0x10 => self.sleeping = true,
                 0x20 => self.inverted = false, 0x21 => self.inverted = true,
                 0x28 => self.on = false, 0x29 => self.on = true,
                 0x2c => { self.xc = self.x0; self.yc = self.y0; self.frames += 1; }
+                0x2e => { self.xc = self.x0; self.yc = self.y0; self.gram_read_phase = Some(0); }
                 _ => {}
             }
             return;
@@ -78,7 +81,36 @@ impl DcsPanel {
         }
     }
 
-    fn write_pixel(&mut self, px: u16) {
+    /// ILI9342C §§7.4.5, 8.2.24: one dummy byte, then three left-aligned
+    /// six-bit color components per pixel. Keep the cursor across SPI chunks.
+    pub fn read_ili9342c_gram(&mut self, output: &mut [u8]) {
+        let Some(mut phase) = self.gram_read_phase else { return };
+        for byte in output {
+            if phase == 0 {
+                *byte = 0;
+                phase = 1;
+                continue;
+            }
+            let pixel = self.gram_index().map_or(0, |i| self.gram[i]);
+            *byte = match phase {
+                1 => ((pixel >> 8) & 0xf8) as u8,
+                2 => ((pixel >> 3) & 0xfc) as u8,
+                _ => ((pixel << 3) & 0xf8) as u8,
+            };
+            phase += 1;
+            if phase == 4 {
+                self.advance_pixel();
+                phase = 1;
+            }
+        }
+        self.gram_read_phase = Some(phase);
+    }
+
+    pub fn end_gram_read(&mut self) {
+        self.gram_read_phase = None;
+    }
+
+    fn gram_index(&self) -> Option<usize> {
         // address counters in the controller's frame; MADCTL MV swaps which counter is "column",
         // MX / MY mirror
         let (mut col, mut row) = (self.xc as usize, self.yc as usize);
@@ -88,8 +120,19 @@ impl DcsPanel {
         if col < self.cols && row < self.rows {
             if self.madctl & 0x40 != 0 { col = self.cols - 1 - col; }
             if self.madctl & 0x80 != 0 { row = self.rows - 1 - row; }
-            self.gram[row * self.cols + col] = px; self.pixels_written += 1;
+            return Some(row * self.cols + col);
         }
+        None
+    }
+
+    fn write_pixel(&mut self, px: u16) {
+        if let Some(i) = self.gram_index() {
+            self.gram[i] = px; self.pixels_written += 1;
+        }
+        self.advance_pixel();
+    }
+
+    fn advance_pixel(&mut self) {
         // advance within the window, x fastest, wrapping to the window's origin
         if self.xc >= self.x1 { self.xc = self.x0; if self.yc >= self.y1 { self.yc = self.y0; } else { self.yc += 1; } } else { self.xc += 1; }
     }
