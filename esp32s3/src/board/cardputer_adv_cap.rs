@@ -2,9 +2,9 @@
 //! m5stack/libs/cap/{lora868,cc1101}.py.
 use std::{cell::Cell, fmt::Write, io, rc::Rc};
 
-use esp_soc::devices::radio_peer::{RadioPeer, CC1101, SX1262};
+use esp_soc::devices::radio_peer::{RadioPeer, CC1101, SX1262, SX1276};
 use esp_soc::board::{BoardEdge, SpiPins};
-use esp_soc::devices::{cc1101::Cc1101, st25r3916::St25r3916, sx1262::Sx1262};
+use esp_soc::devices::{cc1101::Cc1101, st25r3916::St25r3916, sx1262::Sx1262, sx1276::Sx1276};
 use esp_soc::json::Json;
 use esp_soc::pins::PinRoutes;
 use esp_soc::uart::UartInput;
@@ -35,7 +35,7 @@ const CORES3: RadioWiring = RadioWiring {
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum CoreS3Radio { Cc1101, LoRa868V12, LoRa1262 }
+pub(super) enum CoreS3Radio { Cc1101, LoRa868V12, LoRa1262, LoRa868Sx1276 }
 const GPS_RX: u8 = 15;
 const GPS_BAUD: u32 = 115_200;
 const GPS_BYTE_CYCLES: u64 = (CPU_HZ * 10).div_ceil(GPS_BAUD as u64);
@@ -48,6 +48,7 @@ const MS: u64 = CPU_HZ / 1_000;
 
 enum Radio {
     LoRa(Box<Sx1262>),
+    LoRa1276(Box<Sx1276>),
     SubGhz(Cc1101),
 }
 
@@ -123,6 +124,9 @@ impl Cap {
             CoreS3Radio::LoRa868V12 => ("lora868", Radio::LoRa(Box::default()), RadioWiring {
                 select: 1, reset_or_power: Some(5), signal_0: 2, signal_1: 10, ..CORES3
             }),
+            CoreS3Radio::LoRa868Sx1276 => ("lora868-sx1276", Radio::LoRa1276(Box::default()), RadioWiring {
+                select: 0, reset_or_power: Some(5), signal_1: 10, ..CORES3
+            }),
             CoreS3Radio::LoRa1262 => ("lora1262", Radio::LoRa(Box::default()), RadioWiring {
                 select: 0, signal_0: 2, signal_1: 14, ..CORES3
             }),
@@ -135,15 +139,20 @@ impl Cap {
     pub fn enable_web_peer(&mut self) { self.web_peer = Some(WebRadioPeer::default()); }
     pub fn has_web_peer(&self) -> bool { self.web_peer.is_some() }
     pub fn uses_uart(&self) -> bool { matches!(self.radio, Radio::LoRa(_)) }
+    fn has_lora_reset(&self) -> bool { matches!(self.radio, Radio::LoRa(_) | Radio::LoRa1276(_)) }
     fn active(&self) -> bool {
         let module_connected = self.expander.as_ref().is_none_or(|output| {
             output.get() & (MODULE_POWER | MODULE_SWITCH) == MODULE_POWER | MODULE_SWITCH
         });
-        module_connected && if self.uses_uart() { !self.reset } else { self.powered }
+        module_connected && if self.has_lora_reset() { !self.reset } else { self.powered }
     }
     fn set_lora_reset(&mut self, now: u64, reset: bool) {
         if reset == self.reset { return; }
-        if let Radio::LoRa(radio) = &mut self.radio { radio.reset(now); }
+        match &mut self.radio {
+            Radio::LoRa(radio) => radio.reset(now),
+            Radio::LoRa1276(radio) => **radio = Sx1276::default(),
+            Radio::SubGhz(_) => {},
+        }
         if let Some(peer) = &mut self.web_peer { peer.reset(); }
         self.reset = reset;
     }
@@ -160,10 +169,13 @@ impl Cap {
         let deselected = self.selected & !selected;
         self.selected = selected;
         if self.expander.is_some() { self.sync_expander(now); }
-        else if self.uses_uart() { self.set_lora_reset(now, reset_or_power == Some(false)); }
+        else if self.has_lora_reset() { self.set_lora_reset(now, reset_or_power == Some(false)); }
         match &mut self.radio {
             Radio::LoRa(radio) => {
                 if !self.reset && deselected & (1 << self.wiring.select) != 0 { radio.deselect(now, US); }
+            }
+            Radio::LoRa1276(radio) => {
+                if !self.reset && deselected & (1 << self.wiring.select) != 0 { radio.deselect(); }
             }
             Radio::SubGhz(radio) => {
                 let power = self.wiring.reset_or_power.is_none() || reset_or_power == Some(true);
@@ -196,6 +208,7 @@ impl Cap {
             } else {
                 match &mut self.radio {
                     Radio::LoRa(radio) => radio.exchange(input),
+                    Radio::LoRa1276(radio) => radio.exchange(input, now, MS),
                     Radio::SubGhz(radio) => radio.exchange(input, now, MS),
                 }
             };
@@ -208,6 +221,7 @@ impl Cap {
         if self.selected & sel == 0 {
             match &mut self.radio {
                 Radio::LoRa(radio) => radio.deselect(now, US),
+                Radio::LoRa1276(radio) => radio.deselect(),
                 Radio::SubGhz(radio) if sel == 1 << self.wiring.select => radio.deselect(),
                 _ => if let Some(nfc) = &mut self.nfc { nfc.deselect(); },
             }
@@ -217,12 +231,15 @@ impl Cap {
     fn air_channel(&self) -> (u8, [u8; 10]) {
         match &self.radio {
             Radio::LoRa(radio) => (SX1262, radio.channel()),
+            Radio::LoRa1276(radio) => (SX1276, radio.channel()),
             Radio::SubGhz(radio) => (CC1101, radio.channel()),
         }
     }
     pub fn deadline(&self, now: u64) -> Option<u64> {
         let radio = match &self.radio {
-            Radio::LoRa(radio) => radio.deadline(now), Radio::SubGhz(radio) => radio.deadline(),
+            Radio::LoRa(radio) => radio.deadline(now),
+            Radio::LoRa1276(radio) => radio.deadline(),
+            Radio::SubGhz(radio) => radio.deadline(),
         };
         radio.into_iter().chain(self.nfc.as_ref().and_then(St25r3916::deadline))
             .chain(self.peer.as_ref().and_then(RadioPeer::deadline)).chain(self.gps.as_ref().map(|(due, _)| *due)).min()
@@ -231,7 +248,9 @@ impl Cap {
         self.sync_expander(now);
         if let Some(nfc) = &mut self.nfc { nfc.advance(now); }
         let tx = match &mut self.radio {
-            Radio::LoRa(radio) => radio.advance(now), Radio::SubGhz(radio) => radio.advance(now),
+            Radio::LoRa(radio) => radio.advance(now),
+            Radio::LoRa1276(radio) => radio.advance(now),
+            Radio::SubGhz(radio) => radio.advance(now),
         };
         self.tx += u64::from(tx.is_some());
         if self.peer.is_none() && self.web_peer.is_none() { return; }
@@ -247,7 +266,9 @@ impl Cap {
         for frame in peer.advance(now) {
             let Some(data) = frame.matching(kind, channel).filter(|_| active) else { continue; };
             if match &mut self.radio {
-                Radio::LoRa(radio) => radio.receive(data), Radio::SubGhz(radio) => radio.receive(data),
+                Radio::LoRa(radio) => radio.receive(data),
+                Radio::LoRa1276(radio) => radio.receive(data),
+                Radio::SubGhz(radio) => radio.receive(data),
             } { self.rx += 1; }
         }
     }
@@ -255,6 +276,7 @@ impl Cap {
         let peer = self.web_peer.as_ref()?;
         let armed = self.active() && match &self.radio {
             Radio::LoRa(radio) => radio.receiver_armed(),
+            Radio::LoRa1276(radio) => radio.receiver_armed(),
             Radio::SubGhz(radio) => radio.receiver_armed(),
         };
         Some(Json::object([
@@ -279,6 +301,7 @@ impl Cap {
         let data = &bytes[HEADER..];
         let received = match &mut self.radio {
             Radio::LoRa(radio) => radio.receive(data),
+            Radio::LoRa1276(radio) => radio.receive(data),
             Radio::SubGhz(radio) => radio.receive(data),
         };
         self.rx += u64::from(received);
@@ -288,13 +311,14 @@ impl Cap {
     pub fn finish_radio_peer(&mut self) -> io::Result<()> {
         self.peer.as_mut().map_or(Ok(()), RadioPeer::finish)
     }
-    pub fn levels(&self, now: u64) -> [(u8, bool); 2] {
-        match &self.radio {
-            Radio::LoRa(radio) => [(self.wiring.signal_0, self.reset || radio.busy(now)),
-                                    (self.wiring.signal_1, radio.dio1())],
-            Radio::SubGhz(radio) => [(self.wiring.signal_0, self.powered && radio.gdo0()),
-                                    (self.wiring.signal_1, self.powered && self.nfc.as_ref().map_or_else(|| radio.gdo2(), St25r3916::irq))],
-        }
+    pub fn levels(&self, now: u64) -> impl Iterator<Item = (u8, bool)> {
+        let (first, second) = match &self.radio {
+            Radio::LoRa(radio) => (Some(self.reset || radio.busy(now)), radio.dio1()),
+            Radio::LoRa1276(radio) => (None, !self.reset && radio.dio0()),
+            Radio::SubGhz(radio) => (Some(self.powered && radio.gdo0()),
+                self.powered && self.nfc.as_ref().map_or_else(|| radio.gdo2(), St25r3916::irq)),
+        };
+        [first.map(|level| (self.wiring.signal_0, level)), Some((self.wiring.signal_1, second))].into_iter().flatten()
     }
     pub fn edges(&mut self, now: u64, edges: &mut Vec<BoardEdge>) {
         for (pin, level) in self.levels(now) {

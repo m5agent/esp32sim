@@ -127,6 +127,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+dof10" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Ten))),
         "m5stack-cores3+bmm350" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Magnetometer))),
         "m5stack-cores3+cc1101" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::Cc1101))),
+        "m5stack-cores3+lora868-sx1276" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa868Sx1276))),
         "m5stack-cores3+lora868-v12" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa868V12))),
         "m5stack-cores3+lora1262" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa1262))),
         "m5stack-cores3+dc-motor-module" => Some(Box::new(Cores3::new().with_drive_module(cores3_drive_modules::Kind::DcMotor))),

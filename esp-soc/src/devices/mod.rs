@@ -48,6 +48,7 @@ pub mod spi_bitbang;
 pub mod ssd1677;
 pub mod st25r3916;
 pub mod sx1262;
+pub mod sx1276;
 pub mod tca8418;
 pub mod ws2812;
 
