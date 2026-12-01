@@ -165,10 +165,22 @@ impl SocBus {
         let peri = u32::from(host - 2);                                 // GDMA trigger: SPI2 0, SPI3 1
         let channel = self.periph.gdma.out_channel_for(peri);
         if channel.is_none() && !self.periph.gdma.out.iter().any(|c| c.peri_sel == peri && c.desc != 0) {
-            // A DMA command without a bound channel cannot progress. Abort it just
-            // like a descriptor failure so firmware can issue a later CPU command.
-            // A stopped channel with a descriptor remains bound and can be restarted.
-            self.periph.gpspi_mut(host).fail_dma_tx();
+            let spi = self.periph.gpspi(host);
+            let duplex_rx = spi.read(0x10) & ((1 << 28) | 1) == ((1 << 28) | 1)
+                && spi.read(0x30) & (1 << 27) != 0
+                && self.periph.gdma.in_channel_for(peri).is_some_and(|i| self.periph.gdma.inp[i].desc != 0);
+            let spi = self.periph.gpspi_mut(host);
+            if duplex_rx {
+                // ESP-IDF v5.4.2 spi_master.c enables both lines for a full-duplex
+                // receive, but starts only the GDMA IN link. DMA_TX_ENA may
+                // remain set from the preceding write. The command, address
+                // and receive clocks still run with no outgoing data buffer.
+                spi.complete_dma_tx(&[]);
+            } else {
+                // Abort DMA without a bound link. A stopped link with a
+                // descriptor remains bound and can be restarted.
+                spi.fail_dma_tx();
+            }
             self.irq_dirty = true;
             return;
         }

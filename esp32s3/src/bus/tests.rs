@@ -1831,6 +1831,30 @@ fn spi_dma_rx_writes_selected_in_link_instead_of_w0() {
     }
 }
 
+#[test]
+fn full_duplex_spi_read_with_only_an_in_link_clocks_the_header_and_receives() {
+    const DATA: u32 = 0x3fc9_0200;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.board = Box::new(ProbeBoard { events: Arc::clone(&events) });
+    bus.write32(FIRST_DESC, 4 | (1 << 31)).unwrap();
+    bus.write32(FIRST_DESC + 4, DATA).unwrap();
+    bus.write32(FIRST_DESC + 8, 0).unwrap();
+    bus.periph.gdma.inp[0].desc = FIRST_DESC;
+    bus.periph.gdma.inp[0].running = true;
+    // Both DMA enable bits remain high, but IDF starts only the RX link.
+    bus.write32(SPI2 + 0x30, (1 << 28) | (1 << 27)).unwrap();
+    bus.write32(SPI2 + 0x10, (1 << 31) | (1 << 28) | (1 << 27) | 1).unwrap();
+    bus.write32(SPI2 + 0x18, (7 << 28) | 0x39).unwrap();
+    bus.write32(SPI2 + 0x1c, 7).unwrap();
+    bus.write32(SPI2, 1 << 24).unwrap();
+
+    assert_eq!(&*events.lock().unwrap(), &["spi:2:[39]:1"]);
+    assert_eq!(bus.read32(DATA).unwrap() & 0xff, 0x50);
+    assert_eq!(bus.periph.gdma.inp[0].eof_desc, FIRST_DESC);
+    assert_eq!(bus.periph.gdma.out[0].int_raw, 0);
+}
+
 /// A pin-aware board sees SPI3's routes through the matrix (IDF v5.5.5
 /// components/soc/esp32s3/include/soc/gpio_sig_map.h:136-147, :226): SPI3_CLK 66, SPI3_D 68,
 /// SPI3_Q 67 in, SPI3_CS0 71; LEDC_LS_SIG_OUT0 (73, right after SPI3_CS1 72) is no select, and
