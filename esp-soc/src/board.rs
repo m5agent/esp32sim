@@ -155,6 +155,8 @@ pub trait BoardModel {
     /// Rotation in degrees for presenting a portrait application. The display pixels
     /// themselves always remain in the board's glass coordinates.
     fn display_rotation(&self) -> i8 { 0 }
+    /// On-demand frame from the optional HDMI Display Module.
+    fn display_module_frame(&self) -> crate::json::Json { crate::json::Json::Null }
     /// Cheap change counter of the display (`display().3` without building the frame).
     fn display_version(&self) -> u64 { 0 }
     /// Prefer waiting one push interval for a quiet pixel stream. The UI still publishes on

@@ -665,3 +665,17 @@ existing flags. The profile has no external socket backend by default.
 `unit-example-state lan-module` reports SPI transactions, TX and RX frames,
 DHCP ACKs and ARP replies. These counters reflect the emulated SPI controller
 and network. They do not describe physical Ethernet timings.
+
+### CoreS3 Display Module
+
+The `m5stack-cores3+display-module` profile adds an I²C1 transmitter at
+address 0x39 and a mode-3 SPI2 display controller on GPIO7 chip select.
+It tracks the framebuffer written through the SPI controller separately
+from the built-in CoreS3 display. The model accepts the timing and frame
+drawing commands for the documented 1280×720 example.
+
+`unit-example-state` for `display-module` returns I²C/SPI counts and the
+logical frame dimensions. Send `{"t":"display-module-frame"}` to request
+a snapshot. Each item in `rgb-runs` contains a run length and a packed
+24-bit RGB color, in raster order. The snapshot returns null if the
+device is absent or the image exceeds the bounded compressed response.

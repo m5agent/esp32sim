@@ -33,6 +33,7 @@ use super::cores3_uart_examples::{self, UartExample};
 use super::cores3_nfc::{self, Nfc};
 use super::cores3_port_a_units::{self, PortAUnit};
 use super::cores3_lcd_unit::{self, LcdUnit};
+use super::cores3_display_module::{self, DisplayModule};
 use super::cores3_oled_units::{self, OledUnit};
 use super::cores3_thermal::{self, Thermal};
 use super::cores3_drive_modules::{self, DriveModule};
@@ -220,6 +221,7 @@ pub struct Cores3 {
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
     oled_unit: Option<Rc<RefCell<OledUnit>>>,
     lcd_unit: Option<Rc<RefCell<LcdUnit>>>,
+    display_module: Option<Box<DisplayModule>>,
     usb_module: Option<Box<UsbModule>>,
     lan_module: Option<Box<LanModule>>,
     pwm_unit: Option<PwmUnit>,
@@ -259,7 +261,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, espnow_fixture: false, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, lan_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, espnow_fixture: false, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, display_module: None, usb_module: None, lan_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -274,6 +276,11 @@ impl Cores3 {
 
     pub(super) fn with_port_a_unit(mut self, kind: cores3_port_a_units::Kind) -> Self {
         self.port_a_unit = Some(Rc::new(RefCell::new(PortAUnit::new(kind))));
+        self
+    }
+
+    pub(super) fn with_display_module(mut self) -> Self {
+        self.display_module = Some(Box::default());
         self
     }
 
@@ -557,11 +564,14 @@ impl BoardModel for Cores3 {
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
         self.stackchan.as_mut().map_or_else(Vec::new, |base| base.uart_rx(cycle))
     }
-    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() || self.port_b_unit.is_some() || self.weight_unit.is_some() || self.lan_module.is_some() }
+    fn observes_gpio_pads(&self) -> bool { self.mbus_radio.is_some() || self.usb_module.is_some() || self.port_b_unit.is_some() || self.weight_unit.is_some() || self.lan_module.is_some() || self.display_module.is_some() }
     fn gpio_waveform_at(&mut self, cycle: VirtualCycle, routes: esp_soc::pins::PinRoutes<'_>) {
         if let Some(radio) = &mut self.mbus_radio { radio.gpio(cycle, &routes); }
         if let Some(module) = &mut self.usb_module { module.gpio(&routes); }
         if let Some(module) = &mut self.lan_module { module.gpio(&routes); }
+        if let Some(display) = &mut self.display_module {
+            display.gpio(routes.software_pad_output(cores3_display_module::CS));
+        }
         if let Some(unit) = &mut self.port_b_unit {
             unit.gpio(cycle, routes.software_pad_output(cores3_port_b_units::OUTPUT));
         }
@@ -663,6 +673,9 @@ impl BoardModel for Cores3 {
         if let Some(result) = self.mbus_radio.as_mut().and_then(|radio| radio.spi(self.cycle, pins, tx, rx_len)) {
             return result;
         }
+        if let Some(result) = self.display_module.as_mut().and_then(|display| display.spi(pins, tx, rx_len)) {
+            return result;
+        }
         let mut hw = self.hw.borrow_mut();
         // Keep the existing SPI2 software-CS path on the board without SD.
         // ESP-IDF's StackChan LCD uses SPI3 with a matrix-routed hardware CS.
@@ -737,6 +750,9 @@ impl BoardModel for Cores3 {
                 v.push((bus, address, Box::new(cores3_oled_units::Port::new(unit.clone()))));
             }
         }
+        if let Some(display) = &self.display_module {
+            v.push((1, cores3_display_module::ADDRESS, Box::new(display.port())));
+        }
         if let Some(unit) = &self.lcd_unit {
             for bus in 0..2 {
                 v.push((bus, cores3_lcd_unit::ADDRESS, Box::new(cores3_lcd_unit::Port::new(unit.clone()))));
@@ -783,6 +799,9 @@ impl BoardModel for Cores3 {
         Some((CORES3_LCD_W as u32, CORES3_LCD_H as u32, Self::visible(&hw), hw.panel_version))
     }
     fn display_version(&self) -> u64 { self.hw.borrow_mut().panel_version }
+    fn display_module_frame(&self) -> esp_soc::json::Json {
+        self.display_module.as_deref().map_or(esp_soc::json::Json::Null, DisplayModule::frame)
+    }
     fn display_frames(&self) -> u64 { self.hw.borrow_mut().panel.frames }
     fn gram(&self) -> Option<(Vec<u16>, usize, usize)> {
         let hw = self.hw.borrow_mut();
@@ -888,7 +907,7 @@ impl BoardModel for Cores3 {
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.instrument.is_some() && matches!(verb, "instrument-sample" | "unit-example-state"))
             || (self.rs232.is_some() && matches!(verb, "rs232-line" | "unit-example-state"))
-            || (self.pwm_unit.is_some() && verb == "unit-example-state")
+            || ((self.pwm_unit.is_some() || self.display_module.is_some()) && verb == "unit-example-state")
             || (self.thermal.is_some() && matches!(verb, "unit-example-state" | "thermal-scene"))
             || (self.nfc.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
             || (self.weight_unit.is_some() && matches!(verb, "unit-example-state" | "weight-unit-sample"))
@@ -1127,6 +1146,9 @@ impl BoardModel for Cores3 {
         }
         if let Some(unit) = &self.lcd_unit { nodes.push(("lcd-unit", unit.borrow().state())); }
         if let Some(unit) = &self.mqtt_unit { nodes.push((unit.name(), unit.state())); }
+        if let Some(display) = &self.display_module {
+            nodes.push(("display-module", display.counters()));
+        }
         if let Some(modem) = &self.nbiot { nodes.push((modem.chip.name(), modem.state())); }
         if let Some(peer) = &self.e220 { nodes.push(("cap-radio", peer.web_state())); }
         if let Some(present) = self.hall_magnet {
