@@ -22,12 +22,12 @@ It decodes binary drive passes and the five coarse plus one fine pass of
 four-shade updates. An erase phase conditions the internal shade.
 The terminal discharge publishes the completed frame.
 
-Five active passes and one neutral scan can be the end of a binary update
-or the beginning of a two-neutral tail in a four-shade update. The decoder
-uses the following scan when one arrives in the same burst. A 2 ms virtual
-idle gap or rail shutdown closes a burst with a single neutral as binary.
-An interruption at that exact ambiguous boundary can therefore produce a
-binary frame. The wire sequence carries no separate update-mode marker.
+A four-shade differential no-op sends seven neutral scans. The decoder
+consumes whole no-op groups and keeps the remaining pre-draw or coarse
+slots for the next update. The binary full-update preamble distinguishes
+its terminal discharge from a four-shade differential fine slot. Without
+that preamble, the decoder waits for a following discharge and retains
+the last completed frame if the rail falls before it.
 
 The final DMA row of a recognized pipelined scan can lack a final LE edge.
 The emulator accepts the row at the next SPV edge, rail shutdown or a 2 ms

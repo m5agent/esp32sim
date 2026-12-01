@@ -123,15 +123,6 @@ impl Et047tc1 {
         self.record_pipeline_pass();
     }
 
-    // Call at the end of the wire burst, not at an ordinary inter-pass SPV.
-    // Five active passes plus one neutral scan is either a binary update or
-    // the prefix of a four-shade differential update with a neutral fine slot.
-    pub fn settle_pipeline_refresh(&mut self) {
-        if std::mem::take(&mut self.ambiguous_discharge) {
-            self.finish_pipeline_refresh();
-        }
-    }
-
     fn record_pipeline_pass(&mut self) {
         let neutral = self.scan.iter().all(|&byte| byte == 0);
         if std::mem::take(&mut self.ambiguous_discharge) {
@@ -149,8 +140,12 @@ impl Et047tc1 {
             if self.pipelined_scans == 0 {
                 // CLEAR_NONE starts with neutral, and the 2bpp coarse
                 // passes can all be neutral. Keep their temporal slots.
-                self.neutral_prefix = (self.neutral_prefix + 1).min(5);
-            } else if self.neutral_prefix == 5 && self.pipelined_scans == 1 {
+                // With no drive at all, a differential refresh is exactly
+                // five coarse scans, one fine scan and one discharge.
+                // Consume that whole no-op train so it cannot hide the
+                // preamble at the start of the next update.
+                self.neutral_prefix = (self.neutral_prefix + 1) % 7;
+            } else if matches!(self.neutral_prefix, 5 | 6) && self.pipelined_scans == 1 {
                 // Exactly one active pass after the neutral coarse train
                 // identifies the fine pass. A second active pass instead
                 // starts a new train after a preceding no-op refresh.
@@ -162,6 +157,8 @@ impl Et047tc1 {
                 self.decode_pipeline();
                 self.neutral_prefix = 1;
             } else if self.pipelined_scans == 5 && !self.full_preamble {
+                // With no binary preamble, this can be the grayscale fine
+                // slot. Wait for its discharge and discard it on rail loss.
                 self.ambiguous_discharge = true;
             } else {
                 self.finish_pipeline_refresh();
@@ -259,7 +256,6 @@ impl Et047tc1 {
 
     pub fn power_off(&mut self) {
         self.finish_pipeline_scan();
-        self.settle_pipeline_refresh();
         // Unfinished coarse/fine drives physically disturb the pigment, but
         // the partial optical state cannot be reconstructed on rail loss.
         // Retain the last completed frame and discard the unfinished drives.
@@ -267,6 +263,7 @@ impl Et047tc1 {
         self.neutral_prefix = 0;
         self.erase_candidate = true;
         self.full_preamble = false;
+        self.ambiguous_discharge = false;
         self.pipelined_wave.fill(0);
         for pixel in 0..self.pipelined_base.len() {
             if self.pipelined_base[pixel] & 4 != 0 {
@@ -417,11 +414,12 @@ mod tests {
     }
 
     #[test]
-    fn neutral_fine_slot_waits_for_the_next_scan_while_the_rail_stays_up() {
+    fn neutral_fine_slot_cannot_publish_even_on_rail_loss() {
         for discharges in 1..=2 {
             let mut panel = Et047tc1::default();
             for _ in 0..5 { pipeline_scan(&mut panel, 0x40); }
             for _ in 0..discharges { pipeline_scan(&mut panel, 0); }
+            panel.power_off();
             assert_eq!(panel.frame[0], if discharges == 2 { 0 } else { 0xffff });
         }
     }
@@ -457,8 +455,6 @@ mod tests {
             scan(&mut panel, 0);
             for _ in 0..5 { scan(&mut panel, code); }
             scan(&mut panel, 0);
-            // The board observes this boundary through its idle deadline.
-            panel.settle_pipeline_refresh();
             actual.push((panel.version, panel.frame[0]));
         }
         assert_eq!(actual, [(1, 0), (2, 0xffff), (3, 0)]);
@@ -535,7 +531,6 @@ mod tests {
                     }));
                 }
                 emit(&mut panel, [0; 4]);
-                panel.settle_pipeline_refresh();
                 let actual = pixels.map(|index| panel.frame[index]);
                 assert_eq!(actual, target.map(|shade| RGB[shade]), "sequence {sequence}, step {step}, binary={binary}, full={full}, erase={white_erase}, old={old:?}");
                 sequence_counts[usize::from(full) * 2 + usize::from(binary)] += 1;
