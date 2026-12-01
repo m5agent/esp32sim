@@ -38,6 +38,7 @@ pub struct Et047tc1 {
     neutral_prefix: usize,
     erase_candidate: bool,
     full_preamble: bool,
+    ambiguous_discharge: bool,
     pipelined: bool,
     pipelined_wave: Vec<u16>,
     pipelined_base: Vec<u8>,
@@ -54,7 +55,7 @@ impl Default for Et047tc1 {
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
             wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS],
             pipelined_scans: 0, neutral_prefix: 0, erase_candidate: true,
-            full_preamble: false, pipelined: false, pipelined_wave: vec![0; COLUMNS * ROWS],
+            full_preamble: false, ambiguous_discharge: false, pipelined: false, pipelined_wave: vec![0; COLUMNS * ROWS],
             pipelined_base: vec![3; COLUMNS * ROWS],
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
@@ -104,6 +105,10 @@ impl Et047tc1 {
         self.pipelined = self.scanning;
     }
 
+    pub fn disable_pipelined_scan(&mut self) {
+        self.pipelined = false;
+    }
+
     pub fn has_pipeline_tail(&self) -> bool {
         self.pipelined && self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
     }
@@ -115,7 +120,31 @@ impl Et047tc1 {
         self.scanning = false;
         self.scans += 1;
 
+        self.record_pipeline_pass();
+    }
+
+    // Call at the end of the wire burst, not at an ordinary inter-pass SPV.
+    // Five active passes plus one neutral scan is either a binary update or
+    // the prefix of a four-shade differential update with a neutral fine slot.
+    pub fn settle_pipeline_refresh(&mut self) {
+        if std::mem::take(&mut self.ambiguous_discharge) {
+            self.finish_pipeline_refresh();
+        }
+    }
+
+    fn record_pipeline_pass(&mut self) {
         let neutral = self.scan.iter().all(|&byte| byte == 0);
+        if std::mem::take(&mut self.ambiguous_discharge) {
+            if neutral {
+                for history in &mut self.pipelined_wave {
+                    *history = (*history << 2) & 0xfff;
+                }
+                self.pipelined_scans = 6;
+                self.finish_pipeline_refresh();
+                return;
+            }
+            self.finish_pipeline_refresh();
+        }
         if neutral {
             if self.pipelined_scans == 0 {
                 // CLEAR_NONE starts with neutral, and the 2bpp coarse
@@ -133,13 +162,7 @@ impl Et047tc1 {
                 self.decode_pipeline();
                 self.neutral_prefix = 1;
             } else if self.pipelined_scans == 5 && !self.full_preamble {
-                // A 2bpp partial can have an entirely neutral fine pass.
-                // Its discharge is the *following* neutral scan. The default
-                // five-pass 1bpp full waveform has a pre-draw discharge.
-                for history in &mut self.pipelined_wave {
-                    *history = (*history << 2) & 0xfff;
-                }
-                self.pipelined_scans = 6;
+                self.ambiguous_discharge = true;
             } else {
                 self.finish_pipeline_refresh();
             }
@@ -236,6 +259,7 @@ impl Et047tc1 {
 
     pub fn power_off(&mut self) {
         self.finish_pipeline_scan();
+        self.settle_pipeline_refresh();
         // Unfinished coarse/fine drives physically disturb the pigment, but
         // the partial optical state cannot be reconstructed on rail loss.
         // Retain the last completed frame and discard the unfinished drives.
@@ -393,12 +417,11 @@ mod tests {
     }
 
     #[test]
-    fn neutral_fine_slot_cannot_publish_even_on_rail_loss() {
+    fn neutral_fine_slot_waits_for_the_next_scan_while_the_rail_stays_up() {
         for discharges in 1..=2 {
             let mut panel = Et047tc1::default();
             for _ in 0..5 { pipeline_scan(&mut panel, 0x40); }
             for _ in 0..discharges { pipeline_scan(&mut panel, 0); }
-            panel.power_off();
             assert_eq!(panel.frame[0], if discharges == 2 { 0 } else { 0xffff });
         }
     }
@@ -413,6 +436,115 @@ mod tests {
         pipeline_scan(&mut panel, 0); // terminal discharge
         assert_eq!(panel.frame[0], 0);
         assert_eq!(panel.version, 1);
+    }
+
+    #[test]
+    fn noop_keeps_binary_full_updates_one_frame_behind() {
+        fn scan(panel: &mut Et047tc1, byte: u8) {
+            panel.start_scan();
+            panel.enable_pipelined_scan();
+            for row in 0..ROWS {
+                if row != 0 { panel.latch(); }
+                panel.shift(&[byte; LINE_BYTES]);
+            }
+            panel.finish_pipeline_scan();
+        }
+        let mut panel = Et047tc1::default();
+        for _ in 0..14 { scan(&mut panel, 0); }
+        assert_eq!(panel.version, 0);
+        let mut actual = Vec::new();
+        for code in [0x55, 0xaa, 0x55] {
+            scan(&mut panel, 0);
+            for _ in 0..5 { scan(&mut panel, code); }
+            scan(&mut panel, 0);
+            // The board observes this boundary through its idle deadline.
+            panel.settle_pipeline_refresh();
+            actual.push((panel.version, panel.frame[0]));
+        }
+        assert_eq!(actual, [(1, 0), (2, 0xffff), (3, 0)]);
+
+        let mut panel = Et047tc1::default();
+        for _ in 0..15 { scan(&mut panel, 0); }
+        for _ in 0..5 { scan(&mut panel, 0x55); }
+        scan(&mut panel, 0);
+        panel.power_off();
+        assert_eq!((panel.version, panel.frame[0]), (1, 0));
+    }
+
+    #[test]
+    fn seeded_fast_epd_schedule_matches_each_completed_update() {
+        // The pinned driver indexes its differential LUT by new*4+old.
+        const COARSE: [u8; 16] = [0, 1, 1, 1, 0, 0, 0, 1, 2, 0, 0, 0, 2, 2, 2, 0];
+        const FINE: [u8; 16] = [0, 0, 0, 0, 2, 0, 1, 2, 1, 2, 0, 1, 0, 0, 2, 0];
+        const RGB: [u16; 4] = [0, 0x52aa, 0xad55, 0xffff];
+        let mut seed = 0x6a09_e667u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut panel = Et047tc1::default();
+        // One packed byte is enough to test all four lanes of the pass
+        // decoder. The board regressions exercise full-size DMA scans.
+        let pixels = std::array::from_fn::<_, 4, _>(Et047tc1::portrait);
+        panel.frame.truncate(pixels[3] + 1);
+        panel.pending.truncate(pixels[3] + 1);
+        panel.pipelined_wave.truncate(4);
+        panel.pipelined_base.truncate(4);
+        let emit = |panel: &mut Et047tc1, symbols: [u8; 4]| {
+            panel.scan.clear();
+            panel.scan.push(symbols.into_iter().fold(0, |byte, symbol| byte << 2 | symbol));
+            panel.record_pipeline_pass();
+        };
+        let mut sequence_counts = [0; 5];
+        for sequence in 0..4096 {
+            panel.frame.fill(0xffff);
+            panel.pending.fill(0xffff);
+            panel.pipelined_wave.fill(0);
+            panel.pipelined_base.fill(3);
+            panel.neutral_prefix = 0;
+            panel.version = 0;
+            let mut old = [3usize; 4];
+            for step in 0..8 {
+                let full = random() & 1 == 0;
+                let binary = random() & 1 == 0 && (full || old.iter().all(|&shade| shade % 3 == 0));
+                let noop = !full && random() % 3 == 0;
+                let target = if noop { old } else { std::array::from_fn(|_| {
+                    let value = random() as usize;
+                    if binary { value % 2 * 3 } else { value % 4 }
+                }) };
+                let white_erase = full && random() & 1 == 0;
+                if white_erase {
+                    for _ in 0..8 { emit(&mut panel, [2; 4]); }
+                }
+                if full { emit(&mut panel, [0; 4]); }
+                let coarse = std::array::from_fn(|i| match (binary, full) {
+                    (true, true) | (false, true) => {
+                        if target[i] < 2 { 1 } else if white_erase { if binary { 3 } else { 0 } } else { 2 }
+                    }
+                    (true, false) => {
+                        if old[i] == target[i] { 3 } else if target[i] == 0 { 1 } else { 2 }
+                    }
+                    (false, false) => COARSE[target[i] * 4 + old[i]],
+                });
+                for _ in 0..if binary && !full { 4 } else { 5 } { emit(&mut panel, coarse); }
+                if !binary {
+                    emit(&mut panel, std::array::from_fn(|i| {
+                        if full { [1, 2, 1, 2][target[i]] } else { FINE[target[i] * 4 + old[i]] }
+                    }));
+                }
+                emit(&mut panel, [0; 4]);
+                panel.settle_pipeline_refresh();
+                let actual = pixels.map(|index| panel.frame[index]);
+                assert_eq!(actual, target.map(|shade| RGB[shade]), "sequence {sequence}, step {step}, binary={binary}, full={full}, erase={white_erase}, old={old:?}");
+                sequence_counts[usize::from(full) * 2 + usize::from(binary)] += 1;
+                sequence_counts[4] += usize::from(noop);
+                old = target;
+            }
+        }
+        assert!(sequence_counts.iter().all(|&count| count > 1000));
+        assert_eq!(sequence_counts[..4].iter().sum::<usize>(), 32_768);
     }
 
 }

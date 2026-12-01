@@ -14,14 +14,31 @@ esp32sim --board m5stack-paperdiy --boot rom --flash-image sketch.merged.bin \
   --console both --max-seconds 12 --tft-png frame.png --no-dump
 ```
 
-The parallel boards sample LCD_CAM I80 data at the panel's source latch. The
-visible frame is updated at the end of the powered waveform sequence. The
-parallel gray decoder recognizes the quality and text sequences from M5GFX
-0.3.0. Other waveforms use a black or white digital endpoint. The two SPI
-controllers retain their last visible frame during BUSY, including during
-partial updates. PaperColor uses a 15-second virtual refresh for full and
-partial updates, at the low end of the driver's documented range. The
-models describe digital display behavior and approximate refresh time.
+The parallel boards sample LCD_CAM I80 source data at LE. The M5GFX 0.3.0
+path recognizes the quality and text waveforms and publishes at boost
+shutdown. PaperS3 also recognizes the padded row train from
+[FastEPD's PaperS3 driver](https://github.com/bitbank2/FastEPD/blob/59cd613518d3cd42970792488cf4e220fc063683/src/FastEPD.inl).
+It decodes binary drive passes and the five coarse plus one fine pass of
+four-shade updates. An erase phase conditions the internal shade.
+The terminal discharge publishes the completed frame.
+
+Five active passes and one neutral scan can be the end of a binary update
+or the beginning of a two-neutral tail in a four-shade update. The decoder
+uses the following scan when one arrives in the same burst. A 2 ms virtual
+idle gap or rail shutdown closes a burst with a single neutral as binary.
+An interruption at that exact ambiguous boundary can therefore produce a
+binary frame. The wire sequence carries no separate update-mode marker.
+
+The final DMA row of a recognized pipelined scan can lack a final LE edge.
+The emulator accepts the row at the next SPV edge, rail shutdown or a 2 ms
+virtual dwell. This is a compatibility assumption pending a hardware trace
+of the source latch and the last optical row. The model describes digital
+display behavior. Analog pigment response and arbitrary waveform timing
+remain outside its qualification.
+
+The two SPI controllers retain their last visible frame during BUSY,
+including during partial updates. PaperColor uses a 15-second virtual
+refresh at the low end of the driver's documented range.
 
 The board exposes SD through its SPI socket for PaperDIY, PaperS3 and
 PaperColor, and through the S3 SDMMC host for PaperMono. Use `--sd-rw image.img`
