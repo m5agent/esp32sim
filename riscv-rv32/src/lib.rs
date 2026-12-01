@@ -4,7 +4,8 @@
 //! same base ISA subset with the standard CLIC CSR placement used by S31 IDF v6.1.
 //! The S31 core also has Zba/Zbb/Zbs and Zcb/Zcmp (`decode::ISA_ZB`, `decode::ISA_ZC`, in
 //! `Cpu::isa_ext`) and a subset of Espressif's PIE v2.2 SIMD extension (`decode::ISA_PIE`,
-//! `pie`); the other cores decode those encodings as illegal. The S31 and P4 cores have
+//! `pie`). Rev 0/1 P4 cores implement a subset of the legacy Xesppie encoding
+//! (`decode::ISA_XESPPIE`). The S31 and P4 cores have
 //! Espressif's hardware loops (`decode::ISA_HWLP`, `hwlp`).
 //!
 //! Machine mode only, no MMU, no D extension. The C3 and C6 have no F, and decode its encodings

@@ -1,7 +1,6 @@
-//! A subset of Xespv2p2, Espressif's PIE v2.2 SIMD extension, as on the ESP32-S31 (and the
-//! ESP32-P4: "PIE Extension support is compliant to Espressif's PIE V2.2.0 version"). Semantics
-//! cite the ESP32-P4 Technical Reference Manual (v1.x, chapter 4 "Processor Instruction
-//! Extensions (PIE)", the per-instruction section 4.7.2.n, and chapter 2.7.2 for enabling).
+//! PIE subsets for ESP32-P4 rev 0/1 (legacy Xesppie) and ESP32-S31 (Xespv2p2).
+//! Instruction semantics are from the ESP32-P4 TRM v1.0, chapter 4. Rev 1.3 TRM §1.7.2
+//! describes the shared lazy state and exception behavior.
 //!
 //! Q registers are `u128`, lane 0 in the low bits, loaded little-endian. Memory accesses are
 //! force-aligned (the low bits of the address cleared) unless CFG.mis_ld / CFG.mis_st selects the
@@ -21,9 +20,29 @@ const CFG_VXSAT_EN: u32 = 1 << 8;
 /// inexact shift).
 const RM_DYN: u32 = 7;
 
+fn map32(f: impl Fn(usize) -> i32) -> u128 {
+    (0..4).fold(0, |v, k| v | ((f(k) as u32 as u128) << (32 * k)))
+}
+
+fn lane32(v: u128, k: usize) -> i32 { (v >> (32 * k)) as i32 }
+
 fn lanes16(v: u128) -> [u32; 8] { std::array::from_fn(|k| (v >> (16 * k)) as u32 & 0xffff) }
 fn from16(l: [u32; 8]) -> u128 { l.iter().enumerate().fold(0, |v, (k, &x)| v | ((x & 0xffff) as u128) << (16 * k)) }
 fn bytes(v: u128) -> [u8; 16] { v.to_le_bytes() }
+
+/// Interleave lanes of two Q registers, or split the concatenated result into even and odd lanes.
+fn zip_pair(x: u128, y: u128, lane_bytes: usize, unzip: bool) -> (u128, u128) {
+    let mut source = [0u8; 32];
+    source[..16].copy_from_slice(&x.to_le_bytes());
+    source[16..].copy_from_slice(&y.to_le_bytes());
+    let lanes = 16 / lane_bytes;
+    let mut output = [0u8; 32];
+    for (k, lane) in output.chunks_exact_mut(lane_bytes).enumerate() {
+        let j = if unzip { (k % lanes) * 2 + k / lanes } else { k / 2 + (k % 2) * lanes };
+        lane.copy_from_slice(&source[j * lane_bytes..(j + 1) * lane_bytes]);
+    }
+    (u128::from_le_bytes(output[..16].try_into().unwrap()), u128::from_le_bytes(output[16..].try_into().unwrap()))
+}
 
 /// `p >> s` rounded per TRM Table 4.4-3 (unsigned, so UP = CEILING and DOWN = FLOOR). Returns the
 /// value and whether the shift was inexact.
@@ -113,7 +132,24 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
     let q = |n: usize| qs[n];
     let (q7, q10, q20, q26, q29, qw) = (pie_q(w, 7), pie_q(w, 10), pie_q(w, 20), pie_q(w, 26), pie_q(w, 29), pie_qw(w));
     let a = cpu.get(i.rs1);
+    macro_rules! access {
+        ($result:expr, $cause:expr, $addr:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(_) => {
+                    cpu.trap($cause, $addr, pc);
+                    return Err(Trap::Exception($cause));
+                }
+            }
+        };
+    }
     macro_rules! load { ($ad:expr) => { match load128(cpu, bus, $ad) { Ok(v) => v, Err(f) => { cpu.trap(exc::LOAD_ACCESS_FAULT, f, pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); } } }; }
+    macro_rules! store { ($ad:expr, $value:expr) => {
+        if let Err(f) = store128(cpu, bus, $ad, $value) {
+            cpu.trap(exc::STORE_ACCESS_FAULT, f, pc);
+            return Err(Trap::Exception(exc::STORE_ACCESS_FAULT));
+        }
+    }; }
     match i.op {
         // qz = qx * qy (operand order of the syntax: qz bits 9:7, qx 31:29, qy 28:26)
         EspVmulU16 => { let v = vmul_u16(cpu, q(q29), q(q26), pie_sat(i.op, w), pie_rm(i.op, w)); cpu.q[q7] = v; }
@@ -157,13 +193,12 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
             let (lo, hi) = (from16(std::array::from_fn(|k| b[k] as u32)), from16(std::array::from_fn(|k| b[8 + k] as u32)));
             cpu.q[q7] = lo; cpu.q[q20] = hi;
         }
-        // TRM 4.7.2.254 esp.vunzip.8 qx,qy: of the 32 bytes qy:qx, the even ones go to qx, the odd to qy
-        EspVunzip8 => {
-            let (x, y) = (bytes(q(q29)), bytes(q(q26)));
-            let all: Vec<u8> = x.iter().chain(y.iter()).copied().collect();
-            let (mut e, mut o) = ([0u8; 16], [0u8; 16]);
-            for k in 0..16 { e[k] = all[2 * k]; o[k] = all[2 * k + 1]; }
-            cpu.q[q29] = u128::from_le_bytes(e); cpu.q[q26] = u128::from_le_bytes(o);
+        // TRM 4.7.2.253-.254 and .257-.259: pairwise lane interleave and its inverse.
+        EspVzip8 | EspVzip16 | EspVzip32 | EspVunzip8 | EspVunzip32 => {
+            let width = match i.op { EspVzip8 | EspVunzip8 => 1, EspVzip16 => 2, _ => 4 };
+            let unzip = matches!(i.op, EspVunzip8 | EspVunzip32);
+            let (lo, hi) = zip_pair(q(q29), q(q26), width, unzip);
+            cpu.q[q29] = lo; cpu.q[q26] = hi;
         }
         // TRM 4.7.2.261 esp.vzipt.8 qx,qy,qw: the bytes interleaved x0 y0 w0 x1 y1 w1 ...; the 48
         // bytes go to qx, qy, qw in turn
@@ -192,10 +227,7 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         // TRM 4.7.2.312: qu = load128(rs1), rs1 += imm
         EspVld128Ip => { let v = load!(a); cpu.q[q10] = v; cpu.set(i.rs1, a.wrapping_add(i.imm as u32)); }
         // TRM 4.7.2.318: MEM(rs1) = qu, rs1 += imm
-        EspVst128Ip => {
-            if let Err(f) = store128(cpu, bus, a, q(q10)) { cpu.trap(exc::STORE_ACCESS_FAULT, f, pc); return Err(Trap::Exception(exc::STORE_ACCESS_FAULT)); }
-            cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
-        }
+        EspVst128Ip => { store!(a, q(q10)); cpu.set(i.rs1, a.wrapping_add(i.imm as u32)); }
         // TRM 4.7.2.285: one halfword (address force-aligned to 2, TRM 4.4.3.1) in all eight lanes,
         // rs1 += imm
         EspVldbc16Ip => {
@@ -205,6 +237,56 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
             cpu.q[q10] = from16([h as u32; 8]);
             cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
         }
+        // TRM 4.7.2.287: one force-aligned word broadcast over all four 32-bit lanes.
+        EspVldbc32Ip => {
+            let addr = a & !3;
+            let word = access!(bus.read32(addr), exc::LOAD_ACCESS_FAULT, addr) as i32;
+            cpu.q[q10] = map32(|_| word);
+            cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
+        }
+        // TRM 4.7.2.95/.182: legacy signed vector sum and difference saturate in each lane.
+        EspVaddS32 => cpu.q[q20] = map32(|k| lane32(q(q29), k).saturating_add(lane32(q(q26), k))),
+        EspVsubS32 => cpu.q[q20] = map32(|k| lane32(q(q29), k).saturating_sub(lane32(q(q26), k))),
+        // TRM 4.7.2.151: eight signed products; low four lanes to qz, high four to qv.
+        EspVmulS32S16 => {
+            let (x, y) = (lanes16(q(q29)), lanes16(q(q26)));
+            let shift = cpu.pie_sar & 63;
+            let product = |k: usize| ((x[k] as i16 as i64 * y[k] as i16 as i64) >> shift) as i32;
+            let (lo, hi) = (map32(product), map32(|k| product(k + 4)));
+            cpu.q[q7] = lo; cpu.q[q20] = hi;
+        }
+        // TRM 4.4.1.3.1: vector shifts use the low five bits of SAR.
+        EspVsrS32 => cpu.q[q10] = map32(|k| lane32(q(q26), k) >> (cpu.pie_sar & 31)),
+        // ESP-IDF v5.5.6 portasm.S saves each accumulator quarter, UA_STATE and XACC on
+        // a context switch. These are the same register halves as the TRM 4.4.1.2 diagrams.
+        EspLdQacc128Ip | EspStQacc128Ip => {
+            let index = (((w >> 29) & 3) ^ 1) as usize;
+            if i.op == EspLdQacc128Ip { cpu.pie_qacc[index] = load!(a); }
+            else { store!(a, cpu.pie_qacc[index]); }
+            cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
+        }
+        EspLdUaStateIp | EspStUaStateIp => {
+            if i.op == EspLdUaStateIp { cpu.pie_ua = load!(a); }
+            else { store!(a, cpu.pie_ua); }
+            cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
+        }
+        EspLdXaccIp | EspStUXaccIp => {
+            let lo = a & !7;
+            let hi = lo + 4;
+            if i.op == EspLdXaccIp {
+                let l = access!(bus.read32(lo), exc::LOAD_ACCESS_FAULT, lo);
+                let h = access!(bus.read32(hi), exc::LOAD_ACCESS_FAULT, hi);
+                cpu.pie_xacc = l as u64 | ((h & 0xff) as u64) << 32;
+            } else {
+                access!(bus.write32(lo, cpu.pie_xacc as u32), exc::STORE_ACCESS_FAULT, lo);
+                access!(bus.write32(hi, (cpu.pie_xacc >> 32) as u32), exc::STORE_ACCESS_FAULT, hi);
+            }
+            cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
+        }
+        EspMovxWSarBytes => cpu.pie_sar_byte = a & 0xf,
+        EspMovxRSarBytes => cpu.set(i.rd, cpu.pie_sar_byte),
+        EspMovxWFftBitWidth => cpu.pie_fft_bit_width = a & 0xf,
+        EspMovxRFftBitWidth => cpu.set(i.rd, cpu.pie_fft_bit_width),
         // TRM 4.7.2.274: qu = load128(rs1), SAR_BYTE = rs1[3:0], rs1 += imm
         EspLd128UsarIp => {
             let v = load!(a);

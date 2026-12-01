@@ -32,7 +32,7 @@ pub enum Op {
     // address (pc + offset), or esp.lp.counti's count; esp.lp.setupi's count stays in `raw`
     // (`hwlp_count_imm`). Kept contiguous and just before PIE: `is_hwlp` compares discriminants.
     EspLpSetup, EspLpSetupi, EspLpStarti, EspLpEndi, EspLpCount, EspLpCounti,
-    // Xespv2p2 (Espressif PIE v2.2), when the core has `ISA_PIE`; a subset. The Q-register fields
+    // Xespv2p2 (PIE v2.2) and legacy Xesppie, selected by the core ISA flag. The Q fields
     // stay in `raw` (`pie_q`, `pie_qw`); `rs1`/`rd` hold the general register (x8-x15, x24-x31),
     // `imm` the byte offset of an `.ip` form or movi's lane. Kept contiguous: `is_pie` compares
     // discriminants.
@@ -40,6 +40,10 @@ pub enum Op {
     EspVcmpEqU16, EspAndq, EspOrq, EspXorq, EspZeroQ, EspVextU8, EspVunzip8, EspVzipt8, EspVunzipt8,
     EspSrcQ, EspVld128Ip, EspVst128Ip, EspVldbc16Ip, EspLd128UsarIp,
     EspMovxWSar, EspMovxRSar, EspMovxWCfg, EspMovxRCfg, EspMovi32A,
+    EspVldbc32Ip, EspVaddS32, EspVsubS32, EspVsrS32, EspVmulS32S16,
+    EspVzip8, EspVzip16, EspVzip32, EspVunzip32,
+    EspLdQacc128Ip, EspStQacc128Ip, EspLdUaStateIp, EspStUaStateIp, EspLdXaccIp, EspStUXaccIp,
+    EspMovxWSarBytes, EspMovxRSarBytes, EspMovxWFftBitWidth, EspMovxRFftBitWidth,
     // RV32F; `imm` carries the rm field (funct3) of the computational ones, rs3 stays in `raw`.
     // Kept last: `is_f` compares discriminants.
     Flw, Fsw,
@@ -54,7 +58,7 @@ impl Op {
     /// An F instruction, which a core reaches only when its `misa` has F.
     #[inline(always)]
     pub fn is_f(self) -> bool { (self as u8) >= (Op::Flw as u8) }
-    /// A PIE (Xespv2p2) instruction, which a core reaches only with `ISA_PIE`.
+    /// A PIE (Xespv2p2) instruction, which a core reaches only with `ISA_PIE` or `ISA_XESPPIE`.
     #[inline(always)]
     pub fn is_pie(self) -> bool { (Op::EspVmulU16 as u8..Op::Flw as u8).contains(&(self as u8)) }
     /// A hardware-loop (Xesploop) instruction, which a core reaches only with `ISA_HWLP`.
@@ -106,6 +110,8 @@ const ILL2: Insn = Insn { op: Op::Illegal, rd: 0, rs1: 0, rs2: 0, imm: 0, len: 2
 #[inline(always)]
 fn sext(v: u32, bits: u32) -> i32 { ((v << (32 - bits)) as i32) >> (32 - bits) }
 
+/// Legacy ESP32-P4 PIE encoding, selected by the toolchain extension `_xesppie` on rev 0/1.
+pub const ISA_XESPPIE: u32 = 1 << 25;
 /// Not `misa` bits (26-29 are reserved zero there): extensions `misa` cannot report, OR-ed into
 /// the ISA word `decode_for` takes (`Cpu::isa`). Zba+Zbb+Zbs, and Zcb+Zcmp (the ESP32-S31).
 pub const ISA_ZB: u32 = 1 << 26;
@@ -122,7 +128,7 @@ const MISA_M: u32 = 1 << 12;
 /// little-endian; only the first two are read for a compressed instruction.
 pub fn decode(pc: u32, bytes: [u8; 4]) -> Insn { decode_for(0, pc, bytes) }
 
-/// Decode for a core whose ISA word is `isa` (`misa`, plus `ISA_ZB`/`ISA_ZC`): the F encodings,
+/// Decode for a core whose ISA word is `isa` (`misa` plus unreported extension flags): the F encodings,
 /// compressed ones included, decode only when it has F and are illegal otherwise, so a core
 /// without F decodes exactly as `decode`; likewise Zb* and Zc*. Those are reached only from
 /// encodings that are otherwise illegal, so a core without them pays nothing.
@@ -131,13 +137,14 @@ pub fn decode_for(isa: u32, pc: u32, bytes: [u8; 4]) -> Insn {
     let raw = u32::from_le_bytes(bytes);
     let f = isa & crate::state::MISA_F != 0;
     if raw & 3 != 3 { return decode_compressed(pc, raw & 0xffff, f, isa); }
-    decode32(pc, raw, f, isa & ISA_ZB != 0, isa & ISA_PIE != 0, isa & ISA_HWLP != 0)
+    decode32(pc, raw, f, isa)
 }
 
 // Both decoders inline into `decode_for`, so the step decodes without a call and an Insn
 // returned through memory.
 #[inline(always)]
-fn decode32(pc: u32, w: u32, f: bool, zb: bool, pie: bool, hwlp: bool) -> Insn {
+fn decode32(pc: u32, w: u32, f: bool, isa: u32) -> Insn {
+    let zb = isa & ISA_ZB != 0;
     let (rd, rs1, rs2) = (((w >> 7) & 0x1f) as u8, ((w >> 15) & 0x1f) as u8, ((w >> 20) & 0x1f) as u8);
     let f3 = (w >> 12) & 7;
     let f7 = w >> 25;
@@ -212,8 +219,9 @@ fn decode32(pc: u32, w: u32, f: bool, zb: bool, pie: bool, hwlp: bool) -> Insn {
             _ => mk(Op::Illegal, 0),
         },
         0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 if f => decode_f(w),
-        0x1b | 0x1f | 0x5f if pie => decode_pie(w),
-        0x2b if hwlp => decode_hwlp(pc, w),
+        0x1b | 0x1f | 0x5f if isa & ISA_PIE != 0 => decode_pie(w),
+        0x3b | 0x5b | 0x5f if isa & ISA_XESPPIE != 0 => decode_xesppie(w),
+        0x2b if isa & ISA_HWLP != 0 => decode_hwlp(pc, w),
         _ => mk(Op::Illegal, 0),
     }
 }
@@ -288,6 +296,79 @@ pub const PIE_FORMS: &[(u32, u32, Op)] = &[
     (0xffff_f87f, 0x8080_201b, Op::EspMovxRCfg),
     (0xe3bb_f87f, 0x00a0_201b, Op::EspMovi32A),
 ];
+
+/// Legacy _xesppie encodings, checked with Espressif as/objdump 14.2.0_20260121.
+/// The Q and integer register fields used here are shared with the PIE v2.2 forms of the
+/// same operations, but opcodes and immediate layouts differ.
+const XESPPIE_FORMS: &[(u32, u32, Op)] = &[
+    (0x8f08_61ff, 0x0200_203b, Op::EspVld128Ip),
+    (0x8f08_61ff, 0x8200_203b, Op::EspVst128Ip),
+    (0x8f08_61ff, 0x8600_203b, Op::EspVldbc16Ip),
+    (0x1f08_61ff, 0x0800_203b, Op::EspLd128UsarIp),
+    (0x1f08_61ff, 0x0e00_203b, Op::EspVldbc32Ip),
+    (0xe0f7_fc7f, 0x8024_005b, Op::EspSrcQ),
+    (0xffff_fc7f, 0x0040_005b, Op::EspZeroQ),
+    (0x038f_ffff, 0x0284_055f, Op::EspVaddS32),
+    (0x038f_ffff, 0x0284_05df, Op::EspVsubS32),
+    (0xe3ff_e3ff, 0x8004_035b, Op::EspVsrS32),
+    (0x038f_fc7f, 0x0287_045f, Op::EspVmulS32S16),
+    (0x03ff_ffff, 0x0280_005f, Op::EspVzip8),
+    (0x03ff_ffff, 0x0282_005f, Op::EspVzip16),
+    (0x03ff_ffff, 0x0280_805f, Op::EspVzip32),
+    (0x03ff_ffff, 0x0284_005f, Op::EspVunzip8),
+    (0x03ff_ffff, 0x0284_805f, Op::EspVunzip32),
+    (0x03ff_fc7f, 0x0004_205f, Op::EspAndq),
+    (0x03ff_fc7f, 0x0000_205f, Op::EspOrq),
+    (0xfff8_7fff, 0x90b0_005f, Op::EspMovxWSar),
+    (0xffff_f87f, 0x80b0_005f, Op::EspMovxRSar),
+    (0xfff8_7fff, 0x98b0_005f, Op::EspMovxWSarBytes),
+    (0xffff_f87f, 0x88b0_005f, Op::EspMovxRSarBytes),
+    (0xfff8_7fff, 0x94d0_005f, Op::EspMovxWFftBitWidth),
+    (0xffff_f87f, 0x84d0_005f, Op::EspMovxRFftBitWidth),
+    (0x9f08_61ff, 0x0000_403b, Op::EspLdQacc128Ip),
+    (0x9f08_61ff, 0x8000_403b, Op::EspStQacc128Ip),
+    (0xbf08_63ff, 0x2000_413b, Op::EspLdUaStateIp),
+    (0xbf08_63ff, 0xa000_413b, Op::EspStUaStateIp),
+    (0x7f08_63ff, 0x2000_433b, Op::EspLdXaccIp),
+    (0xbf08_63ff, 0x2000_41bb, Op::EspStUXaccIp),
+];
+
+#[inline(never)]
+fn decode_xesppie(w: u32) -> Insn {
+    use Op::*;
+    let Some(&(_, _, op)) = XESPPIE_FORMS.iter().find(|&&(mask, bits, _)| w & mask == bits) else {
+        return Insn::new(Illegal, ((w >> 7) & 0x1f) as u8, ((w >> 15) & 0x1f) as u8, ((w >> 20) & 0x1f) as u8, 0, 4, w);
+    };
+    let (mut rd, mut rs1, mut imm) = (0, 0, 0);
+    let bit9 = (w >> 9) & 1;
+    let bits23_20 = (w >> 20) & 0xf;
+    match op {
+        EspVld128Ip | EspVst128Ip | EspVldbc16Ip => {
+            rs1 = pie_x(w, 15);
+            let offset = ((w >> 28) & 7) << 5 | bits23_20 << 1 | bit9;
+            imm = sext(offset, 8) * if op == EspVldbc16Ip { 2 } else { 16 };
+        }
+        EspLd128UsarIp | EspVldbc32Ip => {
+            rs1 = pie_x(w, 15);
+            let offset = (w >> 29) << 5 | bits23_20 << 1 | bit9;
+            imm = sext(offset, 8) * if op == EspVldbc32Ip { 4 } else { 16 };
+        }
+        EspLdQacc128Ip | EspStQacc128Ip => {
+            rs1 = pie_x(w, 15);
+            imm = sext(bits23_20 << 4 | ((w >> 9) & 0xf), 8) * 16;
+        }
+        EspLdUaStateIp | EspStUaStateIp | EspLdXaccIp | EspStUXaccIp => {
+            rs1 = pie_x(w, 15);
+            let top = if op == EspLdXaccIp { w >> 31 } else { (w >> 30) & 1 };
+            let offset = top << 7 | bits23_20 << 3 | ((w >> 10) & 7);
+            imm = sext(offset, 8) * if matches!(op, EspLdXaccIp | EspStUXaccIp) { 8 } else { 16 };
+        }
+        EspMovxWSar | EspMovxWSarBytes | EspMovxWFftBitWidth => rs1 = pie_x(w, 15),
+        EspMovxRSar | EspMovxRSarBytes | EspMovxRFftBitWidth => rd = pie_x(w, 7),
+        _ => {}
+    }
+    Insn::new(op, rd, rs1, 0, imm, 4, w)
+}
 
 /// A PIE general-register field: 4 bits naming x8-x15 or x24-x31 (TRM 4.4.1.1.1; the encoding
 /// figures split it as rs1[4] and rs1[2:0], rs1[3] being always 1).
@@ -596,7 +677,7 @@ mod tests {
         for _ in 0..200_000 {
             seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
             let w = seed | 3;
-            let (plain, with_f) = (decode32(0x4000_0000, w, false, false, false, false), decode32(0x4000_0000, w, true, false, false, false));
+            let (plain, with_f) = (decode32(0x4000_0000, w, false, 0), decode32(0x4000_0000, w, true, 0));
             if matches!(w & 0x7f, 0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53) {
                 assert_eq!(plain.op, Op::Illegal, "{w:08x}");
                 assert!(with_f.op == Op::Illegal || with_f.op.is_f(), "{w:08x}");
@@ -625,11 +706,13 @@ mod tests {
     /// only the three opcodes that were illegal.
     #[test]
     fn pie_forms_are_disjoint() {
-        for (k, &(m1, v1, o1)) in PIE_FORMS.iter().enumerate() {
-            assert_eq!(v1 & !m1, 0, "{o1:?}");
-            assert!(matches!(v1 & 0x7f, 0x1b | 0x1f | 0x5f), "{o1:?}");
-            assert!(o1.is_pie(), "{o1:?}");
-            for &(m2, v2, o2) in &PIE_FORMS[k + 1..] { assert_ne!(v1 & m2 & m1, v2 & m1 & m2, "{o1:?} overlaps {o2:?}"); }
+        for (forms, opcodes) in [(PIE_FORMS, [0x1b, 0x1f, 0x5f]), (XESPPIE_FORMS, [0x3b, 0x5b, 0x5f])] {
+            for (k, &(m1, v1, o1)) in forms.iter().enumerate() {
+                assert_eq!(v1 & !m1, 0, "{o1:?}");
+                assert!(opcodes.contains(&(v1 & 0x7f)), "{o1:?}");
+                assert!(o1.is_pie(), "{o1:?}");
+                for &(m2, v2, o2) in &forms[k + 1..] { assert_ne!(v1 & m2 & m1, v2 & m1 & m2, "{o1:?} overlaps {o2:?}"); }
+            }
         }
     }
 
@@ -651,7 +734,7 @@ mod tests {
         for _ in 0..200_000 {
             seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
             let w = seed | 3;
-            let (plain, lp) = (decode32(0, w, true, true, true, false), decode32(0, w, true, true, true, true));
+            let (plain, lp) = (decode32(0, w, true, ISA_ZB | ISA_PIE), decode32(0, w, true, ISA_ZB | ISA_PIE | ISA_HWLP));
             if w & 0x7f == 0x2b { assert_eq!(plain.op, Op::Illegal, "{w:08x}"); assert!(lp.op == Op::Illegal || lp.op.is_hwlp(), "{w:08x}"); }
             else { assert_eq!(plain, lp, "{w:08x}"); }
         }
@@ -660,9 +743,9 @@ mod tests {
     /// The firmware's loop: esp.lp.setup 0,t6,76 at 0x5029af2a ends at 0x5029af76.
     #[test]
     fn hwlp_setup_decodes_its_end_address() {
-        let i = decode32(0x5029_af2a, 0x026f_c02b, true, true, true, true);
+        let i = decode32(0x5029_af2a, 0x026f_c02b, true, ISA_ZB | ISA_PIE | ISA_HWLP);
         assert_eq!((i.op, i.rd, i.rs1, i.imm as u32), (Op::EspLpSetup, 0, 31, 0x5029_af76));
-        let i = decode32(0x1000, 0x000f_df2b | 1 << 7, true, true, true, true);
+        let i = decode32(0x1000, 0x000f_df2b | 1 << 7, true, ISA_ZB | ISA_PIE | ISA_HWLP);
         assert_eq!((i.op, i.rd, i.imm as u32, hwlp_count_imm(i.raw)), (Op::EspLpSetupi, 1, 0x1000 + 1022, 0));
     }
 
@@ -673,7 +756,7 @@ mod tests {
         for _ in 0..200_000 {
             seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
             let w = seed | 3;
-            let (plain, pie) = (decode32(0, w, true, true, false, false), decode32(0, w, true, true, true, false));
+            let (plain, pie) = (decode32(0, w, true, ISA_ZB), decode32(0, w, true, ISA_ZB | ISA_PIE));
             if matches!(w & 0x7f, 0x1b | 0x1f | 0x5f) { assert_eq!(plain.op, Op::Illegal, "{w:08x}"); assert!(pie.op == Op::Illegal || pie.op.is_pie(), "{w:08x}"); }
             else { assert_eq!(plain, pie, "{w:08x}"); }
         }

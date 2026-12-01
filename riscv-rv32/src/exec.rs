@@ -274,7 +274,11 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
         EspVmulU16 | EspVmulU16LdIncp | EspVaddU16 | EspVaddU16LdIncp | EspVsubU16 | EspVsubU8 | EspVminU16
         | EspVcmpEqU16 | EspAndq | EspOrq | EspXorq | EspZeroQ | EspVextU8 | EspVunzip8 | EspVzipt8 | EspVunzipt8
         | EspSrcQ | EspVld128Ip | EspVst128Ip | EspVldbc16Ip | EspLd128UsarIp
-        | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A => return crate::pie::exec(cpu, bus, i, pc),
+        | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A
+        | EspVldbc32Ip | EspVaddS32 | EspVsubS32 | EspVsrS32 | EspVmulS32S16
+        | EspVzip8 | EspVzip16 | EspVzip32 | EspVunzip32
+        | EspLdQacc128Ip | EspStQacc128Ip | EspLdUaStateIp | EspStUaStateIp | EspLdXaccIp | EspStUXaccIp
+        | EspMovxWSarBytes | EspMovxRSarBytes | EspMovxWFftBitWidth | EspMovxRFftBitWidth => return crate::pie::exec(cpu, bus, i, pc),
         EspLpSetup | EspLpSetupi | EspLpStarti | EspLpEndi | EspLpCount | EspLpCounti => return crate::hwlp::exec(cpu, i, pc),
 
         Ecall => { cpu.trap(exc::ECALL_M, 0, pc); return Err(Trap::Exception(exc::ECALL_M)); }

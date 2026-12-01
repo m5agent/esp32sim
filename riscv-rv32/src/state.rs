@@ -172,13 +172,18 @@ pub struct Cpu {
     pub boundary_bloom: u64,
     /// CSRs we do not model: read back what was written, like the SoC's unknown registers
     pub csr_other: HashMap<u32, u32>,
-    /// PIE (Xespv2p2, `decode::ISA_PIE`) state: the eight 128-bit Q registers, lane 0 in the low
+    /// PIE (Xespv2p2 or Xesppie) state: the eight 128-bit Q registers, lane 0 in the low
     /// bits; SAR (6 bits), SAR_BYTE (4 bits), CFG (ESP32-P4 TRM 4.4.1) and mext_pie_status.STATE.
     pub q: [u128; 8],
     pub pie_sar: u32,
     pub pie_sar_byte: u32,
     pub pie_cfg: u32,
     pub pie_state: u32,
+    /// Xesppie context image: low then high half of QACC_L, then of QACC_H.
+    pub pie_qacc: [u128; 4],
+    pub pie_ua: u128,
+    pub pie_xacc: u64,
+    pub pie_fft_bit_width: u32,
     /// Hardware-loop (Xesploop, `decode::ISA_HWLP`) state, ESP32-P4 TRM 2.7.1: per loop (0, 1)
     /// the start and end (the last instruction's address) and the 24-bit count; and
     /// mhwloop_state_reg's STATE (bits 1:0) and URW (bit 2).
@@ -203,6 +208,7 @@ impl Cpu {
             insn_count: 0, retired_count: 0, cycle_count: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
             has_ext_ill: false, f: [0; 32], fcsr: 0, ext_ill: 0, ext_ill_all_fp: false, user_counters: false, clic: false, clic_std: false, mintthresh: 0, mtvt: 0, hartid: 0, mil: 0, clint_levels: Vec::new(), reservation: None, boundary_bloom: 0, csr_other: HashMap::new(),
             q: [0; 8], pie_sar: 0, pie_sar_byte: 0, pie_cfg: 0, pie_state: 0,
+            pie_qacc: [0; 4], pie_ua: 0, pie_xacc: 0, pie_fft_bit_width: 0,
             hwlp_start: [0; 2], hwlp_end: [0; 2], hwlp_count: [0; 2], hwlp_state: 0, blocks: crate::block::Blocks::default(),
         }
     }
@@ -210,13 +216,13 @@ impl Cpu {
     /// An ESP32-P4 HP core: RV32IMAFC with EXT_ILL and the Zicntr counters, which IDF reads the
     /// cycle count from (`rdcycle`, ESP-IDF v5.5.3 riscv/include/riscv/rv_utils.h:106-108). Its
     /// hardware loops (Xesploop, `decode::ISA_HWLP`; ESP32-P4 TRM v1.x 2.7.1, which IDF uses
-    /// with SOC_CPU_HAS_HWLOOP) are modelled; PIE (Xesppie) is not and decodes as illegal. FS is
+    /// with SOC_CPU_HAS_HWLOOP) and a subset of legacy Xesppie are modelled. FS is
     /// Off at reset, as on any core with F.
-    pub fn new_esp32p4() -> Self { let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC; c.isa_ext = crate::decode::ISA_HWLP; c.has_ext_ill = true; c.user_counters = true; c.clic = true; c }
+    pub fn new_esp32p4() -> Self { let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC; c.isa_ext = crate::decode::ISA_HWLP | crate::decode::ISA_XESPPIE; c.has_ext_ill = true; c.user_counters = true; c.clic = true; c }
     /// An ESP32-P4 rev >= 3 HP core: the same, with the specification's CLIC CSRs and EXT_ILL
     /// flagging every FP instruction ("The FPU_EXT_ILL bug was fixed on revision 3.0 and higher",
     /// ESP-IDF v5.5.4 riscv/vectors.S:279).
-    pub fn new_esp32p4_rev3() -> Self { let mut c = Cpu::new_esp32p4(); c.clic_std = true; c.ext_ill_all_fp = true; c }
+    pub fn new_esp32p4_rev3() -> Self { let mut c = Cpu::new_esp32p4(); c.isa_ext &= !crate::decode::ISA_XESPPIE; c.clic_std = true; c.ext_ill_all_fp = true; c }
     /// S31's RV32IMAFC subset and standard CLIC CSRs (IDF v6.1 soc_caps.h, interrupt_reg.h).
     /// A subset of PIE (Xespv2p2, `decode::ISA_PIE`) and the hardware loops (Xesploop,
     /// `decode::ISA_HWLP`) are modelled. The SoC
@@ -253,7 +259,7 @@ impl Cpu {
     #[inline(always)]
     pub fn has_f(&self) -> bool { self.misa & MISA_F != 0 }
     #[inline(always)]
-    pub fn has_pie(&self) -> bool { self.isa_ext & crate::decode::ISA_PIE != 0 }
+    pub fn has_pie(&self) -> bool { self.isa_ext & (crate::decode::ISA_PIE | crate::decode::ISA_XESPPIE) != 0 }
     #[inline(always)]
     pub fn has_hwlp(&self) -> bool { self.isa_ext & crate::decode::ISA_HWLP != 0 }
     /// Set mext_pie_status.STATE and mirror it in mstatus.XS (ESP32-P4 TRM, Register 2.65).

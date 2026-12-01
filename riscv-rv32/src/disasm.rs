@@ -95,6 +95,35 @@ fn format_pie(i: &Insn) -> String {
         EspMovxWCfg => format!("esp.movx.w.cfg\t{}", rs1),
         EspMovxRCfg => format!("esp.movx.r.cfg\t{}", rd),
         EspMovi32A => format!("esp.movi.32.a\t{},{},{}", q(26), rd, i.imm),
+        EspVldbc32Ip => format!("esp.vldbc.32.ip\t{},{},{}", q(10), rs1, i.imm),
+        EspVaddS32 | EspVsubS32 => {
+            let n = if i.op == EspVaddS32 { "esp.vadd.s32" } else { "esp.vsub.s32" };
+            format!("{}\t{},{},{}", n, q(20), q(29), q(26))
+        }
+        EspVmulS32S16 => format!("esp.vmul.s32.s16xs16\t{},{},{},{}", q(7), q(20), q(29), q(26)),
+        EspVzip8 | EspVzip16 | EspVzip32 | EspVunzip32 => {
+            let n = match i.op {
+                EspVzip8 => "esp.vzip.8",
+                EspVzip16 => "esp.vzip.16",
+                EspVzip32 => "esp.vzip.32",
+                _ => "esp.vunzip.32",
+            };
+            format!("{}\t{},{}", n, q(29), q(26))
+        }
+        EspVsrS32 => format!("esp.vsr.s32\t{},{}", q(10), q(26)),
+        EspLdQacc128Ip | EspStQacc128Ip => {
+            let dir = if i.op == EspLdQacc128Ip { "ld" } else { "st" };
+            let half = ["l.h", "l.l", "h.h", "h.l"][((w >> 29) & 3) as usize];
+            format!("esp.{}.qacc.{}.128.ip\t{},{}", dir, half, rs1, i.imm)
+        }
+        EspLdUaStateIp => format!("esp.ld.ua.state.ip\t{},{}", rs1, i.imm),
+        EspStUaStateIp => format!("esp.st.ua.state.ip\t{},{}", rs1, i.imm),
+        EspLdXaccIp => format!("esp.ld.xacc.ip\t{},{}", rs1, i.imm),
+        EspStUXaccIp => format!("esp.st.u.xacc.ip\t{},{}", rs1, i.imm),
+        EspMovxWSarBytes => format!("esp.movx.w.sar.bytes\t{}", rs1),
+        EspMovxRSarBytes => format!("esp.movx.r.sar.bytes\t{}", rd),
+        EspMovxWFftBitWidth => format!("esp.movx.w.fft.bit.width\t{}", rs1),
+        EspMovxRFftBitWidth => format!("esp.movx.r.fft.bit.width\t{}", rd),
         _ => unreachable!(),
     }
 }
@@ -127,7 +156,11 @@ pub fn format_for(misa: u32, i: &Insn) -> String {
         EspVmulU16 | EspVmulU16LdIncp | EspVaddU16 | EspVaddU16LdIncp | EspVsubU16 | EspVsubU8 | EspVminU16
         | EspVcmpEqU16 | EspAndq | EspOrq | EspXorq | EspZeroQ | EspVextU8 | EspVunzip8 | EspVzipt8 | EspVunzipt8
         | EspSrcQ | EspVld128Ip | EspVst128Ip | EspVldbc16Ip | EspLd128UsarIp
-        | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A => format_pie(i),
+        | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A
+        | EspVldbc32Ip | EspVaddS32 | EspVsubS32 | EspVsrS32 | EspVmulS32S16
+        | EspVzip8 | EspVzip16 | EspVzip32 | EspVunzip32
+        | EspLdQacc128Ip | EspStQacc128Ip | EspLdUaStateIp | EspStUaStateIp | EspLdXaccIp | EspStUXaccIp
+        | EspMovxWSarBytes | EspMovxRSarBytes | EspMovxWFftBitWidth | EspMovxRFftBitWidth => format_pie(i),
         EspLpSetup | EspLpSetupi | EspLpStarti | EspLpEndi | EspLpCount | EspLpCounti => format_hwlp(i),
         Illegal => m("unimp"),
         Lui => format!("lui\t{},{:#x}", rd, (i.imm as u32) >> 12),

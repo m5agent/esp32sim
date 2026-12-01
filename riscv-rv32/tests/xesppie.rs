@@ -1,0 +1,178 @@
+//! Legacy ESP32-P4 Xesppie tests. The encodings were assembled with Espressif's
+//! esp-14.2.0_20260121 binutils, -march=rv32imafc_zicsr_zifencei_xesppie.
+use riscv_rv32::state::{csr, exc, ext_ill, mstatus};
+use riscv_rv32::{decode_for, disasm, step, Cpu, FlatRam, Trap};
+
+const BASE: u32 = 0x4000_0000;
+const OVERPASS_BROADCAST: u32 = 0x0e02_a03b;
+const OVERPASS_STORE: u32 = 0x8201_223b;
+
+fn machine(words: &[u32]) -> (Cpu, FlatRam) {
+    let mut cpu = Cpu::new_esp32p4();
+    cpu.pc = BASE;
+    let mut ram = FlatRam::new(BASE, 0x300);
+    for (chunk, word) in ram.mem.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    (cpu, ram)
+}
+
+fn lanes(values: [i32; 4]) -> u128 {
+    values.into_iter().enumerate().fold(0, |packed, (k, word)| packed | ((word as u32 as u128) << (32 * k)))
+}
+
+#[test]
+fn legacy_encodings_are_revision_specific() {
+    let p4 = Cpu::new_esp32p4();
+    let cases = [
+        (OVERPASS_BROADCAST, "esp.vldbc.32.ip\tq0,a3,0"),
+        (OVERPASS_STORE, "esp.vst.128.ip\tq0,a0,16"),
+        (0x8e07_bc3b, "esp.vldbc.32.ip\tq7,t6,-512"),
+        (0xb6f0_323b, "esp.vldbc.16.ip\tq4,s0,254"),
+        (0xc207_ac3b, "esp.vst.128.ip\tq3,t6,-2048"),
+        (0x0801_a63b, "esp.ld.128.usar.ip\tq1,a1,16"),
+        (0x2001_c5bb, "esp.st.u.xacc.ip\ta1,8"),
+    ];
+    for (word, text) in cases {
+        let bytes = word.to_le_bytes();
+        assert_eq!(disasm::format(&decode_for(p4.isa(), BASE, bytes)), text);
+        for cpu in [Cpu::new(), Cpu::new_esp32p4_rev3(), Cpu::new_esp32s31()] {
+            assert!(decode_for(cpu.isa(), BASE, bytes).is_illegal());
+        }
+    }
+    for word in [0x0311_809f_u32, 0x0e02_a0bb, 0x0000_003b] {
+        assert!(decode_for(p4.isa(), BASE, word.to_le_bytes()).is_illegal());
+    }
+}
+
+#[test]
+fn overpass_broadcast_and_store_use_lazy_state_and_the_bus() {
+    let (mut cpu, mut ram) = machine(&[OVERPASS_BROADCAST, OVERPASS_STORE]);
+    cpu.x[13] = BASE + 0x83;
+    cpu.x[10] = BASE + 0xb3;
+    cpu.q[0] = 1;
+    let value = 0xad2b_0393_u32;
+    ram.mem[0x80..0x84].copy_from_slice(&value.to_le_bytes());
+    ram.mem[0xa0..0xd0].fill(0x55);
+    assert_eq!(step(&mut cpu, &mut ram), Err(Trap::Exception(exc::ILLEGAL_INSN)));
+    assert_eq!((cpu.mepc, cpu.mtval, cpu.read_csr(csr::EXT_ILL)), (BASE, OVERPASS_BROADCAST, ext_ill::PIE));
+    assert_eq!(cpu.q[0], 1);
+    cpu.write_csr(csr::MEXT_PIE_STATUS, 1);
+    cpu.pc = cpu.mepc;
+    step(&mut cpu, &mut ram).unwrap();
+    step(&mut cpu, &mut ram).unwrap();
+    assert_eq!(cpu.q[0], lanes([value as i32; 4]));
+    assert_eq!((cpu.x[13], cpu.x[10]), (BASE + 0x83, BASE + 0xc3));
+    assert_eq!(ram.mem[0xb0..0xc0], value.to_le_bytes().repeat(4));
+    assert_eq!(ram.mem[0xa0..0xb0], [0x55; 16]);
+    assert_eq!(ram.mem[0xc0..0xd0], [0x55; 16]);
+    assert_eq!(cpu.read_csr(csr::MEXT_PIE_STATUS), 3);
+    assert_eq!(cpu.read_csr(csr::MSTATUS) & (mstatus::XS | mstatus::SD), mstatus::XS | mstatus::SD);
+}
+
+#[test]
+fn unaligned_load_splices_neighboring_aligned_blocks() {
+    let (mut cpu, mut ram) = machine(&[0x0801_a63b, 0x0201_a83b, 0x8924_01db, 0x0040_01db]);
+    cpu.set_pie_state(1);
+    cpu.x[11] = BASE + 0x85;
+    for (k, value) in ram.mem[0x80..0xa0].iter_mut().enumerate() { *value = k as u8; }
+    for _ in 0..3 { step(&mut cpu, &mut ram).unwrap(); }
+    assert_eq!(cpu.pie_sar_byte, 5);
+    assert_eq!(cpu.x[11], BASE + 0x95);
+    assert_eq!(cpu.q[3].to_le_bytes(), std::array::from_fn(|k| (5 + k) as u8));
+    step(&mut cpu, &mut ram).unwrap();
+    assert_eq!(cpu.q[3], 0);
+}
+
+#[test]
+fn arithmetic_saturates_and_sar_shifts_signed_lanes() {
+    let (mut cpu, mut ram) = machine(&[
+        0x2ab4_055f, 0x2ac4_05df, 0x90b3_005f, 0x9004_175b, 0x2804_235f, 0x2800_23df,
+    ]);
+    cpu.set_pie_state(1);
+    cpu.q[1] = lanes([i32::MAX, i32::MIN, 4, -5]);
+    cpu.q[2] = lanes([7, -1, 7, -10]);
+    cpu.x[14] = 0x22;
+    for _ in 0..6 { step(&mut cpu, &mut ram).unwrap(); }
+    assert_eq!(cpu.q[3], lanes([i32::MAX, i32::MIN, 11, -15]));
+    assert_eq!(cpu.q[4], lanes([i32::MAX - 7, i32::MIN + 1, -3, 5]));
+    assert_eq!(cpu.q[5], lanes([(i32::MAX - 7) >> 2, (i32::MIN + 1) >> 2, -1, 1]));
+    assert_eq!(cpu.q[6], cpu.q[1] & cpu.q[2]);
+    assert_eq!(cpu.q[7], cpu.q[1] | cpu.q[2]);
+}
+
+#[test]
+fn idf_context_registers_round_trip_through_ram() {
+    let (mut cpu, mut ram) = machine(&[
+        0x2001_423b, 0x0001_423b, 0x6001_423b, 0x4001_423b, 0x2001_453b, 0x2001_473b,
+        0xa001_c23b, 0x8001_c23b, 0xe001_c23b, 0xc001_c23b, 0xa001_c53b, 0x2001_c5bb,
+        0x90b3_005f, 0x98b3_005f, 0x94d3_805f, 0x80b0_00df, 0x88b0_065f, 0x84d0_06df,
+    ]);
+    cpu.set_pie_state(1);
+    cpu.x[10] = BASE + 0x100;
+    cpu.x[11] = BASE + 0x200;
+    cpu.x[14] = 0x75;
+    cpu.x[15] = 0x9b;
+    let data: Vec<u8> = (0..88).map(|x| 0x80 + x).collect();
+    ram.mem[0x100..0x158].copy_from_slice(&data);
+    for _ in 0..18 { step(&mut cpu, &mut ram).unwrap(); }
+    for (slice, value) in data[..64].as_chunks::<16>().0.iter().zip(cpu.pie_qacc) {
+        assert_eq!(value.to_le_bytes(), *slice);
+    }
+    assert_eq!(cpu.pie_ua.to_le_bytes(), data[64..80]);
+    assert_eq!(ram.mem[0x200..0x255], data[..85]);
+    assert_eq!(ram.mem[0x255..0x258], [0; 3]);
+    assert_eq!((cpu.x[10], cpu.x[11]), (BASE + 0x158, BASE + 0x258));
+    assert_eq!((cpu.x[9], cpu.x[28], cpu.x[29]), (0x35, 5, 11));
+}
+
+#[test]
+fn failed_broadcast_does_not_write_back_registers() {
+    let (mut cpu, mut ram) = machine(&[0x8e07_bc3b]);
+    cpu.set_pie_state(1);
+    cpu.x[31] = BASE + 0x303;
+    cpu.q[7] = 7;
+    assert_eq!(step(&mut cpu, &mut ram), Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)));
+    assert_eq!((cpu.mtval, cpu.x[31], cpu.q[7]), (BASE + 0x300, BASE + 0x303, 7));
+    assert_eq!(cpu.pie_state, 1);
+}
+
+#[test]
+fn signed_multiply_snapshots_inputs_before_writing_both_halves() {
+    let (mut cpu, mut ram) = machine(&[0x2aa7_04df]); // q1,q2,q1,q2
+    let pack16 = |words: [i16; 8]| {
+        words.into_iter().enumerate().fold(0, |v, (k, word)| v | ((word as u16 as u128) << (16 * k)))
+    };
+    cpu.set_pie_state(1);
+    cpu.q[1] = pack16([-3, -8, 12, 4, -32768, 32767, -7, 8]);
+    cpu.q[2] = pack16([5, -7, -1, 12, -32768, 2, 10, 9]);
+    cpu.pie_sar = 1;
+    step(&mut cpu, &mut ram).unwrap();
+    assert_eq!(cpu.q[1], lanes([-8, 28, -6, 24]));
+    assert_eq!(cpu.q[2], lanes([536870912, 32767, -35, 36]));
+}
+
+#[test]
+fn zip_interleaves_lanes_and_unzip_separates_them() {
+    let x: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let y: [u8; 16] = std::array::from_fn(|i| (i + 0x80) as u8);
+    for (zip, unzip, bytes) in [
+        (0x0680_005f, Some(0x0684_005f), 1),
+        (0x0682_005f, None, 2),
+        (0x0680_805f, Some(0x0684_805f), 4),
+    ] {
+        let (mut cpu, mut ram) = machine(&[zip, unzip.unwrap_or_default()]);
+        cpu.set_pie_state(1);
+        cpu.q[0] = u128::from_le_bytes(x);
+        cpu.q[1] = u128::from_le_bytes(y);
+        step(&mut cpu, &mut ram).unwrap();
+        let expected: Vec<u8> = x.chunks_exact(bytes).zip(y.chunks_exact(bytes))
+            .flat_map(|(x, y)| x.iter().chain(y)).copied().collect();
+        assert_eq!(cpu.q[0].to_le_bytes(), expected[..16]);
+        assert_eq!(cpu.q[1].to_le_bytes(), expected[16..]);
+        if unzip.is_some() {
+            step(&mut cpu, &mut ram).unwrap();
+            assert_eq!((cpu.q[0].to_le_bytes(), cpu.q[1].to_le_bytes()), (x, y));
+        }
+    }
+}
