@@ -622,3 +622,12 @@ and discards that tag's memory when the session ends.
 `unit-example-state` with `unit:"uhf-rfid-unit"` reports inventory,
 read and write counts, Select bank, last error, and the eight
 Reserved-bank bytes. The fixture covers the reader's digital commands.
+
+### Restricted LabelPlus HTTP peer
+
+The browser worker admits one private IPv4 address from the verified example
+source on port 8000 using the `label-plus` restricted TCP mode. It parses `GET /data` from the guest
+socket and returns a bounded JSON response before closing the connection.
+`review-http-data` sets the next `data` string to 1–32 ASCII letters, digits,
+spaces or hyphens. The worker exposes its completed request count and last
+reply using `review-tcp-state`. The route stays inside the virtual network.
