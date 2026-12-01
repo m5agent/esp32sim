@@ -43,7 +43,7 @@ impl Kind {
         match self { Self::Unit => "gateway-h2-unit", Self::Module => "gateway-h2-module" }
     }
 
-    fn uart(self) -> (u8, u8, u8) {
+    fn uart(self) -> (usize, u8, u8) {
         // UART port, guest RX pad, guest TX pad.
         match self { Self::Unit => (1, 1, 2), Self::Module => (2, 10, 17) }
     }
