@@ -41,7 +41,9 @@ driven region and polarity across each eight-pass block. The known
 two- and four-block alternating clears remain recognisable after a
 two-bit differential whose fine pass and discharge are both neutral.
 A completed erase can stay pending across a rail edge so the resumed
-draw can replace it. Uniform four-bit draws with polarity changes
+draw can replace it. Idle or rail-off publishes the erased plane if
+no draw has followed. Consecutive erases can flash, as on the physical
+panel. Uniform four-bit draws with polarity changes
 within a block remain eligible. A known five- or six-pass full
 draw can publish after 3 ms of virtual quiet. A 250 ms deadline from the
 last publication, or initial activity before the first publication,

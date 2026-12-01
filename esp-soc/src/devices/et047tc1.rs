@@ -295,9 +295,10 @@ impl Et047tc1 {
         }
     }
 
-    // Idle and rail loss can finish a draw without a complete discharge.
+    // Idle and rail loss expose the optical state, including an erase
+    // that never received a following draw.
     pub fn settle_pipeline_refresh(&mut self) {
-        if self.pipeline_dirty {
+        if self.pipeline_dirty || self.last_discharge_erase {
             self.commit_optical_frame();
             self.pipeline_dirty = false;
         }

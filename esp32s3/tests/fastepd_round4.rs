@@ -275,7 +275,7 @@ fn held_rail_animation_publishes_each_draw_and_an_erase_pause_stays_internal() {
     for _ in 0..8 { p.scan(&[2;N], 540, true, false); }
     p.scan(&[0;N], 540, true, false);
     assert_eq!(p.version(), 33);
-    p.wait(HOLD);
+    p.wait(40_000);
     assert_eq!(p.version(), 33);
     assert_eq!(p.pixels(), render(&[0;N]));
     let draw = std::array::from_fn::<_, N, _>(|i| if i % 2 == 0 { 1 } else { 2 });

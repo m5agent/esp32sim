@@ -163,7 +163,8 @@ fn erase_discharge_quiet_from_clean_burst() {
             let after_erase = wire.version();
             emit_explicit(&mut wire, &trace[erase_end..]);
             wire.wait(HOLD);
-            if (after_erase, wire.version(), wire.pixels()[0]) != (before, before+1, rgb(4)) {
+            let expected_erase = before + u64::from(gap >= 100_000);
+            if (after_erase, wire.version(), wire.pixels()[0]) != (expected_erase, expected_erase+1, rgb(4)) {
                 unexpected.push((clear, gap, after_erase, wire.version(), wire.pixels()[0]));
             }
         }
@@ -205,8 +206,8 @@ fn deadline_or_idle_can_publish_erase_after_opaque_update() {
             eprintln!("explicit_tail={explicit_tail}, deadline={use_deadline}: erase at age {age}us, during={during:?}, after 500ms idle={after_idle:?}, rail={after_rail:?}");
             assert_eq!(after_rail.1, rgb(7));
             // A deadline may publish the eligible preceding differential
-            // while the following erase is held. Only all-black is wrong.
-            if (during.1, during.2) == (rgb(0), rgb(0)) || after_idle.1 != rgb(7)
+            // while the following erase is held. At idle the erased plane is visible.
+            if (((during.1, during.2) == (rgb(0), rgb(0))) == use_deadline) || after_idle.1 != rgb(7)
                 || after_idle != after_rail {
 
                 failures.push((explicit_tail, use_deadline, during, after_idle, after_rail));

@@ -179,7 +179,7 @@ fn extra_neutral_from_diff2_leaks_the_four_polarity_erase() {
     let before = wire.version();
     let draw = pinned(&[7; N], 1);
     scans(&mut wire, &draw[..33], true);
-    wire.wait(250_000);
+    wire.wait(40_000);
     let published_during_erase = wire.version() - before;
     let after_erase = wire.pixels()[0..2].to_vec();
     scans(&mut wire, &draw[33..], true);
@@ -201,7 +201,7 @@ fn rail_edge_strands_unambiguous_uniform_matrix_draw() {
     let draw = pinned(&[7; N], 4);
     scans(&mut wire, &draw[..9], true);
     wire.off();
-    assert_eq!(wire.pixels(), render(&[12; N]));
+    assert_eq!(wire.pixels(), render(&[0; N]));
     wire.wait(150_000);
     scans(&mut wire, &draw[9..], true);
     wire.wait(250_000);
@@ -254,7 +254,7 @@ fn random_erase_pauses_and_final_deadlines() {
         entry[0] += 1;
         entry[1] += usize::from(erase_frame);
         entry[2] += usize::from(wrong);
-        if erase_frame || wrong {
+        if (erase_frame && !drop && pause < 100_000) || wrong {
             first.get_or_insert((id, clear, drop, preludes, uniform, explicit, before_gap, pause, erase_frame, wrong));
         }
     }
