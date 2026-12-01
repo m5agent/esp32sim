@@ -25,23 +25,32 @@ For qualified rows, black and white drive symbols move the optical level
 by five steps on a saturated 0–15 scale. Both neutral symbols leave it in
 place. The model matches each pixel's most recent eight consecutive
 active symbols against the pinned FastEPD four-bit matrix when that
-pixel receives a neutral symbol or the frame is published. The match
-supplies the matrix shade. An unmatched sequence retains its scalar
+pixel receives a neutral symbol. An idle or rail snapshot can also
+read the calibrated shade from a matching active sequence. An unmatched sequence retains its scalar
 integral. A later rectangle leaves undriven pixels at their calibrated
 levels. Explicit and inferred final LE can occur in the same update,
 as in a smooth update. Physical reflectance accuracy is unestablished.
 
-FastEPD explicitly waits 230 µs between source scans. After a neutral
-preamble and five or six active scans, a discharge followed by 3 ms of
-virtual quiet completes the common full-update sequences. Starting a new
-scan inside this interval cancels early publication. Other sequences use
-100 ms of virtual idle or rail loss. For continuously driven sequences,
-a 250 ms deadline from the first discharge makes the next eligible
-discharge publish, including when the budget expires between scans.
-An erase-like pause defers publication to avoid flashing a cleared
-frame. Closely spaced updates without a recognizable boundary can
-coalesce. A continuous stream with no discharge needs an idle or rail
-edge. Rail loss can expose a partially driven frame.
+FastEPD explicitly waits 230 µs between source scans. Every completed
+discharge is classified the same way whether LE, the next SPV, the
+last-row dwell, or rail shutdown finishes that scan. An eligible
+discharge commits a candidate frame. The optical plane retains a
+recognised erase until the draw completes, and the previous eligible
+candidate remains available to publish. A known five- or six-pass full
+draw can publish after 3 ms of virtual quiet. A 250 ms deadline from the
+last publication, or initial activity before the first publication,
+can publish the latest eligible candidate even while another scan is in
+progress. The 100 ms idle and rail-off paths can capture unfinished
+drive as a fallback. Frame publication copies the committed pixels and
+increments the version when they differ from the visible frame.
+Decoder and classifier history continue across publication.
+
+Closely spaced draws can coalesce. Some wire sequences can represent
+either a terminal discharge or an erase. An opaque erase can appear
+as a frame. A continuous stream without a discharge needs an idle or
+rail edge. A qualified scan retains its decoder for 248- and 256-byte
+transfers, including width changes in the middle of a scan. Each
+transfer contributes its first 240 source bytes.
 
 For the final DMA row of a qualified scan, the model accepts the retained
 source data at the next SPV edge, rail shutdown or a 2 ms virtual dwell

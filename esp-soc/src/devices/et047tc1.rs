@@ -25,7 +25,7 @@ const GRAY4_SIGNATURES: [u16; 16] = [
 
 pub struct Et047tc1 {
     pub frame: Vec<u16>,
-    pending: Vec<u16>,
+    committed: Vec<u16>,
     scan: Vec<u8>,
     line: Option<[u8; LINE_BYTES]>,
     wave: Vec<u64>,
@@ -39,7 +39,11 @@ pub struct Et047tc1 {
     applied_bytes: usize,
     burst_active: bool,
     draw_scans: usize,
-    after_neutral: bool,
+    neutral_scans: u8,
+    last_discharge_erase: bool,
+    pipeline_dirty: bool,
+    candidate_pending: bool,
+    discharge_id: u64,
     draw_has_preamble: bool,
     erase_like: bool,
     pub scans: u64,
@@ -51,13 +55,15 @@ pub struct Et047tc1 {
 impl Default for Et047tc1 {
     fn default() -> Self {
         Self {
-            frame: vec![0xffff; COLUMNS * ROWS], pending: vec![0xffff; COLUMNS * ROWS],
+            frame: vec![0xffff; COLUMNS * ROWS], committed: vec![0xffff; COLUMNS * ROWS],
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
             wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS], legacy_wave_active: false,
             pipelined: false, optical: vec![15; COLUMNS * ROWS],
             pixel_wave: vec![0; COLUMNS * ROWS], pixel_passes: vec![0; COLUMNS * ROWS],
             applied_bytes: 0, burst_active: false,
-            draw_scans: 0, after_neutral: false, draw_has_preamble: false, erase_like: true,
+            draw_scans: 0, neutral_scans: 0, last_discharge_erase: false,
+            pipeline_dirty: false, candidate_pending: false, discharge_id: 0,
+            draw_has_preamble: false, erase_like: true,
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
     }
@@ -96,6 +102,7 @@ impl Et047tc1 {
                 return;
             }
             self.settle_pipeline_refresh();
+            self.reset_pipeline_sequence();
             self.legacy_wave_active = true;
             for index in 0..self.scan.len() {
                 let byte = self.scan[index];
@@ -130,10 +137,6 @@ impl Et047tc1 {
         self.applied_bytes = self.scan.len();
     }
 
-    pub fn disable_pipelined_scan(&mut self) {
-        self.pipelined = false;
-    }
-
     pub fn has_pipeline_tail(&self) -> bool {
         self.pipelined && self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
     }
@@ -156,6 +159,7 @@ impl Et047tc1 {
                 let symbol = (byte >> (6 - 2 * lane)) & 3;
                 match symbol {
                     1 | 2 => {
+                        self.pipeline_dirty = true;
                         self.pixel_wave[pixel] = (self.pixel_wave[pixel] << 2) | u16::from(symbol);
                         self.pixel_passes[pixel] = (self.pixel_passes[pixel] + 1).min(8);
                         let level = &mut self.optical[pixel];
@@ -186,49 +190,87 @@ impl Et047tc1 {
             let active = (byte ^ (byte >> 1)) & 0x55;
             polarity | ((byte & active) != 0) as u8 | ((((byte >> 1) & active) != 0) as u8) << 1
         });
-        if polarity == 0 {
-            self.after_neutral = true;
+        if self.scan.iter().all(|&byte| byte == 0) {
+            self.neutral_scans = self.neutral_scans.saturating_add(1);
+            if self.pipeline_dirty {
+                self.last_discharge_erase = !self.draw_has_preamble && self.draw_scans >= 8
+                    && self.draw_scans % 8 == 0 && self.erase_like;
+                self.discharge_id = self.discharge_id.wrapping_add(1);
+                // A recognised erase stays in the optical plane. Keep
+                // the previous eligible frame available to the deadline.
+                if !self.last_discharge_erase {
+                    self.commit_optical_frame();
+                }
+                self.pipeline_dirty = false;
+            }
             return;
         }
-        if self.after_neutral || self.draw_scans == 0 {
+        if self.neutral_scans != 0 || self.draw_scans == 0 {
+            // One neutral after a draw is its discharge. A second neutral,
+            // the initial blank, or a recognised erase opens a full draw.
+            self.draw_has_preamble = self.neutral_scans >= 2
+                || (self.draw_scans == 0 && self.neutral_scans != 0)
+                || self.last_discharge_erase;
             self.draw_scans = 0;
-            self.draw_has_preamble = self.after_neutral;
             self.erase_like = true;
         }
-        self.after_neutral = false;
-        self.erase_like &= polarity != 3;
+        self.neutral_scans = 0;
+        // Code 3 is optically neutral, but its presence distinguishes
+        // a binary skip draw from the all-zero discharge.
+        self.pipeline_dirty = true;
+        self.erase_like &= matches!(polarity, 1 | 2);
         self.draw_scans += 1;
     }
 
-    // A short gap after a discharge distinguishes the common full draws
-    // from continued scans. Other timing profiles use the board backstops.
-    pub fn pipeline_has_discharge(&self) -> bool {
-        self.burst_active && !self.scanning && self.after_neutral && self.draw_scans != 0
-    }
+    pub fn pipeline_discharge_id(&self) -> u64 { self.discharge_id }
 
     pub fn pipeline_terminal_candidate(&self) -> bool {
-        self.pipeline_has_discharge() && self.draw_has_preamble && matches!(self.draw_scans, 5 | 6)
-    }
-
-    pub fn pipeline_erase_pause(&self) -> bool {
-        self.burst_active && self.after_neutral && !self.draw_has_preamble
-            && self.draw_scans >= 8 && self.draw_scans % 8 == 0 && self.erase_like
+        !self.last_discharge_erase && self.draw_has_preamble && matches!(self.draw_scans, 5 | 6)
     }
 
     pub fn pipeline_has_activity(&self) -> bool { self.burst_active }
 
+    pub fn pipeline_candidate_pending(&self) -> bool { self.candidate_pending }
+
+    fn commit_optical_frame(&mut self) {
+        for (pixel, &level) in self.optical.iter().enumerate() {
+            let shade = if self.pixel_passes[pixel] == 8 {
+                GRAY4_SIGNATURES.iter().position(|&signature| signature == self.pixel_wave[pixel])
+                    .map_or(level, |shade| shade as u8)
+            } else {
+                level
+            };
+            self.committed[Self::portrait(pixel)] = Self::rgb(u16::from(shade));
+        }
+        self.candidate_pending = self.committed != self.frame;
+    }
+
+    pub fn publish_pipeline_candidate(&mut self) {
+        if self.candidate_pending {
+            self.publish();
+            self.candidate_pending = false;
+        }
+    }
+
+    // Idle and rail loss can finish a draw without a complete discharge.
     pub fn settle_pipeline_refresh(&mut self) {
-        if !self.burst_active { return; }
+        if self.pipeline_dirty {
+            self.commit_optical_frame();
+            self.pipeline_dirty = false;
+        }
+        self.publish_pipeline_candidate();
+    }
+
+    fn reset_pipeline_sequence(&mut self) {
         for pixel in 0..self.optical.len() {
-            self.finish_pixel_matrix(pixel);
-            self.pending[Self::portrait(pixel)] = Self::rgb(u16::from(self.optical[pixel]));
+            if self.pixel_passes[pixel] != 0 { self.finish_pixel_matrix(pixel); }
         }
         self.burst_active = false;
         self.draw_scans = 0;
-        self.after_neutral = false;
+        self.neutral_scans = 0;
         self.draw_has_preamble = false;
+        self.last_discharge_erase = false;
         self.erase_like = true;
-        self.publish();
     }
 
     fn rgb(level: u16) -> u16 {
@@ -251,7 +293,7 @@ impl Et047tc1 {
         let gray = (level * 17) as u16;
         let portrait = Self::portrait(pixel);
         self.optical[pixel] = level as u8;
-        self.pending[portrait] = (gray >> 3) << 11 | (gray >> 2) << 5 | (gray >> 3);
+        self.committed[portrait] = (gray >> 3) << 11 | (gray >> 2) << 5 | (gray >> 3);
     }
 
     fn flush_legacy_wave(&mut self) {
@@ -262,6 +304,7 @@ impl Et047tc1 {
     pub fn power_off(&mut self) {
         self.finish_pipeline_scan();
         self.settle_pipeline_refresh();
+        self.reset_pipeline_sequence();
         self.scanning = false;
         self.line = None;
         self.flush_legacy_wave();
@@ -269,8 +312,8 @@ impl Et047tc1 {
     }
 
     fn publish(&mut self) {
-        if self.pending != self.frame {
-            self.frame.copy_from_slice(&self.pending);
+        if self.committed != self.frame {
+            self.frame.copy_from_slice(&self.committed);
             self.version += 1;
             self.frames += 1;
         }

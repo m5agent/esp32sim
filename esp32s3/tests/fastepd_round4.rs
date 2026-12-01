@@ -19,18 +19,22 @@ struct Wire {
     board: Board,
     now: u64,
     pause_after_dma: Option<usize>,
+    publications: Vec<Vec<u16>>,
 }
 
 impl Wire {
-    fn new() -> Self { Self { board: make_board("papers3").unwrap(), now: 0, pause_after_dma: None } }
+    fn new() -> Self { Self { board: make_board("papers3").unwrap(), now: 0, pause_after_dma: None, publications: Vec::new() } }
     fn drive(&mut self, bits: u64) {
         self.board.advance_to(self.now);
+        self.remember_publication();
         self.board.gpio_output_at(self.now, &[], PWR | SPV | CKV | LE, bits);
+        self.remember_publication();
         self.now += 1;
     }
     fn wait(&mut self, us: u64) {
         self.now += us * US;
         self.board.advance_to(self.now);
+        self.remember_publication();
     }
     fn off(&mut self) { self.drive(OE); }
     fn scan(&mut self, symbols: &[u8], rows: usize, fast: bool, explicit_tail: bool) {
@@ -77,6 +81,12 @@ impl Wire {
         (0..N).map(|p| frame[(p % W) * 540 + 539 - p / W]).collect()
     }
     fn version(&self) -> u64 { self.board.display_version() }
+    fn remember_publication(&mut self) {
+        if self.version() != self.publications.len() as u64 {
+            assert_eq!(self.version(), self.publications.len() as u64 + 1);
+            self.publications.push(self.pixels());
+        }
+    }
 }
 
 fn rand(seed: &mut u64, limit: usize) -> usize {
@@ -138,7 +148,11 @@ fn gap_and_rail_controls_for_redrawing_one_row_range() {
         let group = &mut counts[i % 3];
         group[0] += 1;
         group[1] += usize::from(got != expected);
-        group[2] += usize::from(p.version() != 1 + u64::from(separate));
+        let one_completed = p.publications.as_slice() == [expected.clone()];
+        let both_completed = p.publications.as_slice() == [render(&old), expected.clone()];
+        // A deadline can publish the older eligible rectangle while
+        // the next draw is in progress. Reject any other intermediate frame.
+        group[2] += usize::from(!(both_completed || (!separate && one_completed)));
         if let Some(j) = got.iter().zip(&expected).position(|(a,b)| a != b) {
             first_bad.get_or_insert((i, gap, j, got[j], expected[j], p.version()));
         }
@@ -180,7 +194,12 @@ fn recover_from_random_active_extra_missing_and_aborted_scans() {
         if i % 2 == 0 { p.off(); } else { p.wait(HOLD); }
         counts[i % 3][0] += 1;
         counts[i % 3][1] += usize::from(p.pixels() != render(&wanted));
-        counts[i % 3][2] += usize::from(p.version() != before + 1);
+        let new_versions = &p.publications[before as usize..];
+        let expected = render(&wanted);
+        // The deadline can deliver one previously committed opaque
+        // fault frame during the recovery draw, before the new target.
+        counts[i % 3][2] += usize::from(!matches!(new_versions, [only] if only == &expected)
+            && !matches!(new_versions, [fault, last] if fault != last && last == &expected));
     }
     eprintln!("fault recovery (active extra, missing, physically aborted): {counts:?}");
     assert_eq!(counts, [[12,0,0];3]);

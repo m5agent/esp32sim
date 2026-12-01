@@ -52,8 +52,7 @@ pub struct PaperParallel {
     panel_dwell: Option<VirtualCycle>,
     panel_idle: Option<VirtualCycle>,
     panel_terminal: Option<VirtualCycle>,
-    panel_max_latency: Option<VirtualCycle>,
-    panel_max_due: bool,
+    panel_last_publish: Option<VirtualCycle>,
     panel_max_gap: VirtualCycle,
     edges: Vec<BoardEdge>,
 }
@@ -66,7 +65,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_terminal: None, panel_max_latency: None, panel_max_due: false, panel_max_gap: 0, edges: Vec::new(),
+            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_terminal: None, panel_last_publish: None, panel_max_gap: 0, edges: Vec::new(),
         }
     }
 
@@ -81,7 +80,9 @@ impl PaperParallel {
         if self.panel_on && !on {
             self.panel_dwell = None;
             self.clear_panel_publication();
+            let version = self.panel.version;
             self.panel.power_off();
+            if self.panel.version != version { self.panel_last_publish = Some(self.cycle); }
         }
         self.panel_on = on;
     }
@@ -89,19 +90,38 @@ impl PaperParallel {
     fn clear_panel_publication(&mut self) {
         self.panel_idle = None;
         self.panel_terminal = None;
-        self.panel_max_latency = None;
-        self.panel_max_due = false;
     }
 
-    fn arm_panel_publication(&mut self, cycle: VirtualCycle) {
+    fn arm_panel_idle(&mut self, cycle: VirtualCycle) {
         if !self.panel.pipeline_has_activity() { return; }
         self.panel_idle = Some(cycle.saturating_add(PANEL_IDLE_CYCLES));
-        if self.panel.pipeline_has_discharge() && !self.panel_max_due {
-            self.panel_max_latency.get_or_insert(cycle.saturating_add(PANEL_MAX_LATENCY_CYCLES));
-        }
-        if self.panel.pipeline_terminal_candidate() {
+        self.panel_last_publish.get_or_insert(cycle);
+    }
+
+    fn notice_panel_discharge(&mut self, id: u64, cycle: VirtualCycle, allow_terminal: bool) {
+        if self.panel.pipeline_discharge_id() == id { return; }
+        self.arm_panel_idle(cycle);
+        if allow_terminal && self.panel.pipeline_terminal_candidate() {
             self.panel_terminal = Some(cycle.saturating_add(PANEL_TERMINAL_CYCLES));
         }
+        self.publish_if_overdue(self.cycle);
+    }
+
+    fn publication_deadline(&self) -> Option<VirtualCycle> {
+        self.panel_last_publish.filter(|_| self.panel.pipeline_candidate_pending())
+            .map(|last| last.saturating_add(PANEL_MAX_LATENCY_CYCLES))
+    }
+
+    fn publish_if_overdue(&mut self, cycle: VirtualCycle) {
+        if self.publication_deadline().is_some_and(|deadline| cycle >= deadline) {
+            self.publish_panel_candidate(cycle);
+        }
+    }
+
+    fn publish_panel_candidate(&mut self, cycle: VirtualCycle) {
+        let version = self.panel.version;
+        self.panel.publish_pipeline_candidate();
+        if self.panel.version != version { self.panel_last_publish = Some(cycle); }
     }
 
     fn sync_touch_irq(&mut self) {
@@ -148,7 +168,9 @@ impl BoardModel for PaperParallel {
             self.panel_terminal = None;
             self.padded_rows = 0;
             self.row_latched = true;
+            let discharge = self.panel.pipeline_discharge_id();
             self.panel.start_scan();
+            self.notice_panel_discharge(discharge, cycle, false);
             if let Some(deadline) = self.panel_idle {
                 let last_row = deadline.saturating_sub(PANEL_IDLE_CYCLES);
                 self.panel_max_gap = self.panel_max_gap.max(cycle.saturating_sub(last_row));
@@ -157,9 +179,13 @@ impl BoardModel for PaperParallel {
         }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
             self.panel_dwell = None;
+            let discharge = self.panel.pipeline_discharge_id();
+            let version = self.panel.version;
             self.panel.latch();
             self.row_latched = true;
-            if self.padded_rows >= 4 { self.arm_panel_publication(cycle); }
+            self.arm_panel_idle(cycle);
+            self.notice_panel_discharge(discharge, cycle, true);
+            if self.panel.version != version { self.panel_last_publish = Some(cycle); }
         }
     }
 
@@ -181,11 +207,10 @@ impl BoardModel for PaperParallel {
                 if row_latched { self.padded_rows = self.padded_rows.saturating_add(1); }
                 if self.padded_rows >= 4 {
                     self.panel.enable_pipelined_scan();
-                    self.arm_panel_publication(self.cycle);
+                    self.arm_panel_idle(self.cycle);
                 }
             } else {
                 self.padded_rows = 0;
-                self.panel.disable_pipelined_scan();
             }
             // Compatibility assumption pending a hardware last-row trace:
             // the last DMA row remains driven at SPV, rail loss, or dwell.
@@ -262,7 +287,7 @@ impl BoardModel for PaperParallel {
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
         if !self.diy {
-            return [self.panel_dwell, self.panel_idle, self.panel_terminal, self.panel_max_latency]
+            return [self.panel_dwell, self.panel_idle, self.panel_terminal, self.publication_deadline()]
                 .into_iter().flatten().min();
         }
         self.pmic.lock().unwrap().power_deadline()
@@ -275,21 +300,20 @@ impl BoardModel for PaperParallel {
         } else {
             if let Some(deadline) = self.panel_dwell.filter(|&deadline| cycle >= deadline) {
                 self.panel_dwell = None;
+                let discharge = self.panel.pipeline_discharge_id();
                 self.panel.finish_pipeline_scan();
-                self.arm_panel_publication(deadline.saturating_sub(CPU_HZ / 500));
+                self.notice_panel_discharge(discharge, deadline.saturating_sub(CPU_HZ / 500), true);
             }
-            let idle = self.panel_idle.is_some_and(|deadline| cycle >= deadline);
-            let terminal = self.panel_terminal.is_some_and(|deadline| cycle >= deadline);
-            if self.panel_max_latency.is_some_and(|deadline| cycle >= deadline) {
-                self.panel_max_latency = None;
-                self.panel_max_due = true;
+            if self.panel_terminal.is_some_and(|deadline| cycle >= deadline) {
+                self.panel_terminal = None;
+                self.publish_panel_candidate(cycle);
             }
-            let at_discharge = self.panel.pipeline_has_discharge() && !self.panel.pipeline_erase_pause();
-            if terminal || (self.panel_max_due && at_discharge) || (idle && !self.panel.pipeline_erase_pause()) {
-                self.clear_panel_publication();
-                self.panel.settle_pipeline_refresh();
-            } else if idle {
+            self.publish_if_overdue(cycle);
+            if self.panel_idle.is_some_and(|deadline| cycle >= deadline) {
                 self.panel_idle = None;
+                let version = self.panel.version;
+                self.panel.settle_pipeline_refresh();
+                if self.panel.version != version { self.panel_last_publish = Some(cycle); }
             }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);

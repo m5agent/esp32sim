@@ -16,20 +16,21 @@ fn panel() -> Et047tc1 {
     panel.pixel_passes.truncate(PIXELS);
     let end = Et047tc1::portrait(PIXELS - 1) + 1;
     panel.frame.truncate(end);
-    panel.pending.truncate(end);
+    panel.committed.truncate(end);
     panel.wave.truncate(PIXELS);
     panel.endpoint.truncate(PIXELS);
     panel
 }
 
 fn reset(panel: &mut Et047tc1) {
+    panel.reset_pipeline_sequence();
     panel.optical.fill(15);
-    panel.pending.fill(0xffff);
+    panel.committed.fill(0xffff);
     panel.frame.fill(0xffff);
     panel.version = 0;
 }
 
-fn emit(panel: &mut Et047tc1, trace: &Trace) {
+fn emit(panel: &mut Et047tc1, trace: &[Vec<u8>]) {
     panel.burst_active = true;
     for scan in trace {
         panel.scan.clear();
@@ -190,4 +191,34 @@ fn missing_binary_preamble_recovers_at_rail_drop_and_differential_across_rails()
         panel.power_off();
         assert_eq!(frame(&panel), target.iter().map(|&value| rgb(value * 5)).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn publishing_committed_pixels_preserves_an_active_matrix_draw() {
+    let mut panel = panel();
+    let white = vec![3; PIXELS];
+    let black = vec![0; PIXELS];
+    emit(&mut panel, &codes(Mode::Diff1, &white, &black, WIDTH, HEIGHT));
+    let shades = vec![7; PIXELS];
+    let trace = codes(Mode::Full4(4), &black, &shades, WIDTH, HEIGHT);
+    let split = trace.len() - 4;
+    emit(&mut panel, &trace[..split]);
+
+    let optical = panel.optical.clone();
+    let history = panel.pixel_wave.clone();
+    let passes = panel.pixel_passes.clone();
+    let classifier = (panel.draw_scans, panel.neutral_scans, panel.last_discharge_erase,
+        panel.draw_has_preamble, panel.erase_like, panel.pipeline_dirty);
+    panel.publish_pipeline_candidate();
+    assert_eq!(frame(&panel), vec![rgb(0); PIXELS]);
+    assert_eq!(panel.optical, optical);
+    assert_eq!(panel.pixel_wave, history);
+    assert_eq!(panel.pixel_passes, passes);
+    assert_eq!(classifier, (panel.draw_scans, panel.neutral_scans, panel.last_discharge_erase,
+        panel.draw_has_preamble, panel.erase_like, panel.pipeline_dirty));
+
+    emit(&mut panel, &trace[split..]);
+    panel.publish_pipeline_candidate();
+    assert_eq!(frame(&panel), vec![rgb(7); PIXELS]);
+    assert_eq!(panel.version, 2);
 }
