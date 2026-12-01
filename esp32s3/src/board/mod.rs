@@ -159,6 +159,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+8servos" => Some(Box::new(Cores3::new().with_servos8())),
         "m5stack-cores3+mini-scales" => Some(Box::new(Cores3::new().with_mini_scales())),
         "m5stack-cores3+qrcode-module" => Some(Box::new(Cores3::new().with_qrcode_module())),
+        "m5stack-cores3+pdm-unit" => Some(Box::new(Cores3::new().with_pdm_unit())),
         "m5stack-cores3+audio-module" => Some(Box::new(Cores3::new().with_audio_module())),
         "m5stack-cores3+env-pro" => Some(Box::new(Cores3::new().with_env(cores3_env::EnvKind::EnvPro))),
         "m5stack-cores3+env-iii" => Some(Box::new(Cores3::new().with_env(cores3_env::EnvKind::EnvIii))),

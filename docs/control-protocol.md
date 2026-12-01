@@ -525,6 +525,15 @@ independent 16-bit feedback readings. They read zero while the guest has
 disabled the fan. `unit-example-state` reports the actual register reads and
 writes, output settings and fixture feedback.
 
+### CoreS3 PDM Unit
+
+`m5stack-cores3+pdm-unit` selects the PDM microphone on I²S0. The Unit
+uses GPIO1 for clock and GPIO2 for data on Port A. Browser PCM16 WAV
+input (binary type 6) queues samples for that receiver. The guest has
+to configure the PDM-to-PCM path and GDMA before samples enter its
+recording buffer. The speaker remains on the board's I²S1 path. The
+fixture supplies digital samples at the decimator output.
+
 ### CoreS3 ECG Module
 
 The `m5stack-cores3+ecg-module` profile attaches a UART1 fixture at 115,200 baud. The guest's TX is GPIO1 and its RX is GPIO7. Send `{"t":"uart-example-sample","sample":"sample-a"}` or `sample-b` to deliver eight synthetic frames in the format consumed by the official ECG driver. Each frame includes a 16-bit sample and a configured rate of 72 or 105. The command is rejected for an unconnected fixture or while a burst is pending. The `ecg-module` state reports UART traffic. These synthetic samples exercise the protocol and guest display.

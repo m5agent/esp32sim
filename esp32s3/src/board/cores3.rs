@@ -223,6 +223,7 @@ pub struct Cores3 {
     rs232: Option<Box<Rs232>>,
     nbiot: Option<Box<Modem>>,
     hall_magnet: Option<bool>,
+    pdm_unit: bool,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     finger: Option<Box<Finger>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -245,7 +246,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -265,6 +266,11 @@ impl Cores3 {
 
     pub(super) fn with_lcd_unit(mut self) -> Self {
         self.lcd_unit = Some(Rc::new(RefCell::new(LcdUnit::default())));
+        self
+    }
+
+    pub(super) fn with_pdm_unit(mut self) -> Self {
+        self.pdm_unit = true;
         self
     }
 
@@ -697,11 +703,12 @@ impl BoardModel for Cores3 {
         }
         v
     }
+    fn pdm_mic(&self) -> Option<(u8, u8)> { self.pdm_unit.then_some((1, 2)) }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
         let hw = self.hw.borrow();
         if let Some(audio) = &hw.audio_module { return Some(audio.i2s()); }
         // CoreS3 K128 schematic v1.0 and M5Unified 0.3.0 CoreS3 mic_cfg/spk_cfg.
-        Some(I2sCodecs { port: 1, mic_port: 1, bck: 34, ws: 33, mck: Some(0), dout: 13, din: 14,
+        Some(I2sCodecs { port: 1, mic_port: usize::from(!self.pdm_unit), bck: 34, ws: 33, mck: Some(0), dout: 13, din: 14,
                          speaker_gain: hw.amp.gain(), mic_lanes: hw.mic.lanes() })
     }
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
