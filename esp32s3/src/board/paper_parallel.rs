@@ -18,6 +18,9 @@ const SPV: u64 = 1 << 17;
 const SPH: u64 = 1 << 13;
 const CKV: u64 = 1 << 18;
 const LE: u64 = 1 << 15;
+// Includes guest-side waveform preparation between the erase and draw scans.
+// The driver's explicit inter-pass wait is 230 us.
+const PANEL_IDLE_CYCLES: VirtualCycle = CPU_HZ / 10;
 const SD: SpiPins = SpiPins { sclk: 1 << 39, mosi: 1 << 38, miso: Some(40), cs: 1 << 47 };
 
 struct Clock(Rc<RefCell<Bm8563>>);
@@ -45,6 +48,8 @@ pub struct PaperParallel {
     padded_rows: u8,
     row_latched: bool,
     panel_dwell: Option<VirtualCycle>,
+    panel_idle: Option<VirtualCycle>,
+    panel_max_gap: VirtualCycle,
     edges: Vec<BoardEdge>,
 }
 
@@ -56,7 +61,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, edges: Vec::new(),
+            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_max_gap: 0, edges: Vec::new(),
         }
     }
 
@@ -70,6 +75,7 @@ impl PaperParallel {
         let on = power && self.output & BOOST != 0;
         if self.panel_on && !on {
             self.panel_dwell = None;
+            self.panel_idle = None;
             self.panel.power_off();
         }
         self.panel_on = on;
@@ -119,6 +125,11 @@ impl BoardModel for PaperParallel {
             self.padded_rows = 0;
             self.row_latched = true;
             self.panel.start_scan();
+            if let Some(deadline) = self.panel_idle {
+                let last_row = deadline.saturating_sub(PANEL_IDLE_CYCLES);
+                self.panel_max_gap = self.panel_max_gap.max(cycle.saturating_sub(last_row));
+                self.panel_idle = Some(cycle.saturating_add(PANEL_IDLE_CYCLES));
+            }
         }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
             self.panel_dwell = None;
@@ -140,7 +151,10 @@ impl BoardModel for PaperParallel {
             // with the legacy path and can be stretched by guest scheduling.
             if !self.diy && bytes.len() == 256 && std::mem::take(&mut self.row_latched) {
                 self.padded_rows = self.padded_rows.saturating_add(1);
-                if self.padded_rows >= 4 { self.panel.enable_pipelined_scan(); }
+                if self.padded_rows >= 4 {
+                    self.panel.enable_pipelined_scan();
+                    self.panel_idle = Some(self.cycle.saturating_add(PANEL_IDLE_CYCLES));
+                }
             } else {
                 self.padded_rows = 0;
                 self.panel.disable_pipelined_scan();
@@ -219,7 +233,7 @@ impl BoardModel for PaperParallel {
         self.diy.then(|| !self.pmic.lock().unwrap().power_off_requested)
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
-        if !self.diy { return self.panel_dwell; }
+        if !self.diy { return self.panel_dwell.into_iter().chain(self.panel_idle).min(); }
         self.pmic.lock().unwrap().power_deadline()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -232,6 +246,10 @@ impl BoardModel for PaperParallel {
                 self.panel_dwell = None;
                 self.panel.finish_pipeline_scan();
             }
+            if self.panel_idle.is_some_and(|deadline| cycle >= deadline) {
+                self.panel_idle = None;
+                self.panel.settle_pipeline_refresh();
+            }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
             self.sync_touch_irq();
@@ -243,6 +261,7 @@ impl BoardModel for PaperParallel {
             ("scan-frames", Json::counter(self.panel.scans)),
             ("completed-refreshes", Json::counter(self.panel.frames)),
             ("latched-lines", Json::counter(self.panel.latched_lines)),
+            ("max-intra-burst-gap-us", Json::counter(self.panel_max_gap / (CPU_HZ / 1_000_000))),
         ]))]
     }
 
@@ -283,7 +302,7 @@ mod tests {
             drive(board, time, power | SPV | CKV);
             let mut data = [0; 256];
             if row == 539 { data[..240].fill(last_row); }
-            let len = if setup_us == 10 { 256 } else { 240 };
+            let len = if setup_us == 10 { 256 } else { 248 };
             board.lcd_i80_data(pins, &data[..len]);
             time += 1;
             if row != 539 {
@@ -324,9 +343,11 @@ mod tests {
         assert_eq!(board.panel.version, 0);
         scan(&mut board, 10, dwell.max(end) + 1, 0);
         board.advance_to(board.next_deadline().expect("neutral final row dwell"));
+        assert_eq!(board.panel.version, 0);
+        board.advance_to(board.next_deadline().expect("refresh idle deadline"));
         assert_eq!(board.panel.latched_lines, 1078);
         assert_eq!(board.panel.version, 1);
-        assert_eq!(board.panel.frame[0], 0);
+        assert_eq!(board.panel.frame[0], 0xad55);
         assert_eq!(board.panel.frame[1], 0xffff);
     }
     #[test]
@@ -343,3 +364,10 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "paper_parallel/review/board-audit.rs"]
+mod review_board_audit;
+#[cfg(test)]
+#[path = "paper_parallel/review/smooth-audit.rs"]
+mod review_smooth_audit;

@@ -15,26 +15,38 @@ esp32sim --board m5stack-paperdiy --boot rom --flash-image sketch.merged.bin \
 ```
 
 The parallel boards sample LCD_CAM I80 source data at LE. The M5GFX 0.3.0
-path recognizes the quality and text waveforms and publishes at boost
-shutdown. PaperS3 also recognizes the padded row train from
-[FastEPD's PaperS3 driver](https://github.com/bitbank2/FastEPD/blob/59cd613518d3cd42970792488cf4e220fc063683/src/FastEPD.inl).
-It decodes binary drive passes and the five coarse plus one fine pass of
-four-shade updates. An erase phase conditions the internal shade.
-The terminal discharge publishes the completed frame.
+path uses 248-byte rows, recognizes the quality and text waveforms and
+publishes at boost shutdown. PaperS3 also recognizes the 256-byte row
+format from the pinned [FastEPD driver](https://github.com/bitbank2/FastEPD/blob/59cd613518d3cd42970792488cf4e220fc063683/src/FastEPD.inl).
+Qualification requires several rows separated by LE. In both formats the
+first 240 bytes carry source pixels and the rest are padding.
 
-A four-shade differential no-op sends seven neutral scans. The decoder
-consumes whole no-op groups and keeps the remaining pre-draw or coarse
-slots for the next update. The binary full-update preamble distinguishes
-its terminal discharge from a four-shade differential fine slot. Without
-that preamble, the decoder waits for a following discharge and retains
-the last completed frame if the rail falls before it.
+For qualified rows, black and white drive symbols move the optical level
+by five steps on a saturated 0–15 scale. Both neutral symbols leave it in
+place. This gives the binary and four-shade schedules their endpoint and
+fine adjustments without keeping a guess about the preceding update.
+A complete eight-pass draw matching the pinned four-bit matrix uses the
+matrix's calibrated levels, because distinct four-bit waveforms can have
+the same final pulse integral. Calibration history resets at publication.
+Explicit final LE and the pipelined final-row convention can occur in the
+same update, as in a smooth update.
 
-The final DMA row of a recognized pipelined scan can lack a final LE edge.
-The emulator accepts the row at the next SPV edge, rail shutdown or a 2 ms
-virtual dwell. This is a compatibility assumption pending a hardware trace
-of the source latch and the last optical row. The model describes digital
-display behavior. Analog pigment response and arbitrary waveform timing
-remain outside its qualification.
+FastEPD explicitly waits 230 µs between successive source scans and also
+does guest-side waveform preparation between erase and draw. The model
+uses 100 ms of virtual inactivity to allow for that preparation and then
+publishes once if the optical frame changed. Rail loss also publishes the
+accumulated optical state. Close successive updates with no rail drop or
+idle gap can coalesce. A guest stall longer than the dwell can expose an
+intermediate drive state.
+
+For the final DMA row of a qualified scan, the model accepts the retained
+source data at the next SPV edge, rail shutdown or a 2 ms virtual dwell
+when no final LE arrives. This is a compatibility assumption pending a
+hardware trace of the source latch and the last optical row. The digital
+levels approximate optical behavior. For example, FastEPD's two-bit
+`CLEAR_BLACK` suppresses white coarse drives, and its two-bit partial loop
+does not apply the caller's row bounds. The model follows the emitted
+symbols and rows.
 
 The two SPI controllers retain their last visible frame during BUSY,
 including during partial updates. PaperColor uses a 15-second virtual
