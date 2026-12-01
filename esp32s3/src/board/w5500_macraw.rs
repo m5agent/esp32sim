@@ -25,6 +25,7 @@ const IRQ_SENT: u8 = 0x10;
 
 const MACRAW: u8 = 0x04;
 const MACRAW_OPEN: u8 = 0x42;
+const MIN_FRAME: usize = 60;
 const MAX_FRAME: usize = 1518;
 const RAM: usize = 16 * 1024;
 
@@ -235,12 +236,16 @@ impl W5500MacRaw {
         if self.mode & 0x80 != 0 && dest != &self.common[9..15] && dest != [0xff; 6] {
             return false;
         }
-        let length = (frame.len() + 2) as u16;
+        // Ethernet padding reaches the raw receive ring even when the
+        // virtual network returned only the headers and payload (e.g. ARP).
+        let padding = MIN_FRAME.saturating_sub(frame.len());
+        let length = (frame.len() + padding + 2) as u16;
         if length > self.rx.free() {
             return false;
         }
         self.rx.push(&length.to_be_bytes());
         self.rx.push(frame);
+        self.rx.push(&[0; MIN_FRAME][..padding]);
         self.rx_frames += 1;
         self.irq |= IRQ_RX;
         true
@@ -357,5 +362,17 @@ mod tests {
         write(&mut chip, SOCKET, RX_READ, &60u16.to_be_bytes());
         write(&mut chip, SOCKET, 1, &[0x40]);
         assert_eq!(read(&mut chip, SOCKET, RX_PENDING, 2), [0, 0]);
+    }
+
+    #[test]
+    fn receive_pads_short_ethernet_frames_to_wire_length() {
+        let mut chip = W5500MacRaw::new(true);
+        write(&mut chip, SOCKET, MODE, &[MACRAW]);
+        write(&mut chip, SOCKET, 1, &[1]);
+        let arp = [0x55; 42];
+        assert!(chip.receive(&arp));
+        assert_eq!(read(&mut chip, RX_BUFFER, 0, 2), 62u16.to_be_bytes());
+        assert_eq!(read(&mut chip, RX_BUFFER, 2, 42), arp);
+        assert_eq!(read(&mut chip, RX_BUFFER, 44, 18), [0; 18]);
     }
 }
