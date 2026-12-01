@@ -35,6 +35,10 @@ pub struct Et047tc1 {
     endpoint: Vec<u8>,
     scanning: bool,
     pipelined_scans: usize,
+    neutral_prefix: usize,
+    erase_candidate: bool,
+    deferred_neutral: bool,
+    pipelined: bool,
     pipelined_wave: Vec<u16>,
     pipelined_base: Vec<u8>,
     pub scans: u64,
@@ -49,7 +53,8 @@ impl Default for Et047tc1 {
             frame: vec![0xffff; COLUMNS * ROWS], pending: vec![0xffff; COLUMNS * ROWS],
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
             wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS],
-            pipelined_scans: 0, pipelined_wave: vec![0; COLUMNS * ROWS],
+            pipelined_scans: 0, neutral_prefix: 0, erase_candidate: true,
+            deferred_neutral: false, pipelined: false, pipelined_wave: vec![0; COLUMNS * ROWS],
             pipelined_base: vec![3; COLUMNS * ROWS],
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
@@ -61,7 +66,8 @@ impl Et047tc1 {
     pub const HEIGHT: u32 = COLUMNS as u32;
 
     pub fn start_scan(&mut self) {
-        self.finish_pipeline_scan();
+        self.finish_pipeline_scan(false);
+        self.pipelined = false;
         self.scan.clear();
         self.line = None;
         self.scanning = true;
@@ -94,41 +100,81 @@ impl Et047tc1 {
         }
     }
 
-    pub fn has_pipeline_tail(&self) -> bool {
-        self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
+    pub fn enable_pipelined_scan(&mut self) {
+        self.pipelined = self.scanning;
     }
 
-    pub fn finish_pipeline_scan(&mut self) {
+    pub fn has_pipeline_tail(&self) -> bool {
+        self.pipelined && self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
+    }
+
+    pub fn finish_pipeline_scan(&mut self, quiescent: bool) {
         if !self.has_pipeline_tail() { return; }
         let Some(line) = self.line.take() else { return; };
         self.scan.extend_from_slice(&line);
         self.scanning = false;
         self.scans += 1;
 
-        if self.scan.iter().all(|&byte| byte == 0) {
+        let neutral = self.scan.iter().all(|&byte| byte == 0);
+        if self.deferred_neutral {
+            self.deferred_neutral = false;
             self.finish_pipeline_refresh();
-            self.publish();
+            if neutral { return; }
+        }
+        if neutral {
+            if self.pipelined_scans == 0 {
+                // CLEAR_NONE starts with neutral, and the 2bpp coarse
+                // passes can all be neutral. Keep their temporal slots.
+                self.neutral_prefix = (self.neutral_prefix + 1).min(5);
+            } else if self.erase_candidate && matches!(self.pipelined_scans, 8 | 13 | 16 | 32) {
+                // Full-update erase train followed by its pre-draw discharge.
+                // Keep the conditioned shade internally for the fine drives.
+                self.decode_pipeline();
+                self.neutral_prefix = 1;
+            } else if self.pipelined_scans == 5 && !quiescent {
+                // This may be either the fine slot or a binary discharge.
+                self.deferred_neutral = true;
+            } else {
+                self.finish_pipeline_refresh();
+            }
             return;
         }
 
+        if std::mem::take(&mut self.neutral_prefix) == 5 {
+            self.pipelined_scans = 5;
+        }
+        let mut polarity = 0;
         for (index, &byte) in self.scan.iter().enumerate() {
             for offset in 0..4 {
                 let pixel = index * 4 + offset;
+                let symbol = (byte >> (6 - 2 * offset)) & 3;
+                polarity |= symbol;
                 let history = &mut self.pipelined_wave[pixel];
                 // Fold older erase/conditioning passes into the starting shade.
                 let expired = (*history >> 10) & 3;
                 if expired == 1 || expired == 2 {
                     let shade = if expired == 1 { 0 } else { 3 };
-                    self.pipelined_base[pixel] = shade;
-                    self.pending[Self::portrait(pixel)] = SHADE_RGB565[usize::from(shade)];
+                    self.pipelined_base[pixel] = shade | 4;
                 }
-                *history = ((*history << 2) | u16::from((byte >> (6 - 2 * offset)) & 3)) & 0xfff;
+                *history = ((*history << 2) | u16::from(symbol)) & 0xfff;
             }
         }
+        self.erase_candidate &= matches!(polarity, 1 | 2);
         self.pipelined_scans += 1;
     }
 
     fn finish_pipeline_refresh(&mut self) {
+        self.decode_pipeline();
+        for (pixel, &shade) in self.pipelined_base.iter().enumerate() {
+            if shade & 4 != 0 {
+                self.pending[Self::portrait(pixel)] = SHADE_RGB565[usize::from(shade & 3)];
+            }
+        }
+        for shade in &mut self.pipelined_base { *shade &= 3; }
+        self.publish();
+    }
+
+    fn decode_pipeline(&mut self) {
         if self.pipelined_scans == 0 { return; }
         for pixel in 0..self.pipelined_wave.len() {
             let history = std::mem::take(&mut self.pipelined_wave[pixel]);
@@ -144,20 +190,20 @@ impl Et047tc1 {
                     (1, 2) => 1,
                     (2, 1) => 2,
                     (2, 2) => 3,
-                    pair => TRANSITIONS[usize::from(*base)].iter()
-                        .position(|&transition| transition == pair).map_or(*base, |shade| shade as u8),
+                    pair => TRANSITIONS[usize::from(*base & 3)].iter()
+                        .position(|&transition| transition == pair).map_or(*base & 3, |shade| shade as u8),
                 }
             } else {
                 (0..6).find_map(|slot| match (history >> (2 * slot)) & 3 {
                     1 => Some(0),
                     2 => Some(3),
                     _ => None,
-                }).unwrap_or(*base)
+                }).unwrap_or(*base & 3)
             };
-            *base = shade;
-            self.pending[Self::portrait(pixel)] = SHADE_RGB565[usize::from(shade)];
+            *base = shade | 4;
         }
         self.pipelined_scans = 0;
+        self.erase_candidate = true;
     }
 
     fn portrait(pixel: usize) -> usize {
@@ -179,8 +225,24 @@ impl Et047tc1 {
     }
 
     pub fn power_off(&mut self) {
-        self.finish_pipeline_scan();
-        self.finish_pipeline_refresh();
+        self.finish_pipeline_scan(true);
+        if self.deferred_neutral {
+            self.finish_pipeline_refresh();
+        }
+        // Unfinished coarse/fine drives physically disturb the pigment, but
+        // the partial optical state cannot be reconstructed on rail loss.
+        // Retain the last completed frame and discard the unfinished drives.
+        self.pipelined_scans = 0;
+        self.neutral_prefix = 0;
+        self.erase_candidate = true;
+        self.deferred_neutral = false;
+        self.pipelined_wave.fill(0);
+        for pixel in 0..self.pipelined_base.len() {
+            if self.pipelined_base[pixel] & 4 != 0 {
+                let red = (self.pending[Self::portrait(pixel)] >> 11) as u8;
+                self.pipelined_base[pixel] = (red + 5) / 10;
+            }
+        }
         self.scanning = false;
         self.line = None;
         for pixel in 0..self.wave.len() { self.finish_pixel(pixel); }
@@ -232,6 +294,7 @@ mod tests {
 
     fn pipeline_scan(panel: &mut Et047tc1, pixel_codes: u8) {
         panel.start_scan();
+        panel.enable_pipelined_scan();
         for row in 0..ROWS {
             if row != 0 { panel.latch(); }
             let mut line = [0; LINE_BYTES];
@@ -239,7 +302,7 @@ mod tests {
             panel.shift(&line);
         }
         assert!(panel.has_pipeline_tail());
-        panel.finish_pipeline_scan();
+        panel.finish_pipeline_scan(true);
     }
 
     #[test]
@@ -269,9 +332,56 @@ mod tests {
         assert_eq!(panel.frame[0], 0);
         assert_eq!(panel.frame[ROWS], 0);
         for _ in 0..3 { pipeline_scan(&mut panel, 0x80); }
+        pipeline_scan(&mut panel, 0);
         panel.power_off();
         assert_eq!(panel.frame[0], 0xffff);
         assert_eq!(panel.frame[ROWS], 0);
+    }
+
+    #[test]
+    fn clear_white_preamble_is_internal_and_neutral_coarse_slots_are_counted() {
+        let mut panel = Et047tc1::default();
+        for _ in 0..5 { pipeline_scan(&mut panel, 0x55); }
+        pipeline_scan(&mut panel, 0);
+        assert_eq!(panel.frame[0], 0);
+        let version = panel.version;
+
+        for _ in 0..8 { pipeline_scan(&mut panel, 0xaa); }
+        pipeline_scan(&mut panel, 0); // pre-draw discharge
+        assert_eq!(panel.version, version);
+        assert_eq!(panel.frame[0], 0);
+
+        for _ in 0..5 { pipeline_scan(&mut panel, 0); }
+        pipeline_scan(&mut panel, 0x6a); // light gray and white, from white
+        assert_eq!(panel.version, version);
+        pipeline_scan(&mut panel, 0); // terminal discharge
+        assert_eq!(panel.version, version + 1);
+        assert_eq!(panel.frame[0], 0xad55);
+        assert_eq!(panel.frame[ROWS], 0xffff);
+    }
+
+    #[test]
+    fn differential_update_with_five_all_neutral_coarse_slots() {
+        let mut panel = Et047tc1::default();
+        for _ in 0..5 { pipeline_scan(&mut panel, 0); }
+        pipeline_scan(&mut panel, 0x40); // white -> light gray
+        assert_eq!(panel.version, 0);
+        pipeline_scan(&mut panel, 0);
+        assert_eq!(panel.frame[0], 0xad55);
+        assert_eq!(panel.frame[ROWS], 0xffff);
+    }
+
+    #[test]
+    fn interrupted_drives_retain_last_completed_frame_until_discharge() {
+        for completed_scans in 5..=7 {
+            let mut panel = Et047tc1::default();
+            for _ in 0..5 { pipeline_scan(&mut panel, 0x40); }
+            if completed_scans >= 6 { pipeline_scan(&mut panel, 0x80); }
+            if completed_scans == 7 { pipeline_scan(&mut panel, 0); }
+            panel.power_off();
+            let expected = if completed_scans == 7 { 0x52aa } else { 0xffff };
+            assert_eq!(panel.frame[0], expected, "interrupted after {completed_scans} scans");
+        }
     }
 
 }

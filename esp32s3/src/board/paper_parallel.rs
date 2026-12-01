@@ -42,6 +42,8 @@ pub struct PaperParallel {
     output: u64,
     sd_selected: bool,
     panel_on: bool,
+    spv_fall: Option<VirtualCycle>,
+    pipelined_gate: bool,
     panel_dwell: Option<VirtualCycle>,
     edges: Vec<BoardEdge>,
 }
@@ -54,7 +56,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, panel_dwell: None, edges: Vec::new(),
+            sd_selected: false, panel_on: false, spv_fall: None, pipelined_gate: false, panel_dwell: None, edges: Vec::new(),
         }
     }
 
@@ -114,11 +116,23 @@ impl BoardModel for PaperParallel {
         self.sync_panel_power();
         if self.panel_on && previous & SPV != 0 && self.output & SPV == 0 {
             self.panel_dwell = None;
+            self.spv_fall = Some(cycle);
+            self.pipelined_gate = false;
             self.panel.start_scan();
+        }
+        if previous & CKV != 0 && self.output & CKV == 0 {
+            if let Some(start) = self.spv_fall.take() {
+                // The long SPV-to-CKV setup precedes the pipelined row train.
+                // The latch-per-DMA path holds SPV low for only about 1 us
+                // before dropping CKV. Both can route SPH through LCD_CS.
+                self.pipelined_gate = !self.diy && cycle.saturating_sub(start) >= CPU_HZ / 200_000
+                    && self.output & SPV == 0;
+            }
         }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
             self.panel_dwell = None;
             self.panel.latch();
+            if self.pipelined_gate { self.panel.enable_pipelined_scan(); }
         }
     }
 
@@ -129,8 +143,9 @@ impl BoardModel for PaperParallel {
             && DATA.iter().enumerate().all(|(signal, pin)| pins.data[signal] & (1 << pin) != 0)
         {
             self.panel.shift(bytes);
-            // Give the source driver its inter-scan dwell before accepting a
-            // final row with no LE edge. A normal LE edge cancels the deadline.
+            // Compatibility assumption pending a hardware last-row trace:
+            // the last DMA row remains driven at SPV, rail loss, or dwell.
+            // A normal LE edge cancels the deadline.
             if !self.diy && self.panel.has_pipeline_tail() {
                 self.panel_dwell = Some(self.cycle.saturating_add(CPU_HZ / 500));
             }
@@ -213,7 +228,7 @@ impl BoardModel for PaperParallel {
         } else {
             if self.panel_dwell.is_some_and(|deadline| cycle >= deadline) {
                 self.panel_dwell = None;
-                self.panel.finish_pipeline_scan();
+                self.panel.finish_pipeline_scan(true);
             }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
@@ -224,6 +239,7 @@ impl BoardModel for PaperParallel {
         use esp_soc::json::Json;
         vec![("panel/controller", Json::object([
             ("scan-frames", Json::counter(self.panel.scans)),
+            ("completed-refreshes", Json::counter(self.panel.frames)),
             ("latched-lines", Json::counter(self.panel.latched_lines)),
         ]))]
     }
@@ -231,5 +247,81 @@ impl BoardModel for PaperParallel {
     fn report(&self) -> String {
         format!("[{}] ET047TC1 scans={} refreshes={} powered={} soft-i2c={}",
             self.name(), self.panel.scans, self.panel.frames, self.panel_on, self.i2c.transactions())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive(board: &mut PaperParallel, cycle: VirtualCycle, pins: u64) {
+        board.gpio_output_at(cycle, &[], u64::MAX, pins);
+    }
+
+    fn scan(board: &mut PaperParallel, pipeline: bool, cycle: VirtualCycle, last_row: u8) -> VirtualCycle {
+        let power = OE | BOOST;
+        drive(board, cycle, power | SPV | CKV);
+        drive(board, cycle + 1, power | CKV);
+        let setup = if pipeline { 10 } else { 1 } * (CPU_HZ / 1_000_000);
+        drive(board, cycle + 1 + setup, power);
+        let mut time = cycle + setup + 2;
+        drive(board, time, power | CKV);
+        drive(board, time + 1, power | SPV | CKV);
+        for _ in 0..2 {
+            drive(board, time + 2, power | SPV);
+            drive(board, time + 3, power | SPV | CKV);
+            time += 2;
+        }
+        time += 4;
+        let pins = LcdI80Pins {
+            data: std::array::from_fn(|i| DATA.get(i).map_or(0, |pin| 1 << pin)),
+            write: 1 << 16, select: SPH, dc: 0, width: 8,
+        };
+        for row in 0..540 {
+            drive(board, time, power | SPV | CKV);
+            board.lcd_i80_data(pins, &[if row == 539 { last_row } else { 0 }; 240]);
+            time += 1;
+            if row != 539 {
+                drive(board, time, power | SPV);
+                drive(board, time + 1, power | SPV | LE);
+                drive(board, time + 2, power | SPV);
+                time += 3;
+            }
+        }
+        time
+    }
+
+    #[test]
+    fn delayed_legacy_final_latch_remains_pending() {
+        let mut board = PaperParallel::new(false);
+        let end = scan(&mut board, false, 0, 0x55);
+        assert_eq!(board.next_deadline(), None);
+        let late = end + CPU_HZ / 100;
+        board.advance_to(late);
+        assert_eq!(board.panel.scans, 0);
+        drive(&mut board, late, OE | BOOST | SPV);
+        drive(&mut board, late + 1, OE | BOOST | SPV | LE);
+        assert_eq!(board.panel.latched_lines, 540);
+        assert_eq!(board.panel.scans, 1);
+        assert_eq!(board.panel.version, 0);
+        drive(&mut board, late + 2, 0);
+        assert_eq!(board.panel.frame[0], 0);
+    }
+
+    #[test]
+    fn pipelined_last_row_reaches_the_frame_through_board_dwell() {
+        let mut board = PaperParallel::new(false);
+        let end = scan(&mut board, true, 0, 0x55);
+        let dwell = board.next_deadline().expect("pipelined final row dwell");
+        board.advance_to(dwell);
+        assert_eq!(board.panel.latched_lines, 539);
+        assert_eq!(board.panel.scans, 1);
+        assert_eq!(board.panel.version, 0);
+        scan(&mut board, true, dwell.max(end) + 1, 0);
+        board.advance_to(board.next_deadline().expect("neutral final row dwell"));
+        assert_eq!(board.panel.latched_lines, 1078);
+        assert_eq!(board.panel.version, 1);
+        assert_eq!(board.panel.frame[0], 0);
+        assert_eq!(board.panel.frame[1], 0xffff);
     }
 }
