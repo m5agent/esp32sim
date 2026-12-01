@@ -37,7 +37,7 @@ pub struct Et047tc1 {
     pipelined_scans: usize,
     neutral_prefix: usize,
     erase_candidate: bool,
-    deferred_neutral: bool,
+    full_preamble: bool,
     pipelined: bool,
     pipelined_wave: Vec<u16>,
     pipelined_base: Vec<u8>,
@@ -54,7 +54,7 @@ impl Default for Et047tc1 {
             scan: Vec::with_capacity(LINE_BYTES * ROWS), line: None,
             wave: vec![0; COLUMNS * ROWS], endpoint: vec![0; COLUMNS * ROWS],
             pipelined_scans: 0, neutral_prefix: 0, erase_candidate: true,
-            deferred_neutral: false, pipelined: false, pipelined_wave: vec![0; COLUMNS * ROWS],
+            full_preamble: false, pipelined: false, pipelined_wave: vec![0; COLUMNS * ROWS],
             pipelined_base: vec![3; COLUMNS * ROWS],
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
@@ -66,7 +66,7 @@ impl Et047tc1 {
     pub const HEIGHT: u32 = COLUMNS as u32;
 
     pub fn start_scan(&mut self) {
-        self.finish_pipeline_scan(false);
+        self.finish_pipeline_scan();
         self.pipelined = false;
         self.scan.clear();
         self.line = None;
@@ -108,7 +108,7 @@ impl Et047tc1 {
         self.pipelined && self.scanning && self.line.is_some() && self.scan.len() == LINE_BYTES * (ROWS - 1)
     }
 
-    pub fn finish_pipeline_scan(&mut self, quiescent: bool) {
+    pub fn finish_pipeline_scan(&mut self) {
         if !self.has_pipeline_tail() { return; }
         let Some(line) = self.line.take() else { return; };
         self.scan.extend_from_slice(&line);
@@ -116,11 +116,6 @@ impl Et047tc1 {
         self.scans += 1;
 
         let neutral = self.scan.iter().all(|&byte| byte == 0);
-        if self.deferred_neutral {
-            self.deferred_neutral = false;
-            self.finish_pipeline_refresh();
-            if neutral { return; }
-        }
         if neutral {
             if self.pipelined_scans == 0 {
                 // CLEAR_NONE starts with neutral, and the 2bpp coarse
@@ -131,17 +126,24 @@ impl Et047tc1 {
                 // Keep the conditioned shade internally for the fine drives.
                 self.decode_pipeline();
                 self.neutral_prefix = 1;
-            } else if self.pipelined_scans == 5 && !quiescent {
-                // This may be either the fine slot or a binary discharge.
-                self.deferred_neutral = true;
+            } else if self.pipelined_scans == 5 && !self.full_preamble {
+                // A 2bpp partial can have an entirely neutral fine pass.
+                // Its discharge is the *following* neutral scan. The default
+                // five-pass 1bpp full waveform has a pre-draw discharge.
+                for history in &mut self.pipelined_wave {
+                    *history = (*history << 2) & 0xfff;
+                }
+                self.pipelined_scans = 6;
             } else {
                 self.finish_pipeline_refresh();
             }
             return;
         }
 
-        if std::mem::take(&mut self.neutral_prefix) == 5 {
-            self.pipelined_scans = 5;
+        if self.pipelined_scans == 0 {
+            let prefix = std::mem::take(&mut self.neutral_prefix);
+            self.full_preamble = prefix == 1;
+            if prefix == 5 { self.pipelined_scans = 5; }
         }
         let mut polarity = 0;
         for (index, &byte) in self.scan.iter().enumerate() {
@@ -204,6 +206,7 @@ impl Et047tc1 {
         }
         self.pipelined_scans = 0;
         self.erase_candidate = true;
+        self.full_preamble = false;
     }
 
     fn portrait(pixel: usize) -> usize {
@@ -225,17 +228,14 @@ impl Et047tc1 {
     }
 
     pub fn power_off(&mut self) {
-        self.finish_pipeline_scan(true);
-        if self.deferred_neutral {
-            self.finish_pipeline_refresh();
-        }
+        self.finish_pipeline_scan();
         // Unfinished coarse/fine drives physically disturb the pigment, but
         // the partial optical state cannot be reconstructed on rail loss.
         // Retain the last completed frame and discard the unfinished drives.
         self.pipelined_scans = 0;
         self.neutral_prefix = 0;
         self.erase_candidate = true;
-        self.deferred_neutral = false;
+        self.full_preamble = false;
         self.pipelined_wave.fill(0);
         for pixel in 0..self.pipelined_base.len() {
             if self.pipelined_base[pixel] & 4 != 0 {
@@ -302,7 +302,7 @@ mod tests {
             panel.shift(&line);
         }
         assert!(panel.has_pipeline_tail());
-        panel.finish_pipeline_scan(true);
+        panel.finish_pipeline_scan();
     }
 
     #[test]
@@ -341,6 +341,7 @@ mod tests {
     #[test]
     fn clear_white_preamble_is_internal_and_neutral_coarse_slots_are_counted() {
         let mut panel = Et047tc1::default();
+        pipeline_scan(&mut panel, 0); // CLEAR_NONE pre-draw discharge
         for _ in 0..5 { pipeline_scan(&mut panel, 0x55); }
         pipeline_scan(&mut panel, 0);
         assert_eq!(panel.frame[0], 0);
@@ -381,6 +382,17 @@ mod tests {
             panel.power_off();
             let expected = if completed_scans == 7 { 0x52aa } else { 0xffff };
             assert_eq!(panel.frame[0], expected, "interrupted after {completed_scans} scans");
+        }
+    }
+
+    #[test]
+    fn neutral_fine_slot_cannot_publish_even_on_rail_loss() {
+        for discharges in 1..=2 {
+            let mut panel = Et047tc1::default();
+            for _ in 0..5 { pipeline_scan(&mut panel, 0x40); }
+            for _ in 0..discharges { pipeline_scan(&mut panel, 0); }
+            panel.power_off();
+            assert_eq!(panel.frame[0], if discharges == 2 { 0 } else { 0xffff });
         }
     }
 

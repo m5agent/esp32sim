@@ -228,7 +228,7 @@ impl BoardModel for PaperParallel {
         } else {
             if self.panel_dwell.is_some_and(|deadline| cycle >= deadline) {
                 self.panel_dwell = None;
-                self.panel.finish_pipeline_scan(true);
+                self.panel.finish_pipeline_scan();
             }
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
