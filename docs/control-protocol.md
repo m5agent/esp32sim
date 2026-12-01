@@ -562,3 +562,15 @@ The controller model uses the published firmware protocol. Its drawing path does
 ### CoreS3 RF433T Unit
 
 The `m5stack-cores3+rf433t-unit` profile attaches a protocol observer to Port B GPIO9. It decodes the sync, header, length, payload and tail from the ESP32-S3 RMT transfer used by the stock UIFlow2 RF433T driver. Read `unit-example-state` with `unit:"rf433t-unit"` to inspect the number of accepted frames and the last payload. This fixture observes the controller output in the current session.
+
+### CoreS3 MQTT and MQTTPoE Units
+
+`m5stack-cores3+mqtt-unit` and `m5stack-cores3+mqttpoe-unit` serve the
+original examples' AT protocol over UART1 at 9600 baud, RX18 and TX17.
+Each Unit accepts the documented MQTT server and the `SubTopic` subscription
+in its own session. The fixture has no host network connection.
+
+`mqtt-unit-message` publishes a 1–64-character printable ASCII `message`
+without double quotes after the guest subscribes. The Unit serializes each
+publication as a `+MQRECV` line. `unit-example-state` returns the command,
+delivered byte and publication counters for `mqtt-unit` or `mqttpoe-unit`.
