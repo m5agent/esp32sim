@@ -461,6 +461,15 @@ bytes. The fixtures model the digital UART data plane. Optical output,
 speech recognition, instrument synthesis and acoustics remain outside
 these profiles.
 
+### CoreS3 Finger Unit
+
+`m5stack-cores3+finger-unit` attaches the FPC1020A fixture to Port C.
+It handles the version, user count, add mode, enrollment, match and clear
+commands through UART1 (TX GPIO17, RX GPIO18, 19200 baud). `finger-input`
+accepts `sample-a`, `sample-b` and `release`. The samples are synthetic.
+`unit-example-state` with `unit:"finger-unit"` reports command, enrolled
+user, match and miss counts. Enrollment is discarded with the session.
+
 ### CoreS3 16340 Battery, PPS and RS232 fixtures
 
 The 16340 Battery module exposes the INA226 register interface at I²C

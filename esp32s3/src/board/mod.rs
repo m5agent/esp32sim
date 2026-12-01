@@ -61,6 +61,7 @@ pub mod stopwatch;
 mod stamplc;
 mod stamplc_modbus;
 mod cores3_cardkb;
+mod cores3_finger;
 mod cores3_fingerprint2;
 mod cores3_uart_examples;
 mod stackchan;
@@ -146,6 +147,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+sim7028" => Some(Box::new(Cores3::new().with_nbiot(cores3_nbiot::Chip::Sim7028))),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
+        "m5stack-cores3+finger-unit" => Some(Box::new(Cores3::new().with_finger())),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),
         "m5stack-cores3+laser-tx" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::LaserTx))),
         "m5stack-cores3+midi-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Midi))),
