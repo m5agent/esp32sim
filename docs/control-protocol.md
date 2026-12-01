@@ -36,8 +36,9 @@ The read-only `guest-progress` operation samples cumulative CPU retirement
 without flushing deferred peripheral ticks. It returns `schema_version: 1`,
 `source: "runtime"`, `kind: "retired_instructions"`, and `value` (the sum
 of `cores[].retired`, indexed by zero-based `cores[].id`). Only retired CPU
-instructions contribute. Idle time, trapping instructions, trap entry and
-host function hooks do not. The counts survive core and chip reset.
+instructions contribute. Idle skipping, trapping instructions, trap entry and
+host function hooks do not contribute. The `waiti` or `wfi` instruction
+itself retires once. The counts survive core and chip reset.
 
 `virtual_time_ns` is the scheduler time in nanoseconds. It can advance
 while all CPU cores are idle. `reset_count` counts completed chip reboots

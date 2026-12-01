@@ -72,7 +72,9 @@ impl<S: Soc> Machine<S> {
     /// Read scheduler-accounted CPU progress without changing the machine.
     pub fn guest_progress(&self) -> Json {
         let cores = self.cores.iter().zip(&self.synthetic_retirements).enumerate().map(|(id, (cpu, synthetic))| {
-            (id, cpu.retired_count() - synthetic)
+            let retired = cpu.retired_count();
+            debug_assert!(retired >= *synthetic);
+            (id, retired.saturating_sub(*synthetic))
         }).collect::<Vec<_>>();
         let value = cores.iter().fold(0u64, |total, (_, retired)| total.saturating_add(*retired));
         let virtual_ns = u128::from(self.bus.cycles()) * 1_000_000_000 / u128::from(S::CPU_HZ);

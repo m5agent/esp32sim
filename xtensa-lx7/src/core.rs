@@ -17,7 +17,10 @@ impl emu_core::Core for Cpu {
     fn set_pc(&mut self, pc: u32) { self.pc = pc; }
     fn waiting(&self) -> bool { self.waiting }
     fn insn_count(&self) -> u64 { self.insn_count }
-    fn retired_count(&self) -> u64 { self.insn_count - self.trapping_insns }
+    fn retired_count(&self) -> u64 {
+        debug_assert!(self.insn_count >= self.trapping_insns);
+        self.insn_count.saturating_sub(self.trapping_insns)
+    }
     fn set_irq(&mut self, lines: u32) {
         let rising = lines & !self.ext_irq_lines & (INTTYPE_EDGE | INTTYPE_NMI);
         self.interrupt = (self.interrupt & !INTTYPE_LEVEL) | (lines & INTTYPE_LEVEL) | rising;
@@ -65,6 +68,8 @@ impl emu_core::Core for Cpu {
         let ra = self.get_ar(w);
         self.set_ar(w + 2, v);
         self.pc = (ra & 0x3fff_ffff) | (self.pc & 0xc000_0000);
+        // Account every host-side insn_count bump through the machine's
+        // step_core or step_blocks wrapper so guest progress excludes it.
         self.insn_count += 1; self.advance_ccount(1);
     }
     fn disasm(&self, pc: u32, bytes: [u8; 4]) -> String { crate::disasm::format(&crate::decode::decode(pc, bytes)) }
