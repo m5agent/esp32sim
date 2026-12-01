@@ -31,7 +31,9 @@ fn codes(mode: Mode, old: &[u8], new: &[u8], w: usize, h: usize) -> Trace {
                         if clipped && !rect(i) {0} else if p == 0 {1} else if c == 0 {2} else {3}).collect(),5);
                 }
                 Mode::Full4(_) => {
-                    for pass in 0..8 {trace.push(new.iter().map(|&p| MATRIX[p as usize][pass]-b'0').collect());}
+                    for (pass, _) in MATRIX[0].iter().enumerate() {
+                        trace.push(new.iter().map(|&p| MATRIX[p as usize][pass] - b'0').collect());
+                    }
                 }
                 _ => {
                     // 2bpp overwrites the rectangle mask with its LUT and loops over all rows.

@@ -79,8 +79,8 @@ impl Wire {
             let mut bytes = [0; 256];
             if self.tile || row < H {
                 let start = (row % H) * W;
-                let pixels = symbols[start..start + W].chunks_exact(4);
-                for (dst, pixels) in bytes[..240].iter_mut().zip(pixels.cycle().take(if self.tile { 240 } else { W / 4 })) {
+                let (pixels, _) = symbols[start..start + W].as_chunks::<4>();
+                for (dst, pixels) in bytes[..240].iter_mut().zip(pixels.iter().cycle().take(if self.tile { 240 } else { W / 4 })) {
                     *dst = pixels[0] << 6 | pixels[1] << 4 | pixels[2] << 2 | pixels[3];
                 }
             }
@@ -193,7 +193,7 @@ fn r7_zero_fine_diff2_then_each_clear_mode() {
                 let off_ok = { wire.off(); wire.pixels() == final_frame };
                 let leaks = erase_leaks(&wire.seen, boundary, &render(&erased), &prior, &final_frame);
                 cases += 1;
-                let late = held_at.map_or(true, |us| us > deadline);
+                let late = held_at.is_none_or(|us| us > deadline);
                 if held != final_frame || !off_ok || (!leaks.is_empty() && !drop && pause < 100_000) || late {
                     failures.push((clear, drop, pause, held[0], off_ok, held_at, late, leaks));
                 }

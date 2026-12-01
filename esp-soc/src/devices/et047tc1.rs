@@ -239,7 +239,7 @@ impl Et047tc1 {
         // one polarity for each block of eight passes.
         if !matches!(polarity, 1 | 2) || self.draw_scans >= 32 {
             self.erase_like = false;
-        } else if self.draw_scans % 8 == 0 {
+        } else if self.draw_scans.is_multiple_of(8) {
             self.erase_signature = (self.erase_signature << 2) | polarity;
         } else {
             self.erase_like = self.erase_signature & 3 == polarity;

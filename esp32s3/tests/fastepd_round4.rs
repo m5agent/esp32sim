@@ -55,7 +55,8 @@ impl Wire {
             self.drive(PWR | SPV | CKV);
             let mut bytes = [0;256];
             if row < H {
-                for (dst, pixels) in bytes.iter_mut().zip(symbols[row*W..(row+1)*W].chunks_exact(4)) {
+                let (pixels, _) = symbols[row * W..(row + 1) * W].as_chunks::<4>();
+                for (dst, pixels) in bytes.iter_mut().zip(pixels) {
                     *dst = pixels[0]<<6 | pixels[1]<<4 | pixels[2]<<2 | pixels[3];
                 }
             }
@@ -243,7 +244,7 @@ fn smooth_four_bit_has_no_neutral_before_the_matrix() {
     for drop in [false,true] {
         let mut p = Wire::new();
         for _ in 0..5 { p.scan(&[2;N], 540, true, false); }
-        for pass in 0..8 {
+        for (pass, _) in MATRIX[0].iter().enumerate() {
             let symbols = shades.iter().map(|&s| MATRIX[s as usize][pass] - b'0').collect::<Vec<_>>();
             p.scan(&symbols, 540, true, true);
         }

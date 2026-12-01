@@ -34,11 +34,11 @@ fn emit(panel: &mut Et047tc1, trace: &[Vec<u8>]) {
     panel.burst_active = true;
     for scan in trace {
         panel.scan.clear();
-        panel.scan.extend(scan.chunks_exact(4).map(|p| p[0] << 6 | p[1] << 4 | p[2] << 2 | p[3]));
-        for (row, symbols) in scan.chunks_exact(WIDTH).enumerate() {
+        let (groups, _) = scan.as_chunks::<4>();
+        panel.scan.extend(groups.iter().map(|p| p[0] << 6 | p[1] << 4 | p[2] << 2 | p[3]));
+        for (row, _) in scan.as_chunks::<WIDTH>().0.iter().enumerate() {
             let packed = &panel.scan[row * WIDTH / 4..(row + 1) * WIDTH / 4];
             let line: [u8; WIDTH / 4] = packed.try_into().unwrap();
-            assert_eq!(symbols.len(), WIDTH);
             panel.integrate_line(row * WIDTH / 4, &line);
         }
         panel.record_pipeline_pass();
@@ -100,7 +100,7 @@ fn independent_default_oracle_matches_16384_updates() {
             }).collect::<Vec<_>>();
             let before = panel.version;
             emit(&mut panel, &codes(mode, &old, &new, WIDTH, HEIGHT));
-            if prng(&mut seed) % 4 == 0 { panel.power_off(); } else { panel.settle_pipeline_refresh(); }
+            if prng(&mut seed).is_multiple_of(4) { panel.power_off(); } else { panel.settle_pipeline_refresh(); }
             let expected = new.iter().map(|&value| rgb(value * 5)).collect::<Vec<_>>();
             assert_eq!(frame(&panel), expected, "sequence={sequence} step={step} mode={mode:?}");
             assert_eq!(panel.version - before, u64::from(old != new), "sequence={sequence} step={step} mode={mode:?}");

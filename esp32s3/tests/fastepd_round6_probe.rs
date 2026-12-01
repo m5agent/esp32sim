@@ -69,8 +69,8 @@ impl Wire {
             let mut bytes = [0;256];
             if self.tile || row < H {
                 let start = (row % H) * W;
-                let pixels = symbols[start..start + W].chunks_exact(4);
-                for (dst, pixels) in bytes[..240].iter_mut().zip(pixels.cycle().take(if self.tile {240} else {W/4})) {
+                let (pixels, _) = symbols[start..start + W].as_chunks::<4>();
+                for (dst, pixels) in bytes[..240].iter_mut().zip(pixels.iter().cycle().take(if self.tile {240} else {W/4})) {
                     *dst = pixels[0]<<6 | pixels[1]<<4 | pixels[2]<<2 | pixels[3];
                 }
             }

@@ -57,7 +57,8 @@ impl Wire {
             self.drive(PWR | SPV | CKV);
             let mut bytes = [0;256];
             if row < H {
-                for (dst, pixels) in bytes.iter_mut().zip(symbols[row*W..(row+1)*W].chunks_exact(4)) {
+                let (pixels, _) = symbols[row * W..(row + 1) * W].as_chunks::<4>();
+                for (dst, pixels) in bytes.iter_mut().zip(pixels) {
                     *dst = pixels[0]<<6 | pixels[1]<<4 | pixels[2]<<2 | pixels[3];
                 }
             }
@@ -148,7 +149,7 @@ fn smooth4(white: bool, levels: &[u8]) -> Trace {
 #[test]
 fn erase_discharge_quiet_from_clean_burst() {
     let mut unexpected = Vec::new();
-    for clear in 1..=4 {
+    for (clear, erase_passes) in CLEAR.iter().enumerate().take(5).skip(1) {
         for gap in [1_000, 3_000, 5_000, 50_000, 150_000] {
             let mut wire = Wire::new();
             let initial = [7; N];
@@ -157,7 +158,7 @@ fn erase_discharge_quiet_from_clean_burst() {
             let before = wire.version();
             let shade = [4; N];
             let trace = pinned(&shade, clear);
-            let erase_end = CLEAR[clear].len() * 8 + 1;
+            let erase_end = erase_passes.len() * 8 + 1;
             emit_explicit(&mut wire, &trace[..erase_end]);
             wire.wait(gap);
             let after_erase = wire.version();
