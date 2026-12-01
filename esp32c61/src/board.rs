@@ -99,6 +99,7 @@ impl BoardModel for CoreMatrix {
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.advance_audio(cycle);
         self.cycle = cycle;
+        self.motion.cycle.store(cycle, Ordering::Relaxed);
         if self.power_release.is_some_and(|due| cycle >= due) {
             self.pm1.borrow_mut().set_power_key_pressed(false);
             self.power_release = None;
