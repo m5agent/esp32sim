@@ -799,7 +799,7 @@ impl BoardModel for Cores3 {
             || (matches!(verb, "cardkb-key" | "unit-example-state") && self.cardkb.is_some())
             || (matches!(verb, "fingerprint2-input" | "unit-example-state") && self.fingerprint2.is_some())
             || self.uart_example.as_ref().is_some_and(|unit|
-                verb == "unit-example-state" || (verb == "uart-example-sample" && unit.kind == cores3_uart_examples::Kind::Asr))
+                verb == "unit-example-state" || (verb == "uart-example-sample" && matches!(unit.kind, cores3_uart_examples::Kind::Asr | cores3_uart_examples::Kind::Ecg)))
             || (self.stackchan.is_some() && StackChan::accepts_command(verb))
     }
     fn board_command(&mut self, cycle: VirtualCycle, verb: &str, args: &[&str]) -> bool {
@@ -868,7 +868,7 @@ impl BoardModel for Cores3 {
             }),
             ("cardkb-key", [key]) => self.cardkb.as_ref().is_some_and(|keyboard| keyboard.borrow_mut().queue(key)),
             ("fingerprint2-input", [action]) => self.fingerprint2.as_mut().is_some_and(|sensor| sensor.input(action)),
-            ("uart-example-sample", [sample]) => self.uart_example.as_mut().is_some_and(|unit| unit.asr_sample(cycle, sample)),
+            ("uart-example-sample", [sample]) => self.uart_example.as_mut().is_some_and(|unit| unit.sample(cycle, sample)),
             ("ultrasonic-distance", [value]) => self.ultrasonic.as_mut().is_some_and(|sensor| sensor.borrow_mut().set_distance(value)),
             ("dual-kmeter-temperature", [value]) => hw.dual_kmeter.as_mut().is_some_and(|meter| meter.set_temperature(value)),
             ("pwrkey", [ms]) => ms.parse().is_ok_and(|ms| hw.pmic.press_key(ms)),

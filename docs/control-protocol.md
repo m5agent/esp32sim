@@ -515,3 +515,7 @@ registers on the same bus at 0x18. The fixture
 independent 16-bit feedback readings. They read zero while the guest has
 disabled the fan. `unit-example-state` reports the actual register reads and
 writes, output settings and fixture feedback.
+
+### CoreS3 ECG Module
+
+The `m5stack-cores3+ecg-module` profile attaches a UART1 fixture at 115,200 baud. The guest's TX is GPIO1 and its RX is GPIO7. Send `{"t":"uart-example-sample","sample":"sample-a"}` or `sample-b` to deliver eight synthetic frames in the format consumed by the official ECG driver. Each frame includes a 16-bit sample and a configured rate of 72 or 105. The command is rejected for an unconnected fixture or while a burst is pending. The `ecg-module` state reports UART traffic. These synthetic samples exercise the protocol and guest display.

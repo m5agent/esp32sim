@@ -147,6 +147,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+laser-tx" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::LaserTx))),
         "m5stack-cores3+midi-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Midi))),
         "m5stack-cores3+synth-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Synth))),
+        "m5stack-cores3+ecg-module" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Ecg))),
         "m5stack-cores3+asr-unit" => Some(Box::new(Cores3::new().with_uart_example(cores3_uart_examples::Kind::Asr))),
         "m5stack-cores3+ultrasonic-i2c" => Some(Box::new(Cores3::new().with_ultrasonic())),
         "m5stack-cores3+relay" => Some(Box::new(Cores3::new().with_relay())),
