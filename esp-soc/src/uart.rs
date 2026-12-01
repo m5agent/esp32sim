@@ -72,10 +72,17 @@ impl UartPins {
 }
 
 pub fn uart_pin_input(uarts: &mut [Uart], input: &UartInput, routes: &[UartRoute]) {
+    uart_pin_input_with(uarts, input, routes, |uart, data, _| uart.wire_input(data));
+}
+
+pub fn uart_pin_input_with(
+    uarts: &mut [Uart], input: &UartInput, routes: &[UartRoute],
+    receive: impl Fn(&mut Uart, &[u8], u32),
+) {
     if input.data.is_empty() { return; }
     for (uart, route) in uarts.iter_mut().zip(routes) {
         if route.rx_pin != Some(input.pin) { continue; }
-        if route.matches_baud(input.baud) { uart.wire_input(&input.data); }
+        if route.matches_baud(input.baud) { receive(uart, &input.data, route.baud.unwrap_or(input.baud)); }
         else { uart.int_raw |= INT_FRM_ERR; }
     }
 }

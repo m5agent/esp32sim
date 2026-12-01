@@ -557,7 +557,10 @@ impl Peripherals {
 
     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
-        esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
+        let cycle = self.clock.cycles();
+        esp_soc::uart::uart_pin_input_with(&mut self.uart, input, &routes, |uart, data, baud| {
+            uart.wire_input_s3(data, cycle, CPU_HZ, baud);
+        });
     }
 
     /// TinyUSB dwc2_type.h puts the data ports on separate 4 KiB pages after the core.

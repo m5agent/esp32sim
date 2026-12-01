@@ -13,9 +13,15 @@ pub const INT_FRM_ERR: u32 = 1 << 3;
 const INT_RXFIFO_OVF: u32 = 1 << 4;
 /// RXFIFO_TOUT (bit 8 on the S3/C3/C6 maps): silicon raises it once the line has been idle for
 /// rx_tout_thrhd symbols with bytes still in the FIFO. The IDF / Arduino drivers rely on it to
-/// pick up short messages below rxfifo_full_thrhd (a one-character command). Modelled as a level
-/// with no idle delay: raised while the FIFO holds bytes, so the driver's ISR drains them.
+/// pick up short messages below rxfifo_full_thrhd. Untimed input retains the
+/// immediate level. Clocked ESP32-S3 pin input uses the programmed idle time.
 const INT_RXFIFO_TOUT: u32 = 1 << 8;
+// ESP-IDF v5.5.5 ESP32-S3 uart_reg.h and uart_ll.h. The hardware threshold is
+// in bit periods. uart_hal_set_rx_timeout converts the driver's symbols first.
+const S3_RX_TOUT_EN: u32 = 1 << 23; // CONF1
+const S3_MEM_CONF: u32 = 0x60;
+const S3_RX_TOUT_THRHD_S: u32 = 17;
+const S3_RX_TOUT_THRHD_V: u32 = 0x3ff;
 const INT_TX_DONE: u32 = 1 << 14;
 /// Ordinary UART transmit completes immediately. RS485 clears TX_DONE between sends.
 const INT_ALWAYS: u32 = INT_TXFIFO_EMPTY | INT_TX_DONE;
@@ -45,9 +51,9 @@ impl UartLayout {
 }
 
 // ------------------------------------------------------------------ UART
-pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool }
+pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64> }
 impl Uart {
-    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false } }
+    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None } }
     /// Bytes from the host into the receive FIFO; what does not fit is dropped and flagged RXFIFO_OVF.
     pub fn host_input(&mut self, data: &[u8]) {
         if self.autobaud_on() { self.edges = self.edges.saturating_add(9 * data.len() as u32).min(0x3ff); }
@@ -72,6 +78,24 @@ impl Uart {
     /// is kept (the overflow check then happens when they are released).
     pub fn wire_input(&mut self, data: &[u8]) {
         if self.queue.is_empty() { self.host_input(data); } else { self.queue.extend(data); }
+    }
+    /// Pin input contains completed characters. Restart the idle timer on the
+    /// last character while keeping a previously latched interrupt until clear.
+    pub fn wire_input_s3(&mut self, data: &[u8], now: u64, cpu_hz: u64, baud: u32) {
+        if data.is_empty() || baud == 0 { return; }
+        self.timed_rx = true;
+        let bits = (self.ram.read(S3_MEM_CONF) >> S3_RX_TOUT_THRHD_S) & S3_RX_TOUT_THRHD_V;
+        self.rx_timeout_at = (self.ram.read(0x24) & S3_RX_TOUT_EN != 0 && bits != 0)
+            .then(|| now.saturating_add((cpu_hz * u64::from(bits)).div_ceil(u64::from(baud))));
+        self.wire_input(data);
+    }
+    pub fn rx_timeout_deadline(&self) -> Option<u64> { self.rx_timeout_at }
+    pub fn tick_rx_timeout(&mut self, now: u64) -> bool {
+        if self.rx_timeout_at.is_none_or(|deadline| now < deadline) { return false; }
+        self.rx_timeout_at = None;
+        if self.rx.is_empty() || self.ram.read(0x24) & S3_RX_TOUT_EN == 0 { return false; }
+        self.int_raw |= INT_RXFIFO_TOUT;
+        true
     }
     /// Host bytes waiting for room in the FIFO: the only case in which `advance` has work.
     pub fn has_queued(&self) -> bool { !self.queue.is_empty() }
@@ -122,7 +146,7 @@ impl Uart {
     }
     fn refresh_rx_full(&mut self) {
         if self.rx.len() >= self.rx_full_threshold() { self.int_raw |= INT_RXFIFO_FULL; }
-        if !self.rx.is_empty() { self.int_raw |= INT_RXFIFO_TOUT; }
+        if !self.timed_rx && !self.rx.is_empty() { self.int_raw |= INT_RXFIFO_TOUT; }
     }
     /// Configured baud, including the fractional UART and source-clock dividers.
     /// `clock` is CLK_CONF on S3/C3 or PCR_UARTn_SCLK_CONF on C6.
@@ -172,6 +196,10 @@ impl Uart {
             0x0 => {
                 let b = self.rx.pop_front().map(|b| b as u32).unwrap_or(0);
                 self.lower_rx_full_when_drained();
+                if self.rx.is_empty() {
+                    self.timed_rx = false;
+                    self.rx_timeout_at = None;
+                }
                 b
             }
             0x4 => self.int_raw,
@@ -203,7 +231,11 @@ impl Uart {
                 self.ram.write(off, v);
             }
             0x20 => {
-                if v & self.layout.rxfifo_rst != 0 { self.rx.clear(); }
+                if v & self.layout.rxfifo_rst != 0 {
+                    self.rx.clear();
+                    self.timed_rx = false;
+                    self.rx_timeout_at = None;
+                }
                 let ab = self.layout.autobaud_en;
                 if ab != 0 && v & ab != 0 && self.ram.read(off) & ab == 0 { self.edges = 0; }   // detector restarts
                 self.ram.write(off, v);
@@ -267,6 +299,24 @@ impl EnaLatency {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s3_pin_rx_timeout_expires_after_the_last_complete_character() {
+        let mut uart = Uart::new(UartLayout::S3);
+        uart.write(0x24, S3_RX_TOUT_EN | 120);
+        uart.write(S3_MEM_CONF, 20 << S3_RX_TOUT_THRHD_S);
+        uart.write(0x0c, INT_RXFIFO_TOUT);
+        uart.wire_input_s3(&[0xc0], 0, 80_000_000, 100_000);
+        assert_eq!(uart.rx_timeout_deadline(), Some(16_000));
+        assert!(!uart.irq() && !uart.tick_rx_timeout(8_000));
+        uart.wire_input_s3(&[0x21], 8_000, 80_000_000, 100_000);
+        assert_eq!(uart.rx_timeout_deadline(), Some(24_000));
+        assert!(!uart.tick_rx_timeout(23_999));
+        assert!(uart.tick_rx_timeout(24_000) && uart.irq());
+        assert_eq!([uart.read(0), uart.read(0)], [0xc0, 0x21]);
+        uart.write(0x10, INT_RXFIFO_TOUT);
+        assert!(!uart.irq());
+    }
+
     #[test]
     fn rs485_transmit_done_is_latched_until_cleared() {
         let mut uart = Uart::new(UartLayout::S3);

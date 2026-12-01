@@ -998,7 +998,10 @@ impl SocBus {
             let until = u64::from(self.tick_pending).saturating_add(deadline.saturating_sub(self.cycles));
             budget = budget.min(until.clamp(1, u64::from(MAX_TICK_DEFER)) as u32);
         }
-        if let Some(deadline) = self.board.next_deadline().into_iter().chain(self.periph.rmt.rx_deadline()).min() {
+        if let Some(deadline) = self.board.next_deadline().into_iter()
+            .chain(self.periph.rmt.rx_deadline())
+            .chain(self.periph.uart.iter().filter_map(|u| u.rx_timeout_deadline()))
+            .min() {
             let until_deadline = u64::from(self.tick_pending)
                 .saturating_add(deadline.saturating_sub(self.cycles))
                 .clamp(1, u64::from(cap));
@@ -1074,6 +1077,9 @@ impl SocBus {
             for input in self.board.uart_rx(self.cycles) {
                 self.periph.uart_pin_input(&input);
                 self.irq_dirty = true;
+            }
+            for uart in &mut self.periph.uart {
+                self.irq_dirty |= uart.tick_rx_timeout(self.cycles);
             }
         }
         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
