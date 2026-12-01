@@ -168,14 +168,16 @@ impl BoardModel for PaperParallel {
             self.panel_terminal = None;
             self.padded_rows = 0;
             self.row_latched = true;
-            let discharge = self.panel.pipeline_discharge_id();
-            self.panel.start_scan();
-            self.notice_panel_discharge(discharge, cycle, false);
+            // Measure the previous row before completing an inferred
+            // discharge. That completion can re-arm the idle timer.
             if let Some(deadline) = self.panel_idle {
                 let last_row = deadline.saturating_sub(PANEL_IDLE_CYCLES);
                 self.panel_max_gap = self.panel_max_gap.max(cycle.saturating_sub(last_row));
                 self.panel_idle = Some(cycle.saturating_add(PANEL_IDLE_CYCLES));
             }
+            let discharge = self.panel.pipeline_discharge_id();
+            self.panel.start_scan();
+            self.notice_panel_discharge(discharge, cycle, false);
         }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
             self.panel_dwell = None;
