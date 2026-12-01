@@ -1,0 +1,800 @@
+   Compiling emu-core v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/emu-core)
+   Compiling esp-periph v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/esp-periph)
+   Compiling xtensa-lx7 v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/xtensa-lx7)
+   Compiling esp-soc v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/esp-soc)
+   Compiling esp32s3 v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/esp32s3)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.46s
+     Running unittests src/lib.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp-soc/1cd0fadbe86f41b3/out/esp_soc-1cd0fadbe86f41b3)
+
+running 315 tests
+test ble::peer::tests::central_discovers_reads_writes_subscribes_and_receives_notifications ... ok
+test ble::peer::tests::full_controller_commands_do_not_queue_in_hci_mode ... ok
+test ble::peer::tests::hex_bytes_and_read_by_type_preserve_wire_values ... ok
+test ble::peer::tests::acl_reassembly_rejects_bad_lengths_and_virtual_peripheral_answers_att ... ok
+test ble::peer::tests::commands_wait_for_advertising_and_serialize_att ... ok
+test ble::log::tests::lines_are_kept_in_order_once_asked_and_the_overflow_is_counted ... ok
+test ble::peer::tests::deferred_controller_is_bounded_and_pending_commands_survive ... ok
+test ble::peer::tests::a_running_scan_hears_a_new_list_at_once_and_a_stopped_one_nothing ... ok
+test ble::peer::tests::a_scan_reports_the_devices_around_after_the_virtual_peer ... ok
+test ble::peer::tests::ll_privacy_is_reported_and_the_resolving_list_answers_as_on_an_s3 ... ok
+test ble::peer::tests::malformed_commands_and_discovery_do_not_advance_state ... ok
+test ble::peer::tests::peer_works_with_a_different_timed_controller ... ok
+test ble::peer::tests::the_devices_around_survive_a_guest_reset ... ok
+test ble::peer::tests::uuid_read_discovers_handles_and_rejects_invalid_ranges ... ok
+test ble::peer::tests::nearby_specs_parse_with_defaults_and_their_own_addresses ... ok
+test ble::peer::tests::uuid_read_validates_pages_permissions_and_errors ... ok
+test board::tests::dedicated_sd_pins_route_commands_and_release_miso ... ok
+test ble::peer::tests::initialization_advertising_and_scanning_use_standard_packets ... ok
+test camera::ov3660::tests::sccb_big_endian_address_and_geometry_follow_programmed_registers ... ok
+test camera::tests::camera_shared_model_needs_no_soc_and_preserves_frame_cache ... ok
+test camera::tests::host_jpeg_is_separate_verbatim_and_size_checked ... ok
+test devices::aw32001::tests::charge_state_tracks_supply_enable_and_voltage ... ok
+test devices::aw88298::tests::reset_endianness_power_mute_and_volume ... ok
+test devices::aw9523::tests::direction_output_interrupt_and_software_reset ... ok
+test devices::axp192::tests::adc_is_gated_and_voltage_and_current_have_distinct_packing ... ok
+test devices::axp192::tests::stick_registers_control_display_rails_power_key_and_supply ... ok
+test camera::tests::compatibility_pattern_preserves_wire_order_and_advances_past_four_bands ... ok
+test devices::axp2101::tests::battery_status_and_adc_enable ... ok
+test devices::axp2101::tests::key_irqs_are_timed_masked_and_write_one_to_clear ... ok
+test devices::axp2101::tests::power_off_and_debounced_irq_power_on ... ok
+test devices::bm8563::tests::alarm_compares_enabled_bcd_fields_at_minute_boundaries ... ok
+test devices::bm8563::tests::calendar_set_snapshot_leap_day_and_stop ... ok
+test devices::bm8563::tests::countdown_reloads_and_asserts_level_irq_until_cleared ... ok
+test devices::bmi270::tests::chip_id_and_reset_values ... ok
+test devices::bmi270::tests::data_registers_follow_power_and_range ... ok
+test devices::bmi270::tests::feature_pages ... ok
+test devices::bmi270::tests::init_handshake_needs_the_whole_config_file ... ok
+test devices::bmi270::tests::m5unified_aux_setup_and_combined_data_read ... ok
+test devices::bmi270::tests::m5unified_combined_read_without_aux_sensor ... ok
+test devices::bmm150::tests::compensated_field_is_what_the_board_set ... ok
+test devices::bmm150::tests::forced_sample_survives_config_reads_and_clears_ready_after_data_read ... ok
+test devices::bmm150::tests::scripted_motion_turns_the_field ... ok
+test devices::bmm150::tests::soft_reset_and_presets ... ok
+test devices::bmm150::tests::suspend_hides_everything_but_power_control ... ok
+test devices::bmp280::tests::a_different_sample_changes_the_reported_value ... ok
+test devices::bmp280::tests::a_non_magic_reset_write_and_read_only_writes_change_nothing ... ok
+test devices::bmp280::tests::a_sample_staged_in_normal_mode_is_visible_without_another_write ... ok
+test devices::bmp280::tests::chip_id_and_calibration_read_back ... ok
+test devices::bmp280::tests::data_registers_hold_the_reset_value_until_a_measurement_covers_a_channel ... ok
+test devices::bmp280::tests::default_samples_compensate_to_the_datasheet_example_exactly ... ok
+test devices::bmp280::tests::esp_idf_lib_is_measuring_never_reports_busy ... ok
+test devices::bmp280::tests::forced_measurement_completes_on_write_and_data_is_contiguous ... ok
+test devices::bmp280::tests::interleaved_config_and_ctrl_writes_land_in_their_own_registers ... ok
+test devices::bmp280::tests::read_only_registers_ignore_writes_and_soft_reset_restores ... ok
+test devices::bq27220::tests::measurement_is_signed_little_endian_and_coherent ... ok
+test devices::cc1101::tests::strobes_fifo_and_status ... ok
+test devices::co5300::cs_frames_bytewise_commands_and_preserves_pixel_data_prefix ... ok
+test devices::co5300::tests::alternating_ste_zero_and_320_recovers_the_synthetic_scan ... ok
+test devices::co5300::tests::combined_gpspi_parameter_and_color_phases_update_panel_pixels ... ok
+test camera::gc0308::tests::window_and_fractional_subsampling ... ok
+test devices::co5300::tests::physical_x_offset_maps_the_full_panel_width_to_the_framebuffer ... ok
+test devices::co5300::tests::scan_deadline_overflow_does_not_wrap_time ... ok
+test devices::co5300::tests::scan_edges_keep_their_timestamps_when_advanced_in_one_batch ... ok
+test devices::co5300::tests::software_reset_clears_the_panel_parser_window_and_framebuffer ... ok
+test devices::co5300::tests::split_gpspi_commands_and_parameters_place_partial_updates_in_the_window ... ok
+test devices::co5300::tests::ste_changes_mid_scan_select_the_next_crossing_without_restarting_phase ... ok
+test devices::co5300::tests::tear_commands_split_parameters_disable_and_reset_keep_scan_configuration ... ok
+test devices::dcs_panel::tests::a_window_fills_x_fastest_and_wraps ... ok
+test devices::dcs_panel::tests::madctl_mirrors_and_swaps_axes ... ok
+test devices::dcs_panel::tests::mirrored_window_discards_pixels_outside_gram ... ok
+test devices::dcs_panel::tests::reset_keeps_the_ram_and_the_dc_line ... ok
+test devices::dcs_panel::tests::st7789_ramctrl_selects_the_pixel_byte_order ... ok
+test devices::enviii::tests::sht30_snapshots_both_words_on_the_measurement_command ... ok
+test devices::es7210::tests::identity_reset_clocks_and_adc_power ... ok
+test devices::ed2208::tests::auto_refresh_publishes_only_its_window_after_busy ... ok
+test devices::es8311::tests::m5unified_callbacks_gate_each_pcm_direction ... ok
+test devices::es8311::tests::control_ports_share_registers_and_id_is_read_only ... ok
+test devices::et047tc1::review_audit::four_bit_matrix_and_source_specific_clear_and_row_behavior ... ok
+test devices::et047tc1::review_audit::missing_binary_preamble_recovers_at_rail_drop_and_differential_across_rails ... ok
+test camera::gc0308::tests::chip_id_page_and_soft_reset ... ok
+test devices::co5300::tests::window_boundaries_clip_at_both_board_geometries ... ok
+test devices::co5300::tests::stopwatch_split_ramwr_ramwrc_strips_keep_the_468_column_stride ... ok
+test camera::gc0308::tests::qvga_formats_orientation_and_cache ... ok
+test devices::ft5x06::tests::points_read_as_the_driver_decodes_them ... ok
+test devices::ina226::tests::conversion_scaling_one_shot_and_read_to_clear ... ok
+test devices::et047tc1::tests::gray_signature_survives_sixteen_trailing_idle_scans ... ok
+test devices::ina3221::tests::channels_encode_independent_signed_shunts_and_bus_values ... ok
+test devices::ip5306::tests::basic_firmware_writes_preserve_reserved_bits_and_charge_enable_without_a_cell ... ok
+test devices::ip5306::tests::gauge_and_charge_flags_follow_inputs_and_charge_enable ... ok
+test devices::ip5306::tests::stick_supply_updates_the_gauge_and_boost_with_the_same_registers ... ok
+test devices::lm75b::tests::lm75b_register_preserves_signed_eighth_degree_values ... ok
+test devices::lp5562::tests::w_output_requires_direct_mapping_and_chip_enable ... ok
+test devices::ltr553::tests::mode_controls_channel_order_and_status ... ok
+test devices::mfrc522::tests::no_card_and_two_card_uids_through_fifo ... ok
+test devices::mpu6886::tests::data_burst_latches_and_clips_signed_samples ... ok
+test devices::lepton::tests::cci_sync_and_two_vospi_scenes ... ok
+test devices::co5300::tests::bulk_pixel_bytes_match_the_per_byte_walk ... ok
+test devices::mpu6886::tests::id_power_ranges_and_big_endian_bursts ... ok
+test devices::mpu6886::tests::scalar_control_and_guest_burst_share_sample ... ok
+test devices::mpu9250::tests::raw_fifo_and_bypass_follow_register_settings ... ok
+test devices::nec::tests::decodes_extended_address_and_rejects_bad_leader_or_command_checksum ... ok
+test devices::pi4ioe5v6408::tests::drive_tristate_and_read_to_clear_irq ... ok
+test devices::rx8130::tests::rx8130_calendar_rollover_and_timer_flags_use_virtual_time ... ok
+test devices::scscl::tests::addressed_reads_motion_and_checksum_rejection ... ok
+test devices::scscl::tests::checksum_rejects_write_and_header_bytes_are_valid_payload ... ok
+test devices::scscl::tests::resynchronizes_after_garbage_and_invalid_length ... ok
+test devices::radio_peer::tests::capture_time_and_final_frames_survive_different_guest_rates ... ok
+test devices::scscl::tests::split_frame_survives_gaps_at_every_byte_boundary ... ok
+test devices::sh1107::tests::page_write_and_scan_commands ... ok
+test devices::sht40::tests::measure_has_crc_delay_and_changes_with_input ... ok
+test devices::spi_bitbang::tests::bytes_assemble_msb_first_on_rising_clock_while_selected ... ok
+test devices::st25r3916::tests::injected_tag_anticollision_and_halt ... ok
+test devices::st25r3916::tests::target_selection_uses_config_and_delivers_read_frames ... ok
+test devices::sx1262::tests::split_fifo_phase_and_dio1 ... ok
+test devices::sx1262::tests::read_version_after_reset ... ok
+test devices::tca8418::tests::matrix_press_release_and_interrupt_clear_after_drain ... ok
+test devices::tca8418::tests::overflow_retains_oldest_by_default_and_wraps_when_configured ... ok
+test devices::tmp105::tests::repeated_start_preserves_pointer_and_resolution_controls_temperature_bytes ... ok
+test devices::ws2812::parallel_tests::parallel_lanes_mirrors_and_reset_boundaries_reach_existing_boards ... ok
+test devices::ws2812::tests::a_map_must_be_a_permutation - should panic ... ok
+test devices::ws2812::tests::a_map_places_each_chain_led_physically ... ok
+test devices::ws2812::tests::gpio_clock_must_be_nonzero - should panic ... ok
+test devices::ws2812::tests::gpio_pulses_require_output_and_complete_reset_interval ... ok
+test devices::ws2812::tests::gpio_stream_bounds_storage_and_repeated_levels ... ok
+test devices::ws2812::tests::gpio_timing_limits_and_long_uptime_do_not_accept_glitches_or_overflow ... ok
+test devices::ws2812::tests::gpio_trailing_glitch_discards_even_complete_pixels ... ok
+test devices::ws2812::tests::grb_on_the_wire_becomes_rgb_in_chain_order ... ok
+test elf::tests::copy_limit_counts_segment_and_section_payloads_together ... ok
+test elf::tests::idf_version_comes_from_the_app_descriptor ... ok
+test elf::tests::repeated_symbol_names_share_the_payload_budget ... ok
+test json::tests::object_lookup_obeys_structure_and_decodes_escapes ... ok
+test json::tests::preserves_protocol_numbers_arrays_and_defaults ... ok
+test json::tests::rejects_malformed_json_instead_of_extracting_partial_fields ... ok
+test json::tests::rejects_excessive_nesting_before_stack_exhaustion ... ok
+test nat::queue::tests::abi_events_decode ... ok
+test nat::queue::tests::a_nat_over_the_queue_connects_and_relays ... ok
+test nat::queue::tests::failed_connect_reports_its_reason_and_close_is_silent ... ok
+test nat::queue::tests::forwarded_peer_shares_the_existing_tcp_data_plane ... ok
+test nat::queue::tests::lookups_answer_once_and_unknown_ones_are_ignored ... ok
+test nat::queue::tests::other_dns_queries_are_answered_here_empty ... ok
+test nat::queue::tests::reset_comes_after_the_received_bytes_and_needs_no_close ... ok
+test nat::queue::tests::records_are_little_endian_and_padded_to_four_bytes ... ok
+test nat::queue::tests::the_seventeenth_connect_waits_until_a_flow_closes ... ok
+test nat::queue::tests::udp_keeps_sixteen_datagrams_per_flow ... ok
+test nat::queue::tests::writes_follow_the_credit_and_the_outgoing_limit ... ok
+test nat::tests::a_failed_lookup_is_nxdomain_and_an_empty_one_has_no_records ... ok
+test nat::tests::a_full_transport_drops_the_syn_until_its_retransmission ... ok
+test nat::tests::a_guest_reboot_aborts_the_nat_flows ... ok
+test nat::tests::a_resolving_transport_answers_dns_from_the_guest_resolver_address ... ok
+test nat::queue::tests::tcp_data_takes_only_what_fits_and_eof_follows_the_bytes ... ok
+test devices::ssd1677::tests::refresh_resolves_four_levels_and_publishes_only_at_busy_end ... ok
+test nat::tests::a_udp_hostfwd_sender_is_turned_away_when_every_flow_is_the_guests ... ok
+test nat::tests::abort_all_resets_every_transport_flow ... ok
+test nat::tests::a_udp_hostfwd_sender_idle_past_the_timeout_starts_a_new_flow ... ok
+test nat::tests::accepted_flows_past_the_bound_and_on_abort_all_are_closed ... ok
+test nat::tests::an_accepted_flow_waits_for_the_station_then_runs_like_an_outbound_one ... ok
+test nat::tests::connector_permits_are_bounded_until_the_worker_drops_them ... ok
+test nat::tests::at_most_32_lookups_wait_and_the_oldest_gives_way ... ok
+test nat::tests::counts::connecting_snapshot_does_not_consume_ready_or_refused_results ... ok
+test nat::tests::counts::empty_and_failed_admission_have_no_tcp_occupancy ... ok
+test nat::tests::counts::disconnected_connector_is_active_until_poll_reports_host_abort ... ok
+test nat::tests::counts::guest_reset_is_excluded_before_poll_without_pruning ... ok
+test nat::tests::counts::host_io_failure_closes_flow_only_when_polled ... ok
+test nat::tests::counts::idle_timeout_requires_poll_and_counts_do_not_refresh_activity ... ok
+test nat::tests::counts::mixed_snapshot_counts_states_not_cumulative_statistics ... ok
+test nat::tests::dns_is_relayed_when_the_transport_does_not_resolve ... ok
+test nat::tests::dropped_syn_ack_is_resent_on_timer_and_duplicate_syn ... ok
+test nat::tests::counts::half_close_unacked_fin_and_final_ack_retry_remain_occupied ... ok
+test nat::tests::full_guest_buffer_does_not_ack_unstored_bytes_or_fin ... ok
+test nat::tests::fin_waits_for_host_write_drain_and_remains_until_acknowledged ... ok
+test nat::tests::guest_fin_is_in_order_and_idempotent_including_payload ... ok
+test nat::tests::guest_rst_aborts_the_transport_flow ... ok
+test nat::tests::host_reads_stop_at_the_unacknowledged_window ... ok
+test nat::tests::hostfwd_counts_a_guest_rst_to_the_forwarded_syn_as_refused ... ok
+test nat::tests::hostfwd_spec_parses_the_documented_tcp_form ... ok
+test nat::tests::local_ntp_answers_sntp_here_even_with_a_nat ... ok
+test nat::tests::partial_and_wrapping_ack_preserve_unsent_sequence_space ... ok
+test nat::tests::refused_connect_resets_the_guest_and_forgets_the_flow ... ok
+test nat::tests::short_and_invalid_tcp_headers_are_rejected ... ok
+test nat::tests::short_write_and_would_block_preserve_exact_remaining_bytes ... ok
+test nat::tests::syn_data_and_fin_share_retransmission_and_cumulative_ack ... ok
+test nat::tests::syn_opens_a_transport_flow_and_guest_data_is_written_to_it ... ok
+test nat::tests::time_wait_is_evicted_only_after_a_connect_worker_is_admitted ... ok
+test nat::tests::transport_eof_becomes_a_guest_fin_and_the_close_is_graceful ... ok
+test nat::tests::hostfwd_holds_until_the_station_mac_is_known_then_relays_both_ways ... ok
+test nat::tests::udp_datagrams_over_the_mtu_are_dropped_both_ways ... ok
+test nat::tests::udp_at_capacity_reuses_existing_flows_and_evicts_the_least_recent ... ok
+test nat::tests::udp_ignores_other_senders_and_preserves_dns_reply_address ... ok
+test nat::tests::would_block_closes_the_guest_window_without_losing_bytes ... ok
+test nat::tests::zero_window_probe_recovers_a_lost_window_update ... ok
+test net::tests::an_epoch_past_32_bits_of_seconds_is_refused ... ok
+test net::tests::icmp_reply_uses_shared_valid_packet_checksums ... ok
+test net::tests::ipv4_options_df_and_frame_padding_preserve_icmp_payload ... ok
+test net::tests::malformed_ip_udp_and_icmp_are_rejected_before_dispatch ... ok
+test net::tests::ntp_fraction_converts_nanoseconds ... ok
+test net::tests::sntp_answers_the_epoch_plus_emulated_time ... ok
+test net::tests::udp_length_excludes_extra_ip_body_bytes ... ok
+test netcap::tests::pcap_has_global_header_and_a_record_per_frame_both_ways ... ok
+test netcap::tests::ws_message_layout_and_live_backlog_cap ... ok
+test picture::tests::camera_picture_shares_rgba_input_limit ... ok
+test picture::tests::formats_scaling_and_window ... ok
+test picture::tests::jpeg_refuses_incomplete_sos_and_dnl ... ok
+test picture::tests::jpeg_rejects_scan_without_entropy ... ok
+test picture::tests::jpeg_requires_scan_after_sof0 ... ok
+test picture::tests::jpeg_segment_validation ... ok
+test nat::tests::a_udp_hostfwd_flood_is_taken_a_few_senders_a_poll_and_spares_the_guests_flows ... ok
+test rom::tests::rom_dir_first_then_newest_esp_idf_release_that_has_the_file ... ok
+test uart_tcp::tests::bytes_cross_both_ways_and_a_closed_client_frees_the_bridge_for_the_next ... ok
+test usb_host::tests::a_command_timeout_aborts_and_resets_the_port ... ok
+test usb_host::tests::a_phase_error_ends_in_a_port_reset_under_linux ... ok
+test usb_host::tests::a_phase_error_or_a_wrong_tag_ends_in_bot_reset_recovery ... ok
+test usb_host::tests::a_script_parses_and_runs_on_the_fake ... ok
+test usb_host::tests::a_short_data_stage_and_a_stalled_unknown_command ... ok
+test nat::tests::udp_hostfwd_holds_until_the_station_mac_is_known_then_answers_each_sender ... ok
+test usb_host::tests::a_zero_length_packet_before_the_csw_is_read_past_under_linux ... ok
+test usb_host::tests::an_invalid_bmaxpacketsize0_fails_enumeration ... ok
+test usb_host::tests::control_writes_end_in_a_data1_status ... ok
+test usb_host::tests::enumeration_follows_chapter_9_in_emulated_time ... ok
+test usb_host::tests::a_write_is_paced_to_its_schedule_and_lateness_counted ... ok
+test usb_host::tests::fat32_refuses_a_bpb_that_does_not_add_up ... ok
+test usb_host::tests::full_speed_with_a_64_byte_ep0_enumerates ... ok
+test usb_host::tests::full_speed_with_an_8_byte_ep0_enumerates_from_a_short_first_read ... ok
+test usb_host::tests::malformed_device_answers_are_errors ... ok
+test usb_host::tests::nak_waits_a_microframe ... ok
+test usb_host::tests::reads_writes_and_residues ... ok
+test usb_host::tests::script_lines_parse_with_their_tolerance_and_faults ... ok
+test usb_host::tests::test_unit_ready_until_the_medium_is_present ... ok
+test web::hex_tests::hex_round_trips_every_byte_and_rejects_bad_input ... ok
+test web::tests::json_fields_are_top_level_and_strings_decode_unicode ... ok
+test web::tests::slow_snapshot_client_does_not_hold_emulator_mutex ... ok
+test web::tests::static_files_stay_in_root_and_unknown_content_is_not_html ... ok
+test web::tests::static_symlinks_cannot_escape_root ... ok
+test web::tests::websocket_accept_matches_rfc_6455_example ... ok
+test web::tests::websocket_key_header_matches_any_case ... ok
+test web::tests::websocket_origin_accepts_matching_forwarded_loopback_host ... ok
+test web::tests::websocket_origin_requires_this_loopback_port_when_present ... ok
+test web::tests::websocket_preserves_frame_received_with_http_head ... ok
+test web::tests::websocket_rejects_foreign_origin_before_registering_client ... ok
+test web::tests::websocket_snapshot_precedes_live_frames_and_ping_gets_pong ... ok
+test wifi::mac::tests::base_write_arms_one_restart ... ok
+test wifi::mac::tests::plcp_slots_end_before_the_txq_state_registers ... ok
+test usb_host::tests::fat32_files_written_like_linux_and_read_back ... ok
+test wifi::tests::a_busy_ring_holds_the_air_for_50_ms_only ... ok
+test wifi::tests::a_directed_probe_gets_only_the_named_nearby_network ... ok
+test wifi::tests::a_bss_max_idle_period_shortens_the_keepalive_interval ... ok
+test wifi::tests::a_joined_station_sends_a_keepalive_after_the_interval_with_nothing_else_sent ... ok
+test wifi::tests::a_lease_of_0_s_is_taken_as_1_s ... ok
+test wifi::tests::a_nak_while_renewing_gives_the_address_up_and_starts_again_with_discover ... ok
+test wifi::tests::a_nearby_network_answers_only_probes_addressed_to_it ... ok
+test wifi::tests::a_lease_without_a_lease_time_is_never_renewed ... ok
+test wifi::tests::a_reboot_keeps_the_host_side_only ... ok
+test wifi::tests::a_reboot_keeps_the_keepalive_and_renewal_counts ... ok
+test devices::et047tc1::review_audit::repro::five_pass_binary_differential_publishes_before_power_off ... ok
+test wifi::tests::a_renewal_without_an_answer_is_sent_again_after_half_the_time_left_at_least_60_s ... ok
+test devices::et047tc1::review_audit::repro::a_single_extra_neutral_hides_the_next_full_preamble ... ok
+test wifi::tests::a_t1_or_t2_of_0_s_is_taken_as_1_s ... ok
+test wifi::tests::a_station_whose_relay_carries_frames_sends_no_keepalive ... ok
+test wifi::tests::ap_configuration_keeps_defaults_and_recognizes_aliases ... ok
+test wifi::tests::ap_configuration_rejects_unknown_options_and_invalid_values ... ok
+test wifi::tests::an_ack_while_renewing_binds_again_with_its_new_times ... ok
+test devices::et047tc1::tests::complete_scan_is_invisible_until_rail_off ... ok
+test wifi::tests::auth_rejects_every_truncated_fixed_body ... ok
+test wifi::tests::authentication_to_a_nearby_network_goes_unanswered ... ok
+test wifi::tests::data_to_eth_rejects_every_truncated_header ... ok
+test wifi::tests::eapol_allows_bytes_after_declared_payload ... ok
+test wifi::tests::eapol_rejects_declared_lengths_shorter_than_key_header ... ok
+test wifi::tests::eapol_rejects_truncated_declared_payload_and_key_data ... ok
+test wifi::tests::epoch_belongs_in_the_first_wifi_spec_only ... ok
+test wifi::tests::frames_from_a_nearby_network_carry_its_channel_and_signal ... ok
+test wifi::tests::at_the_leases_end_arp_stops_answering_and_the_station_discovers_again ... ok
+test wifi::tests::idle_at_is_false_exactly_when_a_keepalive_is_due ... ok
+test picture::tests::jpeg_structure_and_sof0_size ... ok
+test wifi::tests::nearby_networks_answer_a_wildcard_probe_after_the_access_point ... ok
+test wifi::tests::nearby_networks_need_a_bssid_each ... ok
+test wifi::tests::nearby_specs_parse_with_defaults_and_the_access_points_own_ssid_or_bssid_is_left_out ... ok
+test wifi::tests::next_rx_delivers_every_due_frame_one_gap_apart_management_first ... ok
+test wifi::tests::nothing_due_means_next_rx_delivers_and_changes_nothing ... ok
+test wifi::tests::set_nat_aborts_the_old_nats_flows ... ok
+test wifi::tests::set_nat_needs_the_network_and_keeps_the_access_point ... ok
+test wifi::tests::a_scan_hears_both_access_points ... ok
+test wifi::tests::several_access_points_parse_with_distinct_bssids_and_no_duplicates ... ok
+test wifi::tests::in_relay_mode_the_tap_skips_dropped_frames_and_records_delivered_ones ... ok
+test wifi::tests::station_drops_its_own_broadcasts_repeated_by_the_access_point ... ok
+test wifi::tests::station_joins_an_open_access_point_and_takes_a_lease ... ok
+test wifi::tests::associating_with_another_access_point_leaves_the_first ... ok
+test wifi::tests::station_link_carries_the_relay_once_joined ... ok
+test wifi::tests::station_link_counts_relayed_frames_a_leaving_station_drops ... ok
+test wifi::tests::station_link_refuses_what_it_cannot_carry_and_captures_both_ways ... ok
+test wifi::tests::station_listens_again_after_a_deauthentication ... ok
+test wifi::tests::station_listens_again_when_the_access_point_stops_or_starts_again ... ok
+test wifi::tests::station_options_parse_and_refuse ... ok
+test wifi::tests::leaving_an_access_point_drops_what_it_still_had_queued_for_the_station ... ok
+test wifi::tests::station_stops_after_three_refusals_with_the_same_status ... ok
+test devices::et047tc1::review_audit::repro::uniform_4bpp_full_is_not_an_erase_prefix ... ok
+test wifi::tests::station_does_not_join_an_open_network_with_a_passphrase ... ok
+test wifi::tests::a_protected_keepalive_is_not_captured_and_an_open_network_gets_null_frames ... ok
+test wifi::tests::the_keepalive_timer_starts_again_after_leaving_and_joining ... ok
+test wifi::tests::the_lease_counts_from_the_first_request_not_from_the_ack ... ok
+test wifi::tests::the_lease_renews_at_t1_unicast_and_rebinds_at_t2_broadcast ... ok
+test wifi::tests::station_completes_the_four_way_handshake_with_the_authenticator ... ok
+test wifi::tests::the_open_network_associates_and_leases_without_a_handshake ... ok
+test wifi::tests::the_psk_network_runs_the_wpa2_handshake ... ok
+test wifi::tests::the_tap_records_a_dhcp_exchange_both_ways_without_the_fcs ... ok
+test wifi::tests::station_with_the_wrong_passphrase_never_joins_and_starts_again ... ok
+test wifi::tests::with_the_relay_switched_on_the_station_gives_up_its_own_dhcp ... ok
+test wifi::tests::station_takes_tkip_group_frames_without_their_longer_trailer ... ok
+test wifi::tests::without_options_58_and_59_t1_and_t2_are_half_and_seven_eighths_of_the_lease ... ok
+test wifi::tests::station_sends_no_keepalive_before_it_has_joined ... ok
+test wifi::tests::wpa_handshake_installs_keys_only_after_message4 ... ok
+test devices::et047tc1::review_audit::repro::two_neutral_noops_then_binary_full_updates_publish_without_lag ... ok
+test devices::et047tc1::review_audit::next_full_update_recovers_from_1536_wire_faults ... ok
+test wifi::tests::station_takes_the_access_points_group_cipher_and_needs_ccmp_pairwise ... ok
+test wifi::tests::where_the_access_point_requires_protected_keepalives_the_station_sends_protected_data ... ok
+test wifi::tests::station_leaves_networks_it_cannot_join_alone_and_says_why ... ok
+test devices::et047tc1::review_audit::independent_default_oracle_matches_16384_updates ... ok
+
+test result: ok. 315 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.46s
+
+     Running tests/cost_model.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp-soc/802eb5fc441304c9/out/cost_model-802eb5fc441304c9)
+
+running 18 tests
+test captures_conceptual_fetch_and_ordered_cpu_accesses ... ok
+test every_instruction_terminal_stop_wins_over_model_refusal ... ok
+test faulting_access_retains_attempted_shape ... ok
+test attach_refusal_and_nonpristine_attach_are_explicit ... ok
+test fetch_fault_and_control_event_are_forwarded ... ok
+test approximate_frontiers_allow_other_core_to_run_during_memory_stall ... ok
+test block_profile_reports_modeled_unavailability ... ok
+test interrupt_before_fetch_has_no_invented_access ... ok
+test deadline_is_visible_at_its_exact_cycle ... ok
+test equal_timestamp_effects_are_visible_in_core_index_order ... ok
+test mmu_table_write_keeps_its_value ... ok
+test released_core_starts_at_current_horizon ... ok
+test modeled_path_delivers_slow_path_observers ... ok
+test refusal_keeps_effects_and_does_not_advance_devices ... ok
+test lifecycle_refusals_stop_before_execution ... ok
+test stub_symbols_take_precedence_and_addresses_require_prefix ... ok
+test shared_scheduler_uses_ready_time_and_core_index_ties ... ok
+test zero_cost_is_refused ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/ov2640.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp-soc/357322b6cdb3accb/out/ov2640-357322b6cdb3accb)
+
+running 7 tests
+test ov2640_bank_isolated_ordinary_writes ... ok
+test ov2640_com7_reset_clears_both_banks_and_stream ... ok
+test ov2640_public_probe_reset_and_stop_reads ... ok
+test ov2640_stream_gates_are_bank_specific_and_reversible ... ok
+test ov2640_public_uxga_requires_high_geometry_bits ... ok
+test ov2640_public_qqvga_vga_and_format_sequences ... ok
+test ov2640_classic_controller_replays_public_sccb_transactions ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/parsers.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp-soc/153b5b600a3bf01d/out/parsers-153b5b600a3bf01d)
+
+running 13 tests
+test bmp_validates_the_pixel_extent_before_allocating ... ok
+test elf_allows_unnamed_symbols_with_an_empty_string_table ... ok
+test elf_bounds_symbol_records_and_strings_to_their_sections ... ok
+test elf_rejects_invalid_header_tables ... ok
+test elf_skips_section_names_outside_the_string_table ... ok
+test elf_validates_load_payloads_but_allows_pure_bss_segments ... ok
+test app_image_rejects_truncated_and_overflowing_payloads ... ok
+test committed_images_and_their_truncations ... ok
+test ppm_requires_one_separator_without_eating_pixel_whitespace ... ok
+test elf_parse_never_panics ... ok
+test image_parse_never_panics ... ok
+test picture_parse_never_panics ... ok
+test camera_rgba_and_crop_never_panic ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/routed_waveform.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp-soc/438edd55d64b4dce/out/routed_waveform-438edd55d64b4dce)
+
+running 1 test
+test software_drive_respects_mux_route_enable_and_inversion ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/958a60be71df83fd/out/esp32s3-958a60be71df83fd)
+
+running 194 tests
+test approximate_cache::tests::crossing_line_and_reset ... ok
+test approximate_cache::tests::dirty_conflict_costs_more ... ok
+test approximate_cache::tests::sequential_words_amortize_fill ... ok
+test ble::tests::guest_task_calls_receive_and_send_ready_then_delays ... ok
+test ble::tests::kept_lines_go_to_ble_log_take_instead_of_stderr ... ok
+test ble::tests::reboot_restores_controller_flash_even_after_mmu_mapping_changes ... ok
+test ble::tests::invalid_guest_buffers_and_missing_symbols_are_rejected ... ok
+test ble::tests::trampoline_extent_uses_symbol_size_including_alignment ... ok
+test board::cardputer_adv::tests::spi3_read_id_follows_physical_select_and_data_routes ... ok
+test ble::tests::trampoline_creates_guest_task_with_windowed_abi_and_returns_esp_ok ... ok
+test ble::tests::vhci_send_cap_rejects_readable_oversized_packet ... ok
+test board::cardputer::tests::matrix_decodes_selected_output_and_releases_the_column ... ok
+test ble::tests::enable_takes_ble_only ... ok
+test board::cardputer_adv::tests::key_labels_match_the_tca8418_matrix_remap ... ok
+test board::cardputer_adv_cap::module_io_tests::cores3_lora1262_follows_the_expanders_g2_g3_and_g5 ... ok
+test board::cardputer_adv::tests::gpio_read_id_accepts_open_drain_turnaround ... ok
+test board::cores3::sd_tests::tf_socket_needs_power_cs_and_routed_pins ... ok
+test board::cores3_dual_kmeter::tests::a_repeated_start_latches_the_signed_sample_until_the_next_read ... ok
+test board::cores3_faces::tests::gamepad_reports_variant_and_clears_irq_only_after_both_transitions_are_read ... ok
+test board::cores3::tests::rddid_is_readable_across_spi_phases_until_deselect ... ok
+test board::cores3_mini_scales::tests::calibration_register_changes_the_weight_response ... ok
+test ble::tests::vhci_accepts_mapped_psram_packets_without_accepting_flash_or_unmapped_pages ... ok
+test board::cores3_port_a_units::tests::port_preserves_input_registers_and_rejects_foreign_controls ... ok
+test board::cardputer_adv::tests::spi2_rddid_reads_the_st7789_on_the_shared_data_pin ... ok
+test board::cores3_pwm_units::tests::observation_tracks_the_routed_signal_and_virtual_burst ... ok
+test board::cores3_port_a_units::tests::step16_reports_detents_and_guest_rgb ... ok
+test board::cores3_unit_examples::tests::sonar_acknowledges_a_completed_measurement_on_port_a ... ok
+test board::cores3_qrcode::tests::pulse_requires_power_and_a_trigger_edge ... ok
+test ble::tests::machine_dispatches_chip_hooks_as_function_boundaries ... ok
+test board::stamplc_modbus::tests::half_duplex_crc_and_coil_round_trip ... ok
+test board::stamplc_modbus::tests::master_counts_echo_only_on_the_uart_driving_rts ... ok
+test board::paper_spi::tests::pmic_power_key_tracks_duration_and_latches_event_on_both_paper_boards ... ok
+test board::waveshare_amoled18::amoled_tests::approximate_te_signal_preserves_edge_timestamps ... ok
+test board::waveshare_amoled18::amoled_tests::board_exposes_the_v2_device_addresses_on_i2c0 ... ok
+test board::waveshare_amoled18::amoled_tests::board_name_selects_only_the_v2_model ... ok
+test board::waveshare_amoled18::amoled_tests::measured_te_matches_hardware_period_and_high_width ... ok
+test board::waveshare_amoled18::amoled_tests::panel_tear_commands_do_not_change_the_legacy_board_waveform ... ok
+test board::waveshare_amoled18::amoled_tests::smooth_publication_is_an_explicit_opt_in ... ok
+test board::waveshare_amoled18::amoled_tests::te_deadline_overflow_disables_future_transitions ... ok
+test board::waveshare_amoled18::amoled_tests::touch_burst_keeps_the_first_edge_and_coalesces_to_the_final_level ... ok
+test board::waveshare_amoled18::amoled_tests::touch_signal_preserves_active_low_edge_timestamps ... ok
+test bus::cache_tests::approximate_cache_keeps_only_internal_mappings_direct ... ok
+test bus::cache_tests::cache_reconfiguration_discards_inline_and_fast_internal_modes ... ok
+test board::paper_parallel::tests::delayed_legacy_final_latch_remains_pending ... ok
+test bus::cache_tests::demand_ready_can_precede_resource_release ... ok
+test bus::cache_tests::flash_override_is_optional_and_reset_by_cache_configuration ... ok
+test bus::cache_tests::flash_override_does_not_reprice_dirty_victims ... ok
+test bus::cache_tests::flash_override_keeps_psram_prices_and_shared_contention ... ok
+test board::paper_parallel::tests::legacy_preamble_jitter_can_steal_delayed_final_le ... ok
+test bus::cache_tests::shared_cache_misses_queue_without_charging_hits_or_service_twice ... ok
+test bus::dma_tests::aes_dma_rejects_mmio_destination_before_writing_any_register ... ok
+test bus::dma_tests::aes_dma_scatters_across_descriptors_and_marks_only_final_eof ... ok
+test bus::dma_tests::aes_empty_destination_cycle_is_not_reported_as_success ... ok
+test bus::cache_tests::packed_pie_loads_preserve_offchip_cache_accounting ... ok
+test bus::dma_tests::camera_blanking_owner_modes_clock_reset_and_idle ... ok
+test bus::dma_tests::camera_host_frames_follow_sccb_configuration_into_dma_memory ... ok
+test bus::dma_tests::camera_partial_slices_resume_unaligned_without_false_ring_exhaustion ... ok
+test bus::dma_tests::camera_large_frame_slow_clock_progress_does_not_overflow ... ok
+test bus::dma_tests::camera_receive_leftover_data_reports_ring_exhaustion ... ok
+test bus::dma_tests::camera_ring_has_multiple_eofs_per_frame_and_resets_each_counter ... ok
+test bus::dma_tests::camera_sensor_clock_survives_stop_reset_and_dma_failure ... ok
+test bus::dma_tests::camera_stopped_capture_does_not_pause_or_replay_sensor_bytes ... ok
+test bus::dma_tests::camera_untouched_lcd_cam_does_no_work ... ok
+test bus::dma_tests::camera_vsync_eof_realigns_a_mid_frame_start ... ok
+test bus::dma_tests::camera_vsync_starts_capture_and_streams_partial_descriptors ... ok
+test bus::dma_tests::cores3_i2s1_duplex_pcm_follows_codec_power_and_gpio_routes ... ok
+test bus::dma_tests::crypto_cycles_do_not_hash_or_encrypt_partial_input ... ok
+test bus::dma_tests::crypto_descriptor_read_fault_stops_channel ... ok
+test bus::dma_tests::crypto_descriptor_writeback_preserves_mmio_side_effects ... ok
+test bus::dma_tests::crypto_owner_check_is_controlled_by_conf1 ... ok
+test bus::dma_tests::empty_streaming_descriptor_cycles_raise_error_and_stop ... ok
+test bus::dma_tests::i2s_32_bit_stereo_consumes_eight_bytes_and_keeps_the_high_sample_bits ... ok
+test bus::dma_tests::finite_i2s_work_can_read_a_nonempty_ring ... ok
+test bus::dma_tests::sha_dma_hashes_exact_requested_message ... ok
+test bus::dma_tests::streaming_dma_buffer_faults_raise_error_instead_of_emitting_zeros ... ok
+test bus::dma_tests::sha_rejects_oversized_and_short_input_without_allocating_a_padded_message ... ok
+test bus::gp_spi_board_tests::air_rx_base_write_does_not_rewind_a_running_list ... ok
+test bus::gp_spi_board_tests::air_rx_restarts_at_the_base_when_the_list_runs_dry ... ok
+test bus::gp_spi_board_tests::bare_input_reads_do_not_refresh_board_deadlines ... ok
+test bus::gp_spi_board_tests::bare_gpio_toggle_loop_keeps_quiet_cadence_and_no_pcnt_work ... ok
+test bus::gp_spi_board_tests::board_battery_uses_gpio10_sar_adc_and_preserves_host_overrides ... ok
+test bus::gp_spi_board_tests::cpu_owned_descriptor_is_typed ... ok
+test bus::gp_spi_board_tests::cpu_command_does_not_replace_a_parked_dma_transfer_on_the_bus ... ok
+test bus::gp_spi_board_tests::cpu_store_versions_cover_instruction_overlap ... ok
+test bus::gp_spi_board_tests::deferred_extension_bases_include_preoffset_boundary_crossings ... ok
+test bus::gp_spi_board_tests::descriptor_buffer_read_failure_is_typed ... ok
+test board::paper_parallel::tests::pipelined_last_row_reaches_the_frame_through_board_dwell ... ok
+test bus::gp_spi_board_tests::descriptor_control_read_failure_is_typed ... ok
+test bus::gp_spi_board_tests::descriptor_cycle_is_typed ... ok
+test bus::gp_spi_board_tests::dma_payload_crosses_a_tlb_mapping_boundary ... ok
+test bus::gp_spi_board_tests::dma_payload_reports_the_first_unmapped_address ... ok
+test bus::gp_spi_board_tests::descriptor_step_budget_is_typed ... ok
+test bus::gp_spi_board_tests::empty_tick_flush_does_not_break_a_block ... ok
+test bus::gp_spi_board_tests::gdma_copies_memory_to_memory_when_mem_trans_en_is_set ... ok
+test bus::gp_spi_board_tests::gdma_m2m_back_to_back_copies_with_auto_wrback ... ok
+test bus::gp_spi_board_tests::es8311_pcm_crosses_the_s3_gpio_matrix_and_gdma ... ok
+test bus::gp_spi_board_tests::host_touch_uses_the_current_bus_horizon_and_keeps_its_edge_timestamp ... ok
+test bus::gp_spi_board_tests::gdma_m2m_parked_pair_resumes_where_it_stopped_and_stays_quiet_meanwhile ... ok
+test bus::gp_spi_board_tests::gdma_m2m_ring_of_empty_out_descriptors_stops_at_the_step_budget ... ok
+test bus::gp_spi_board_tests::gdma_m2m_descriptor_errors_and_faults ... ok
+test bus::gp_spi_board_tests::gpio_output_level_irqs_notify_for_both_banks_and_polarities ... ok
+test bus::gp_spi_board_tests::gdma_m2m_productive_copy_resumes_after_work_budget ... ok
+test bus::gp_spi_board_tests::host_input_notifies_without_a_periodic_irq_scan ... ok
+test bus::gp_spi_board_tests::idf_shaped_read_uses_ms_dlen_and_a_following_cpu_transfer_completes ... ok
+test bus::gp_spi_board_tests::mmio_read_flush_notifies_interrupt_changes_before_the_backstop ... ok
+test bus::gp_spi_board_tests::mmio_write_delivers_pending_time_and_leaves_the_post_write_budget ... ok
+test bus::gp_spi_board_tests::narrow_mmio_writes_are_rejected_without_device_or_time_side_effects ... ok
+test bus::gp_spi_board_tests::no_edge_touch_keeps_pending_cycles_in_the_deadline_threshold ... ok
+test bus::gp_spi_board_tests::non_mmio_gpio_activation_restores_cadence_without_losing_pending_time ... ok
+test bus::gp_spi_board_tests::out_descriptor_length_is_not_limited_by_size ... ok
+test bus::gp_spi_board_tests::output_irq_cache_tracks_resolved_input_not_output_latch ... ok
+test bus::gp_spi_board_tests::periodic_tick_notifies_wifi_tx_and_air_rx ... ok
+test bus::gp_spi_board_tests::periodic_tick_only_requests_irq_refresh_for_events ... ok
+test bus::gp_spi_board_tests::radio_analog_registers_take_byte_and_half_word_access ... ok
+test bus::gp_spi_board_tests::quiet_backstop_keeps_the_original_cadence_for_active_devices ... ok
+test bus::gp_spi_board_tests::read_flush_reports_falling_board_level_interrupt ... ok
+test bus::gp_spi_board_tests::read_flush_reports_pcnt_without_a_gpio_interrupt ... ok
+test bus::gp_spi_board_tests::read_flush_reports_terminal_i2s_and_lcd_dma_descriptors ... ok
+test bus::gp_spi_board_tests::read_flush_reports_timer_and_rmt_threshold_sources ... ok
+test bus::gp_spi_board_tests::read_only_auto_writeback_descriptor_is_typed ... ok
+test bus::gp_spi_board_tests::reattaching_board_inputs_notifies_configured_level_irqs ... ok
+test bus::gp_spi_board_tests::reboot_reattaches_amoled_i2c_devices_and_restores_board_input_levels ... ok
+test bus::gp_spi_board_tests::released_and_same_cycle_inputs_restore_pcnt_cadence ... ok
+test bus::gp_spi_board_tests::rmt_dma_follows_the_idf_ping_pong_ring ... ok
+test bus::gp_spi_board_tests::rmt_dma_fresh_start_discards_ring_resume_with_or_without_reset ... ok
+test bus::gp_spi_board_tests::rmt_dma_rejects_malformed_chains_and_bounds_cycles ... ok
+test bus::gp_spi_board_tests::rmt_dma_ring_waits_for_a_cpu_owned_node_and_resumes_after_restart ... ok
+test bus::gp_spi_board_tests::rmt_dma_stages_symbols_and_returns_descriptors_without_a_tick_pump ... ok
+test bus::gp_spi_board_tests::routed_output_edges_reach_pcnt_and_retain_queue_capacity ... ok
+test bus::gp_spi_board_tests::rtc_timer_wakes_both_cores_after_light_sleep ... ok
+test bus::gp_spi_board_tests::short_descriptor_chain_is_typed ... ok
+test bus::gp_spi_board_tests::short_ms_dlen_retires_an_overlong_eof_descriptor ... ok
+test bus::gp_spi_board_tests::spi2_and_gdma_writes_dirty_interrupts_only_when_their_sources_change ... ok
+test bus::gp_spi_board_tests::spi2_data_phase_comes_from_gdma_descriptor ... ok
+test bus::gp_spi_board_tests::spi2_dma_without_a_bound_channel_aborts_and_accepts_cpu_commands ... ok
+test bus::gp_spi_board_tests::spi3_cpu_transfer_reaches_the_board_as_host_3_on_its_own_source ... ok
+test bus::gp_spi_board_tests::spi3_dma_fault_is_cleared_by_the_next_transaction ... ok
+test bus::gp_spi_board_tests::spi3_dma_reads_the_gdma_channel_of_trigger_1 ... ok
+test bus::gp_spi_board_tests::spi3_routes_come_from_its_matrix_signals ... ok
+test bus::gp_spi_board_tests::read_bulk_matches_per_byte_reads_or_declines ... ok
+test bus::gp_spi_board_tests::spi_dma_rx_writes_selected_in_link_instead_of_w0 ... ok
+test bus::gp_spi_board_tests::split_spi_data_phases_resume_inside_a_dma_descriptor ... ok
+test bus::gp_spi_board_tests::timed_spi2_descriptor_collection_dirties_interrupts ... ok
+test bus::gp_spi_board_tests::stable_pages_move_their_epoch ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_accounts_for_both_half_duplex_phases ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_completion_yields_to_out_rebind ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_completion_yields_to_out_reset ... ok
+test bus::gp_spi_board_tests::unrelated_gdma_channel_does_not_stage_rmt ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_keeps_owner_and_interrupt_pending_until_wire_deadline ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_preserves_live_gdma_configuration_and_irq_clear ... ok
+test bus::gp_spi_board_tests::timed_spi2_dma_stop_survives_completion_and_gates_the_next_usr ... ok
+test bus::gp_spi_board_tests::unsupported_mmio_reads_do_not_pop_fifos_or_advance_time ... ok
+test bus::gp_spi_board_tests::unsupported_mmu_writes_do_not_change_mapping ... ok
+test bus::gp_spi_board_tests::wifi_rx_ctrl_carries_a_nearby_networks_channel_and_rssi ... ok
+test bus::memory_origin_regressions::chip_reset_clears_timing_state_but_keeps_configuration ... ok
+test bus::memory_origin_regressions::chip_reset_makes_cached_memory_cold ... ok
+test bus::memory_origin_regressions::dma_does_not_allocate_or_charge_cpu ... ok
+test bus::memory_origin_regressions::dma_does_not_evict_or_dirty_cpu_lines ... ok
+test bus::memory_origin_regressions::core_reset_preserves_the_shared_cache ... ok
+test bus::memory_origin_regressions::host_peek_does_not_warm_cpu_cache ... ok
+test bus::memory_origin_regressions::next_block_prefix_stores_invalidate_the_watched_previous_page ... ok
+test bus::memory_origin_regressions::remap_still_invalidates_unwatched_flash_and_psram ... ok
+test bus::memory_origin_regressions::unpriced_accesses_preserve_data_versions_faults_and_cpu_debt ... ok
+test bus::memory_origin_regressions::unwatched_mappings_skip_version_bookkeeping_until_code_arrives ... ok
+test bus::usb_sd_tests::a_chip_reset_keeps_the_usb_cable_and_the_phy_owner ... ok
+test bus::usb_sd_tests::the_efuse_hands_the_phy_to_otg_when_software_does_not_choose ... ok
+test bus::usb_sd_tests::card_detect_and_write_protect_follow_the_matrix ... ok
+test bus::usb_sd_tests::the_dma_reaches_internal_sram_only ... ok
+test bus::usb_sd_tests::the_card_answers_on_the_slot_the_matrix_clocks ... ok
+test bus::usb_sd_tests::the_otg_core_is_the_full_speed_instance ... ok
+test bus::usb_sd_tests::the_otg_core_reaches_the_cable_only_through_the_internal_phy ... ok
+test bus::usb_sd_tests::the_sdmmc_host_ignores_writes_while_held_in_reset ... ok
+test i2c::qmi8658_tests::one_timestamp_is_one_sample_and_is_consumed_once ... ok
+test i2c::qmi8658_tests::scripted_motion_is_a_function_of_guest_time ... ok
+test i2c::qmi8658_tests::still_mode_is_the_old_register_stub ... ok
+test bus::usb_sd_tests::usb_slave_fifo_windows_route_words_and_update_the_irq ... ok
+test i2c::tests::cst820_reports_board_identity ... ok
+test i2c::tests::cst820_reports_touch_coordinates ... ok
+test i2c::tests::tca9554_input_port_is_read_only_and_reflects_pin_levels ... ok
+test i2c::tests::tca9554_register_stub_keeps_written_outputs ... ok
+test periph::tests::bt_power_ready_tracks_the_guest_request ... ok
+test periph::tests::bt_wake_routes_masked_events_and_rearms_slot_correction ... ok
+test periph::tests::rwip_sample_latches_both_parts_of_the_clock ... ok
+test rough_memory::tests::classification_tracks_mmu_remap_and_aliases ... ok
+test rough_memory::tests::flash_and_psram_contend_but_internal_does_not ... ok
+test rough_memory::tests::free_access_at_later_instruction_phase_does_not_reserve_future_time ... ok
+test rough_memory::tests::independent_mode_has_no_wait_and_empty_bursts_do_nothing ... ok
+test twai::tests::controller_ack_requires_a_peer_and_rx_interrupt_releases_with_fifo ... ok
+test soc::tests::primary_core_is_not_controlled_by_core_one_reset_registers ... ok
+test soc::tests::matrix_routes_sampled_edges_and_nmi_to_machine_cores ... ok
+test board::paper_parallel::review_smooth_audit::smooth_black_mixes_explicit_and_inferred_final_le ... ok
+test board::paper_parallel::review_smooth_audit::erase_and_draw_stay_in_one_publication_with_preparation_gap ... ok
+test bus::memory_origin_regressions::dma_run_copy_matches_the_word_loop ... ok
+test board::paper_parallel::review_board_audit::jittered_preambles_with_pinned_dma_widths ... ok
+
+test result: ok. 194 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 47.84s
+
+     Running tests/approximate_timing.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/2554e89d6d7640bc/out/approximate_timing-2554e89d6d7640bc)
+
+running 5 tests
+test zero_quantum_is_rejected - should panic ... ok
+test modeled_self_modifying_code_invalidates_through_the_dram_alias ... ok
+test zero_overhead_loop_does_not_pay_a_taken_branch_penalty ... ok
+test frontier_reset_preserves_prior_control_cycles_without_counting_them_as_instructions ... ok
+test both_approximate_schedulers_drain_control_prices_in_cycles ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/co5300.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/d93fd85378081484/out/co5300-d93fd85378081484)
+
+running 1 test
+test scan_crossing_reaches_gpio38_status_and_the_cpu_interrupt_route ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/fastepd_round4.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/936e1594527a3a55/out/fastepd_round4-936e1594527a3a55)
+
+running 9 tests
+test duplicate_dma_must_not_integrate_a_prior_latch_twice ... ok
+test late_explicit_le_must_rearm_publication ... ok
+test smooth_four_bit_has_no_neutral_before_the_matrix ... ok
+test opaque_continuous_drive_publishes_within_the_latency_bound ... ok
+test mixed_wire_order_survives_legacy_and_pipeline_on_the_same_rail ... ok
+test held_rail_animation_publishes_each_draw_and_an_erase_pause_stays_internal ... ok
+test rectangles_all_clears_and_unknown_waveform_use_the_emitted_pixels ... ok
+test recover_from_random_active_extra_missing_and_aborted_scans ... ok
+test gap_and_rail_controls_for_redrawing_one_row_range ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.50s
+
+     Running tests/fetch_timing.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/812d76e6d8d31efa/out/fetch_timing-812d76e6d8d31efa)
+
+running 2 tests
+test fetch_cache_cold_after_remap_and_chip_reset_keeps_core_reset ... ok
+test fetch_cache_is_shared_by_cores_but_isolated_between_machines ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/gpio_feedback.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/9350be9c5cabd570/out/gpio_feedback-9350be9c5cabd570)
+
+running 8 tests
+test board_releases_on_attachment_and_deadline ... ok
+test unchanged_board_levels_do_not_dirty_irqs ... ok
+test matrix_output_queue_uses_chip_selector_width ... ok
+test gpio_reads_deliver_same_cycle_feedback_and_preserve_future_edges ... ok
+test released_inputs_resolve_pulls_outputs_and_irq ... ok
+test reboot_preserves_host_drives_but_resets_pad_state ... ok
+test first_read_delivers_feedback_for_each_width_and_bank ... ok
+test inactive_board_never_polls_inputs ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/host_input.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/3f0dd33d892bef60/out/host_input-3f0dd33d892bef60)
+
+running 4 tests
+test camera_input_rejects_invalid_sizes_and_preserves_valid_rgb ... ok
+test ordinary_knob_deltas_preserve_edges_spacing_and_queue_order ... ok
+test camera_plain_input_channel_needs_no_web_server ... ok
+test knob_extreme_deltas_have_bounded_work_and_keep_their_direction ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/irq_release.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/3248914f7e22fa94/out/irq_release-3248914f7e22fa94)
+
+running 3 tests
+test guest_release_republishes_on_the_following_round ... ok
+test held_release_republishes_asserted_level_and_edge ... ok
+test repeated_reset_clock_hold_and_stall_release ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/machine.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/f3531026a4d0b51d/out/machine-f3531026a4d0b51d)
+
+running 38 tests
+test block_profile_does_not_count_idle_single_steps ... ok
+test browser_offchip_finish_honors_halt_and_drains_console ... ok
+test browser_touch_reaches_the_amoled_controller_and_gpio ... ok
+test breakpoints_stop_at_first_fetch_and_at_a_sleeping_pc ... ok
+test browser_offchip_blocks_are_single_core_scheduler_transactions ... ok
+test console_capture_and_backlog ... ok
+test block_observers_keep_working_with_instruction_observers ... ok
+test host_touch_is_delivered_on_the_next_fast_path_bus_tick ... ok
+test idle_cores_skip_time ... ok
+test due_script_stop_precedes_execution_and_observes_edits_between_runs ... ok
+test idle_scripts_fire_at_their_deadlines_in_both_entry_paths ... ok
+test light_grid_reports_the_glass_not_the_chain ... ok
+test busy_runs_honor_cycle_ceiling_with_virtual_and_batched_rounds ... ok
+test idle_stops_at_requested_cycle_and_instruction_limits ... ok
+test mask_data_rom_discards_stores_without_changing_the_read_alias ... ok
+test idle_cut_includes_each_enabled_cores_timer ... ok
+test peripheral_block_names_cover_aes_neighbors ... ok
+test knob_input_preserves_pending_scripts_at_the_current_horizon ... ok
+test core1_runs_when_released ... ok
+test queued_display_output_does_not_build_an_unused_socket_snapshot ... ok
+test psram_size_sets_the_mr2_density ... ok
+test ordinary_trap_observers_keep_block_execution_and_post_trap_state ... ok
+test queued_web_input_is_ordered_and_does_not_advance_guest_time ... ok
+test observers_count_the_same_instructions_either_way ... ok
+test quiet_display_publication_remains_live_during_continuous_changes ... ok
+test reboot_keeps_what_silicon_keeps ... ok
+test scripts_use_the_board ... ok
+test core1_systimer_mmio_survives_repeated_resets ... ok
+test reboot_preserves_camera_host_settings_and_stream_but_resets_capture ... ok
+test reset_partial_round_delivers_mmio_and_round_observations ... ok
+test octal_flash_module_survives_a_reboot ... ok
+test zero_display_rate_is_safe ... ok
+test precise_trap_observer_reports_fault_after_resumed_hardware_loop ... ok
+test unmatched_breakpoints_preserve_idle_timeline ... ok
+test zero_display_rate_is_safe_and_virtual_rounds_reuse_the_interval ... ok
+test mixed_idle_rounds_end_at_the_sleeping_cores_timer ... ok
+test software_reset_stops_before_the_siblings_store_and_charges_only_executed_time ... ok
+test waveform_after_waituart0_starts_at_the_shifted_time ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running tests/pin_transport.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/6f63a010e2f07061/out/pin_transport-6f63a010e2f07061)
+
+running 7 tests
+test external_s3_arduino_pin_transport ... ignored, set ESP32SIM_TRANSPORT_BUILD to the PlatformIO build directory; needs esp32s3_rev0_rom.elf (ESP32SIM_ROM_DIR or ESP-IDF)
+test spi_native_matrix_and_software_chip_select_routes ... ok
+test legacy_gpio_callback_still_receives_only_level_changes ... ok
+test output_cycles_include_low_release_and_input_edges_keep_their_timestamp ... ok
+test reset_reattaches_pinned_board_devices_and_clears_routes ... ok
+test i2c_matches_pins_and_preserves_replacement_and_fixed_devices ... ok
+test delayed_spi_keeps_submission_routes ... ok
+
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/pwm.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/dc4a8335aaffdb0c/out/pwm-dc4a8335aaffdb0c)
+
+running 5 tests
+test ledc_matrix_clock_reset_and_block_wiring ... ok
+test mcpwm1_clock_gate_resumes_interrupt_after_reboot ... ok
+test mcpwm0_clock_gate_resumes_interrupt_after_reboot ... ok
+test ledc_clock_gate_resumes_interrupt_after_reboot ... ok
+test mcpwm_matrix_clock_reset_and_block_wiring ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/sram_cost_model.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/1493d31f0ce924bb/out/sram_cost_model-1493d31f0ce924bb)
+
+running 9 tests
+test refuses_unreceipted_mmio_without_committing_a_ledger_entry ... ok
+test ignores_jx_fixed_t_field_for_load_use ... ok
+test refuses_mmio_reads_without_an_exact_receipt ... ok
+test ignores_special_register_encoding_fields_for_load_use ... ok
+test does_not_apply_the_sram_load_use_cost_after_mmio ... ok
+test prices_the_receipted_tinydraw_sram_sequence_deterministically ... ok
+test prices_the_receipted_load_use_dependency ... ok
+test prices_taken_and_fallthrough_branches ... ok
+test prices_only_the_exact_receipted_mmio_reads ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/stopwatch.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/04ae98d095a81da1/out/stopwatch-04ae98d095a81da1)
+
+running 7 tests
+test codec_rail_and_amplifier_are_independent_speaker_gates ... ok
+test factory_devices_and_active_low_button_inputs ... ok
+test cst820_reports_clamped_touch_and_clears_it_on_expander_reset ... ok
+test synthetic_scan_uses_cpu_cycles_and_drives_gpio38_interrupts ... ok
+test rail_off_and_latched_pmic_shutdown_disable_panel ... ok
+test firmware_power_sequence_gates_spi_and_preserves_full_window_stride ... ok
+test reset_pulse_between_board_callbacks_clears_pixels_and_tear_state ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/timer_interrupts.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/7f11fe2bfc364336/out/timer_interrupts-7f11fe2bfc364336)
+
+running 2 tests
+test both_timer_one_alarms_reach_the_s3_interrupt_matrix ... ok
+test timg_steps_after_an_alarm_survive_a_long_round ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/virtual_stops.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/74fb61929892063b/out/virtual_stops-74fb61929892063b)
+
+running 7 tests
+test frontier_instruction_observers_do_not_arm_mmio_deferral ... ok
+test virtual_runs_stop_before_register_reads_and_script_events ... ok
+test peripheral_alarm_inside_a_batch_matches_single_round_scheduling ... ok
+test architectural_stop_preserves_unfinished_round ... ok
+test waiti_inside_virtual_round_preserves_timer_ordering ... ok
+test peripheral_alarm_inside_both_busy_rounds_matches_single_round_scheduling ... ok
+test round_batches_match_the_per_round_schedule ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.95s
+
+     Running tests/wifi_phy.rs (/tmp/fastepd-r5-20261201/target/debug/build/esp32s3/c88227d4aba4cdb4/out/wifi_phy-c88227d4aba4cdb4)
+
+running 2 tests
+test phy_completion_without_ap_does_not_create_a_link ... ok
+test phy_completion_preserves_ap_state_and_survives_ap_removal ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests esp_soc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests esp32s3
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
