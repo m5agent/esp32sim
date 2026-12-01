@@ -130,7 +130,17 @@ impl esp_soc::SocBus for SocBus {
     }
     fn board_command(&mut self, verb: &str, args: &[&str]) -> bool {
         self.flush_ticks();
-        let ok = self.board.board_command(self.cycles, verb, args);
+        let ok = if verb == "espnow-peer" && self.board.accepts_command(verb) {
+            match args {
+                ["attach" | "detach"] => {
+                    self.periph.wifi.link.set_espnow_echo(args[0] == "attach");
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            self.board.board_command(self.cycles, verb, args)
+        };
         if ok && verb == "module-llm" { self.uart_pins = self.board.uses_uart_pins(); }
         self.refresh_tick_budget();
         ok

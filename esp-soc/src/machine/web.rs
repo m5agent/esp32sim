@@ -350,6 +350,14 @@ impl<S: Soc> Machine<S> {
                     let ok = field("raw").is_some_and(|raw| self.bus.board_command("weight-unit-sample", &[&raw]));
                     w.send_text(&format!(r#"{{"t":"weight-unit-sample","ok":{ok}}}"#));
                 }
+                "espnow-peer" => {
+                    let ok = field("action").is_some_and(|action| self.bus.board_command("espnow-peer", &[&action]));
+                    w.send_text(&format!(r#"{{"t":"espnow-peer","ok":{ok}}}"#));
+                }
+                "espnow-state" => {
+                    let value = self.bus.wifi_link().map_or(crate::json::Json::Null, |link| link.espnow_echo_state());
+                    w.send_text(&format!(r#"{{"t":"espnow-state","value":{}}}"#, value.encode()));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
                     if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "finger-unit" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "dc-motor-module" | "fan-module" | "bldc-driver" | "hbridge" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "rf433t-unit" | "usb-module-gpio" | "usb-module-mouse" | "glass" | "glass2" | "mini-oled" | "oled" | "lcd-unit" | "watering-unit" | "grove2grove-unit" | "catch-unit" | "thermal-unit" | "nfc-unit" | "laser-tx" | "midi-unit" | "synth-unit" | "asr-unit" | "ecg-module" | "module-16340" | "pps-module" | "rs232-module" | "mqtt-unit" | "mqttpoe-unit" | "sim7020" | "sim7028" | "weight-unit" | "zigbee-unit" | "zigbee-module" | "uhf-rfid-unit")) = field("unit").as_deref() {
                         let mut state = self.bus.board_ref().service_state().into_iter()

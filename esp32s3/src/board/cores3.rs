@@ -213,6 +213,7 @@ pub struct Cores3 {
     env: Option<Env>,
     modbus: Option<Box<cores3_modbus::Peer>>,
     rui3: Option<Box<Rui3Module>>,
+    espnow_fixture: bool,
     dof: Option<DofUnit>,
     mbus_radio: Option<Box<Cap>>,
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
@@ -256,7 +257,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, espnow_fixture: false, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -372,6 +373,11 @@ impl Cores3 {
     }
     pub(super) fn with_nbiot(mut self, chip: cores3_nbiot::Chip) -> Self {
         self.nbiot = Some(Box::new(Modem::new(chip)));
+        self
+    }
+
+    pub(super) fn with_espnow_fixture(mut self) -> Self {
+        self.espnow_fixture = true;
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {
@@ -857,6 +863,7 @@ impl BoardModel for Cores3 {
     }
     fn accepts_command(&self, verb: &str) -> bool {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
+            || (self.espnow_fixture && verb == "espnow-peer")
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.instrument.is_some() && matches!(verb, "instrument-sample" | "unit-example-state"))

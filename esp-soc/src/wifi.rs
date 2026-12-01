@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod tests;
+mod espnow;
 mod mac;
 pub mod sta;
 pub use mac::{WifiMac, TXQ_COUNT};
@@ -539,6 +540,7 @@ pub fn fcs(data: &[u8]) -> u32 {
 /// also refreshes the chip's own scheduling of WiFi work.
 #[derive(Default)]
 pub struct StationLink {
+    espnow: Option<Box<espnow::Echo>>,
     /// the joinable access points; the first carries the networks around (`set_beacons`), and the
     /// station is associated with at most one of them at a time
     aps: Vec<VirtualAp>,
@@ -640,7 +642,7 @@ impl StationLink {
         let mut net = self.net;
         if let Some(nat) = net.as_mut().and_then(|net| net.nat.as_mut()) { nat.abort_all(); }
         let sta = self.sta.map(|mut s| { s.restart(); s });
-        StationLink { aps: self.aps, net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
+        StationLink { espnow: self.espnow.map(|_| Box::default()), aps: self.aps, net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
     }
 
     /// Record every Ethernet frame the station sends and receives into `tap`.
@@ -800,6 +802,7 @@ impl StationLink {
     pub fn station_tx(&mut self, frame: &[u8], now_us: u64) {
         self.tx_frames += 1;
         if self.radio_disabled { return; }
+        if self.espnow.as_mut().is_some_and(|peer| peer.station_tx(frame, now_us)) { return; }
         if let Some(station) = &mut self.sta {
             let from_guest_ap = self.aps.is_empty() || frame.get(10..16) == Some(&station.bssid()[..])
                 || frame.get(4..10) == Some(&station.cfg.mac[..]) || is_beacon(frame);
@@ -871,7 +874,8 @@ impl StationLink {
     #[inline]
     pub fn nothing_due(&self, now_us: u64) -> bool {
         self.in_rx_gap(now_us) || (self.sta.as_ref().is_none_or(|s| s.idle_at(now_us))
-            && self.aps.iter().all(|ap| ap.idle_at(now_us)) && self.eth_rx.is_empty())
+            && self.aps.iter().all(|ap| ap.idle_at(now_us)) && self.eth_rx.is_empty()
+            && self.espnow.as_ref().is_none_or(|peer| !peer.pending()))
     }
 
     /// The next frame for the station's receive ring, if one is due: the access point's beacons
@@ -888,6 +892,10 @@ impl StationLink {
     pub fn next_rx(&mut self, now_us: u64, ring_busy: bool) -> Option<Vec<u8>> {
         if self.radio_disabled || self.in_rx_gap(now_us) { return None; }
         if ring_busy && now_us.wrapping_sub(self.last_rx_us) < RX_STALL_US { return None; }
+        if let Some(frame) = self.espnow.as_mut().and_then(|peer| peer.receive()) {
+            self.last_rx_us = now_us;
+            return Some(frame);
+        }
         if self.sta.is_some() {
             let mut due = self.sta.as_mut().map_or(Vec::new(), |s| s.step(now_us));
             let sent = self.sta.as_mut().map_or(Vec::new(), |s| s.take_sent());
@@ -960,6 +968,16 @@ impl StationLink {
     }
 
     /// Switch the host's Ethernet relay on or off; a change empties both queues.
+    pub fn set_espnow_echo(&mut self, enabled: bool) {
+        if enabled { self.espnow.get_or_insert_with(Box::default); }
+        else { self.espnow = None; }
+        self.air = self.espnow.is_some() || self.sta.is_some() || !self.aps.is_empty();
+    }
+
+    pub fn espnow_echo_state(&self) -> crate::json::Json {
+        self.espnow.as_ref().map_or(crate::json::Json::Null, |peer| peer.state())
+    }
+
     pub fn set_relay(&mut self, enabled: bool) {
         if self.relay != enabled { self.eth_tx.clear(); self.eth_rx.clear(); self.relay = enabled; }
         if let Some(s) = &mut self.sta { s.set_host(!enabled); }

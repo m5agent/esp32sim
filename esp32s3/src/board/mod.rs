@@ -124,6 +124,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+module-16340" => Some(Box::new(Cores3::new().with_instrument(cores3_instruments::Kind::Battery))),
         "m5stack-cores3+pps-module" => Some(Box::new(Cores3::new().with_instrument(cores3_instruments::Kind::Pps))),
         "m5stack-cores3+rs232-module" => Some(Box::new(Cores3::new().with_rs232())),
+        "m5stack-cores3+espnow-echo" => Some(Box::new(Cores3::new().with_espnow_fixture())),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
         "m5stack-cores3+e220-433" => Some(Box::new(Cores3::new().with_e220())),
         "m5stack-cores3+dof6" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Six))),

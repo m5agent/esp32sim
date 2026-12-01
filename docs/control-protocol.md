@@ -642,3 +642,13 @@ the existing `cap-radio-state` and `cap-radio-frame` messages with packet
 kind `03`. This example pairs to receiver address `0x9999` on channel zero.
 A matching packet delivers only the payload through the guest UART RX.
 Each browser session owns its own frame and output state.
+
+### CoreS3 ESP-NOW example fixture
+
+On `m5stack-cores3+espnow-echo`, send `espnow-peer` with
+`action:"attach"` or `"detach"` to connect or remove the local echo peer.
+The peer receives the authorized guest's vendor action frames through the
+Wi-Fi transmit descriptors and returns their data over the simulated receive
+ring. It accepts the single-element unencrypted frames used by the example.
+The peer derives the destination addressing from each simulated frame and
+reports only transmit and echo counts through `espnow-state`.
