@@ -26,6 +26,7 @@ const LCD_DC: u8 = super::spi_lcd::CARDPUTER_LCD.dc;
 const LCD_CS: u8 = super::spi_lcd::CARDPUTER_LCD.cs;
 #[cfg(test)]
 const LCD_RST: u8 = super::spi_lcd::CARDPUTER_LCD.rst;
+// M5Stack Cardputer-Adv PinMap: G38 drives the display backlight enable.
 const LCD_BL: u8 = 38;
 pub(super) const SDA: u8 = 8;
 pub(super) const SCL: u8 = 9;
@@ -67,6 +68,7 @@ impl I2cDevice for InternalPort {
 
 pub struct CardputerAdv {
     display: SpiLcd,
+    gpio_backlight: Option<bool>,
     keyboard: Rc<RefCell<Tca8418>>,
     key_up: Vec<(u8, u8, VirtualCycle)>,
     imu: Rc<RefCell<Bmi270>>,
@@ -96,7 +98,7 @@ impl CardputerAdv {
         let motion = Arc::new(ImuMotion::default());
         let codec = Es8311::new();
         let soft_codec = codec.i2c_port();
-        Self { display: cardputer_lcd(),
+        Self { display: cardputer_lcd(), gpio_backlight: None,
                keyboard: Default::default(), key_up: Vec::new(), key_int_high: true,
                imu: Rc::new(RefCell::new(Bmi270::new(motion.clone(), CPU_HZ))), motion,
                codec, soft_codec, sd: None, cap: None, sd_cs_low: false,
@@ -179,6 +181,11 @@ impl BoardModel for CardputerAdv {
             }
         }
         self.display.routes(cycle, &routes);
+        let backlight = routes.software_pad_output(LCD_BL);
+        if backlight != self.gpio_backlight {
+            self.gpio_backlight = backlight;
+            self.display.set_backlight(backlight.unwrap_or(false));
+        }
         self.gpio_i2c(enabled, output);
         if let Some(cap) = &mut self.cap { cap.gpio(cycle, &routes); }
         if let Some(sd) = &mut self.sd {
@@ -191,8 +198,9 @@ impl BoardModel for CardputerAdv {
     }
     fn observes_ledc(&self) -> bool { true }
     fn ledc_output_at(&mut self, cycle: VirtualCycle, pwm: &dyn Fn(u8) -> Option<(f64, u32)>) {
-        let bl = pwm(LCD_BL).is_some_and(|(_, duty)| duty != 0);
-        self.display.set_backlight(bl);
+        if self.gpio_backlight.is_none() {
+            self.display.set_backlight(pwm(LCD_BL).is_some_and(|(_, duty)| duty != 0));
+        }
         let ir = pwm(IR);
         self.ir_envelope.observe(cycle, ir.filter(|&(_, duty)| (1..65535).contains(&duty))
             .map(|(hz, duty)| Pulse { hz: hz.round() as u32, duty }));
@@ -357,6 +365,28 @@ impl BoardModel for CardputerAdv {
 mod tests {
     use super::*;
     use emu_core::bus::Bus;
+
+    #[test]
+    fn backlight_follows_gpio38_software_drive() {
+        // ESP-IDF v5.5.4 gpio_reg.h: OUT1 0x10, ENABLE1_W1TS/W1TC 0x30/0x34.
+        const GPIO: u32 = 0x6000_4000;
+        const MUX: u32 = 0x6000_9004;
+        let mask = 1 << (LCD_BL - 32);
+        let mut bus = crate::bus::SocBus::new(8 << 20, 0, [0; 6]);
+        bus.board = Box::new(CardputerAdv::new());
+        bus.attach_board_devices();
+        bus.write32(MUX + 4 * u32::from(LCD_BL), 1 << 12).unwrap();
+        bus.write32(GPIO + 0x10, mask).unwrap();
+        assert!(bus.board.report().contains("backlight=false"));
+        bus.write32(GPIO + 0x30, mask).unwrap();
+        bus.tick(4096);
+        assert!(bus.board.report().contains("backlight=true"));
+        bus.write32(GPIO + 0x10, 0).unwrap();
+        assert!(bus.board.report().contains("backlight=false"));
+        bus.write32(GPIO + 0x10, mask).unwrap();
+        bus.write32(GPIO + 0x34, mask).unwrap();
+        assert!(bus.board.report().contains("backlight=false"));
+    }
 
     #[test]
     fn gpio_read_id_accepts_open_drain_turnaround() {
