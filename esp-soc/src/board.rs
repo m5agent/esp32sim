@@ -58,6 +58,7 @@ pub struct LcdI80Pins {
     pub data: [u64; 16],
     pub write: u64,
     pub select: u64,
+    pub dc: u64,
     pub width: u8,
 }
 

@@ -1,0 +1,33 @@
+   Compiling esp-soc v0.4.0 (/private/tmp/fastepd-r6-20261201/wt/esp-soc)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
+     Running unittests src/lib.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp-soc/1cd0fadbe86f41b3/out/esp_soc-1cd0fadbe86f41b3)
+
+running 1 test
+paired checks: updates=2048, discharges=3247, eligible=2499, eager publications=2408
+test devices::et047tc1::review_audit::review_r6_every_discharge_publish_does_not_change_decoding ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 316 filtered out; finished in 0.30s
+
+     Running tests/cost_model.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp-soc/802eb5fc441304c9/out/cost_model-802eb5fc441304c9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+     Running tests/ov2640.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp-soc/357322b6cdb3accb/out/ov2640-357322b6cdb3accb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests/parsers.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp-soc/153b5b600a3bf01d/out/parsers-153b5b600a3bf01d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+     Running tests/routed_waveform.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp-soc/438edd55d64b4dce/out/routed_waveform-438edd55d64b4dce)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s

@@ -1,0 +1,78 @@
+   Compiling esp32s3 v0.4.0 (/private/tmp/fastepd-r5-20261201/wt/esp32s3)
+    Finished `release` profile [optimized + debuginfo] target(s) in 5.83s
+     Running tests/fastepd_round5.rs (/tmp/fastepd-r5-20261201/target/release/build/esp32s3/73a5546ac222b1a0/out/fastepd_round5-73a5546ac222b1a0)
+
+running 7 tests
+test deadline_or_idle_can_publish_erase_after_opaque_update ... explicit_tail=true, deadline=true: erase at age 271092us, during=(1, 0, 0), after 500ms idle=(1, 0), rail=(2, 29614)
+explicit_tail=true, deadline=false: erase at age 143040us, during=(1, 0, 0), after 500ms idle=(1, 0), rail=(2, 29614)
+explicit_tail=false, deadline=true: erase at age 276098us, during=(1, 0, 0), after 500ms idle=(1, 0), rail=(2, 29614)
+explicit_tail=false, deadline=false: erase at age 143047us, during=(1, 0, 0), after 500ms idle=(1, 0), rail=(2, 29614)
+
+thread 'deadline_or_idle_can_publish_erase_after_opaque_update' (71869286) panicked at esp32s3/tests/fastepd_round5.rs:213:5:
+mid-update erase and stale final frame: [(true, true, (1, 0, 0), (1, 0), (2, 29614)), (true, false, (1, 0, 0), (1, 0), (2, 29614)), (false, true, (1, 0, 0), (1, 0), (2, 29614)), (false, false, (1, 0, 0), (1, 0), (2, 29614))]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test erase_discharge_quiet_from_clean_burst ... clean erase/discharge controls: 20 cases, mismatches=[]
+ok
+test qualified_prefix_then_legacy_width_preserves_suffix ... mixed DMA lengths within one scan: qualified first-row=ad55, legacy-width last-row=ffff
+
+thread 'qualified_prefix_then_legacy_width_preserves_suffix' (71869292) panicked at esp32s3/tests/fastepd_round5.rs:344:5:
+assertion `left == right` failed: latched suffix after qualification must be applied once
+  left: 65535
+ right: 44373
+FAILED
+test random_overlapping_rectangles_and_mixed_depth_compare_entire_frame ... 96 mixed updates, 24 full glass comparisons, 12441600 pixels, mismatches=[]
+ok
+test rapid_repeated_inferred_discharge_never_arms_the_latency_deadline ... 40 complete inferred-tail draws with 1 ms gaps: 0 versions after 1185208us, 1 after idle
+
+thread 'rapid_repeated_inferred_discharge_never_arms_the_latency_deadline' (71869389) panicked at esp32s3/tests/fastepd_round5.rs:331:5:
+assertion failed: before_idle > 0
+FAILED
+test repeated_five_ms_animation_reports_cadence_and_erase_frames ... 5 ms held rail kind=0: publications=32, first=Some(33630)us, max_gap=33631us, trailing=0us, erase=0, times=[33630, 67260, 100890, 134520, 168151, 201781, 235411, 269041, 302671, 336302, 369932, 403562, 437192, 470822, 504453, 538083, 571713, 605343, 638973, 672604, 706234, 739864, 773494, 807124, 840755, 874385, 908015, 941645, 975275, 1008906, 1042536, 1076166]
+5 ms held rail kind=1: publications=2, first=Some(279951)us, max_gap=279952us, trailing=254501us, erase=0, times=[279951, 559903]
+5 ms held rail kind=2: publications=6, first=Some(393102)us, max_gap=393103us, trailing=157241us, erase=0, times=[393102, 786205, 1179307, 1572410, 1965513, 2358615]
+
+thread 'repeated_five_ms_animation_reports_cadence_and_erase_frames' (71869425) panicked at esp32s3/tests/fastepd_round5.rs:260:5:
+failed animation modes: [1, 2]
+FAILED
+test two_draw_gap_matrix_tracks_every_version ... gap matrix mode=0: exact=[1, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 7], [0, 7, 7], [4, 7, 7], [4, 7, 7], [4, 7, 7]], changed=35, wrong final=0
+gap matrix mode=1: exact=[0, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 8, 8], [4, 8, 8], [4, 8, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=2: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=3: exact=[1, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 7], [0, 7, 7], [4, 7, 7], [4, 7, 7], [4, 7, 7]], changed=35, wrong final=0
+gap matrix mode=4: exact=[0, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 8, 8], [4, 8, 8], [4, 8, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=5: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=6: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=7: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=8: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=9: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=10: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=11: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix explicit_tail=true, 240 pairs: extra or wrong final=[]
+gap matrix explicit_tail=true, exact pairs by gap: [2, 16, 16, 16, 48]
+gap matrix mode=0: exact=[1, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 7], [0, 7, 7], [4, 7, 7], [4, 7, 7], [4, 7, 7]], changed=35, wrong final=0
+gap matrix mode=1: exact=[0, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 8, 8], [4, 8, 8], [4, 8, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=2: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=3: exact=[1, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 7], [0, 7, 7], [4, 7, 7], [4, 7, 7], [4, 7, 7]], changed=35, wrong final=0
+gap matrix mode=4: exact=[0, 4, 4, 4, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 8, 8], [4, 8, 8], [4, 8, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=5: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=6: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=7: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=8: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=9: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=10: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix mode=11: exact=[0, 0, 0, 0, 4] /4, first-visible and actual/expected totals=[[0, 4, 8], [0, 4, 8], [0, 4, 8], [0, 4, 8], [4, 8, 8]], changed=40, wrong final=0
+gap matrix explicit_tail=false, 240 pairs: extra or wrong final=[]
+gap matrix explicit_tail=false, exact pairs by gap: [2, 16, 16, 16, 48]
+ok
+
+failures:
+
+failures:
+    deadline_or_idle_can_publish_erase_after_opaque_update
+    qualified_prefix_then_legacy_width_preserves_suffix
+    rapid_repeated_inferred_discharge_never_arms_the_latency_deadline
+    repeated_five_ms_animation_reports_cadence_and_erase_frames
+
+test result: FAILED. 3 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.08s
+
+error: test failed, to rerun pass `-p esp32s3 --test fastepd_round5`

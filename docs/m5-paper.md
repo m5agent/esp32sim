@@ -14,14 +14,64 @@ esp32sim --board m5stack-paperdiy --boot rom --flash-image sketch.merged.bin \
   --console both --max-seconds 12 --tft-png frame.png --no-dump
 ```
 
-The parallel boards sample LCD_CAM I80 data at the panel's source latch. The
-visible frame is updated at the end of the powered waveform sequence. The
-parallel gray decoder recognizes the quality and text sequences from M5GFX
-0.3.0. Other waveforms use a black or white digital endpoint. The two SPI
-controllers retain their last visible frame during BUSY, including during
-partial updates. PaperColor uses a 15-second virtual refresh for full and
-partial updates, at the low end of the driver's documented range. The
-models describe digital display behavior and approximate refresh time.
+The parallel boards sample LCD_CAM I80 source data at LE. The M5GFX 0.3.0
+path uses 248-byte rows, recognizes the quality and text waveforms and
+publishes at boost shutdown. PaperS3 also recognizes the 256-byte row
+format from the pinned [FastEPD driver](https://github.com/bitbank2/FastEPD/blob/59cd613518d3cd42970792488cf4e220fc063683/src/FastEPD.inl).
+Qualification requires several rows separated by LE. In both formats the
+first 240 bytes carry source pixels and the rest are padding.
+
+For qualified rows, black and white drive symbols move the optical level
+by five steps on a saturated 0–15 scale. Both neutral symbols leave it in
+place. The model matches each pixel's most recent eight consecutive
+active symbols against the pinned FastEPD four-bit matrix when that
+pixel receives a neutral symbol. An idle or rail snapshot can also
+read the calibrated shade from a matching active sequence. An unmatched sequence retains its scalar
+integral. A later rectangle leaves undriven pixels at their calibrated
+levels. Explicit and inferred final LE can occur in the same update,
+as in a smooth update. Physical reflectance accuracy is unestablished.
+
+FastEPD explicitly waits 230 µs between source scans. Every completed
+discharge is classified the same way whether LE, the next SPV, the
+last-row dwell, or rail shutdown finishes that scan. An eligible
+discharge commits a candidate frame. The optical plane retains a
+recognised erase until the draw completes, and the previous eligible
+candidate remains available to publish. The erase matcher checks the
+driven region and polarity across each eight-pass block. The known
+two- and four-block alternating clears remain recognisable after a
+two-bit differential whose fine pass and discharge are both neutral.
+A completed erase can stay pending across a rail edge so the resumed
+draw can replace it. Idle or rail-off publishes the erased plane if
+no draw has followed. Consecutive erases can flash, as on the physical
+panel. Uniform four-bit draws with polarity changes
+within a block remain eligible. A known five- or six-pass full
+draw can publish after 3 ms of virtual quiet. A 250 ms deadline from the
+last publication, or initial activity before the first publication,
+can publish the latest eligible candidate even while another scan is in
+progress. The 100 ms idle and rail-off paths can capture unfinished
+drive as a fallback. Frame publication copies the committed pixels and
+increments the version when they differ from the visible frame.
+Decoder and classifier history continue across publication.
+
+Closely spaced draws can coalesce. Some wire sequences can represent
+either a terminal discharge or an erase. An opaque erase can appear
+as a frame. A continuous stream without a discharge needs an idle or
+rail edge. A qualified scan retains its decoder for 248- and 256-byte
+transfers, including width changes in the middle of a scan. Each
+transfer contributes its first 240 source bytes.
+
+For the final DMA row of a qualified scan, the model accepts the retained
+source data at the next SPV edge, rail shutdown or a 2 ms virtual dwell
+when no final LE arrives. This is a compatibility assumption pending a
+hardware trace of the source latch and the last optical row. The digital
+levels approximate optical behavior. For example, FastEPD's two-bit
+`CLEAR_BLACK` suppresses white coarse drives, and its two-bit partial loop
+does not apply the caller's row bounds. The model follows the emitted
+symbols and rows.
+
+The two SPI controllers retain their last visible frame during BUSY,
+including during partial updates. PaperColor uses a 15-second virtual
+refresh at the low end of the driver's documented range.
 
 The board exposes SD through its SPI socket for PaperDIY, PaperS3 and
 PaperColor, and through the S3 SDMMC host for PaperMono. Use `--sd-rw image.img`

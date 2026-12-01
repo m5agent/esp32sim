@@ -1,0 +1,61 @@
+   Compiling esp32s3 v0.4.0 (/private/tmp/fastepd-r4-20261201/wt/esp32s3)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests/fastepd_round4.rs (/tmp/fastepd-r4-20261201/target/debug/build/esp32s3/936e1594527a3a55/out/fastepd_round4-936e1594527a3a55)
+
+running 8 tests
+duplicate DMA delivered without LE: pixel=0x52aa; expected=0xad55
+
+thread 'duplicate_dma_must_not_integrate_a_prior_latch_twice' (71103201) panicked at esp32s3/tests/fastepd_round4.rs:308:5:
+assertion `left == right` failed
+  left: 21162
+ right: 44373
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test duplicate_dma_must_not_integrate_a_prior_latch_twice ... FAILED
+late LE: held=(65535, 0); after rail loss=(44373, 1)
+
+thread 'late_explicit_le_must_rearm_publication' (71103204) panicked at esp32s3/tests/fastepd_round4.rs:324:5:
+assertion `left == right` failed
+  left: (65535, 0)
+ right: (44373, 1)
+test late_explicit_le_must_rearm_publication ... FAILED
+mixed (legacy first, explicit legacy zero scan, rail between, wrong, pixel, version): [(false, false, false, false, 65535, 2), (false, false, true, false, 65535, 2), (false, true, false, false, 65535, 0), (false, true, true, false, 65535, 2), (true, false, false, true, 65535, 2), (true, false, true, false, 0, 1), (true, true, false, false, 0, 1), (true, true, true, false, 0, 1)]
+
+thread 'mixed_wire_order_survives_legacy_and_pipeline_on_the_same_rail' (71103213) panicked at esp32s3/tests/fastepd_round4.rs:296:5:
+assertion `left == right` failed
+  left: 1
+ right: 0
+test mixed_wire_order_survives_legacy_and_pipeline_on_the_same_rail ... FAILED
+animation: 0 publications over 32 updates and final idle; >100ms virtual mid-update: 1 erase and 1 draw publication
+test held_rail_animation_starves_until_idle_and_mid_update_pause_exposes_erase ... ok
+smooth4 drop=false: shade mismatches=12/16; shade1=0x0000; version=1
+smooth4 drop=true: shade mismatches=12/16; shade1=0x0000; version=1
+
+thread 'smooth_four_bit_has_no_neutral_before_the_matrix' (71103327) panicked at esp32s3/tests/fastepd_round4.rs:238:5:
+assertion `left == right` failed
+  left: [12, 12]
+ right: [0, 0]
+test smooth_four_bit_has_no_neutral_before_the_matrix ... FAILED
+rectangle and clear controls: 20/20; unmatched eight-pass waveform: 1/1
+test rectangles_all_clears_and_unknown_waveform_use_the_emitted_pixels ... ok
+fault recovery (active extra, missing, physically aborted): [[12, 0, 0], [12, 0, 0], [12, 0, 0]]
+test recover_from_random_active_extra_missing_and_aborted_scans ... ok
+coalescing (short-held,long-held,short-rail): [[25, 25, 0], [25, 0, 0], [25, 0, 0]]; first mismatch=Some((0, 70564, 1, 0, 4226, 1))
+
+thread 'gap_and_rail_controls_for_redrawing_one_row_range' (71103202) panicked at esp32s3/tests/fastepd_round4.rs:147:5:
+assertion `left == right` failed
+  left: [[25, 25, 0], [25, 0, 0], [25, 0, 0]]
+ right: [[25, 0, 0], [25, 0, 0], [25, 0, 0]]
+test gap_and_rail_controls_for_redrawing_one_row_range ... FAILED
+
+failures:
+
+failures:
+    duplicate_dma_must_not_integrate_a_prior_latch_twice
+    gap_and_rail_controls_for_redrawing_one_row_range
+    late_explicit_le_must_rearm_publication
+    mixed_wire_order_survives_legacy_and_pipeline_on_the_same_rail
+    smooth_four_bit_has_no_neutral_before_the_matrix
+
+test result: FAILED. 3 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.07s
+
+error: test failed, to rerun pass `-p esp32s3 --test fastepd_round4`

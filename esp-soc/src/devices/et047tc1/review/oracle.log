@@ -1,0 +1,48 @@
+Full1(0): updates/frame_fail/version_fail/either [524, 0, 0, 0] first None
+Full2(0): updates/frame_fail/version_fail/either [487, 0, 0, 0] first None
+Rect1(0): updates/frame_fail/version_fail/either [548, 20, 0, 20] first Some((120, 5, Some((2, 0, 65535)), 1, 1))
+Rect2(0): updates/frame_fail/version_fail/either [531, 0, 0, 0] first None
+Full4(0): updates/frame_fail/version_fail/either [452, 452, 0, 452] first Some((0, 4, Some((0, 0, 8452)), 1, 1))
+Full1(1): updates/frame_fail/version_fail/either [493, 0, 0, 0] first None
+Full2(1): updates/frame_fail/version_fail/either [528, 0, 0, 0] first None
+Rect1(1): updates/frame_fail/version_fail/either [516, 17, 0, 17] first Some((36, 3, Some((2, 0, 65535)), 1, 1))
+Rect2(1): updates/frame_fail/version_fail/either [486, 411, 0, 411] first Some((7, 4, Some((0, 44373, 65535)), 1, 1))
+Full4(1): updates/frame_fail/version_fail/either [538, 538, 0, 538] first Some((4, 1, Some((0, 65535, 48599)), 1, 1))
+Full1(2): updates/frame_fail/version_fail/either [527, 0, 0, 0] first None
+Full2(2): updates/frame_fail/version_fail/either [501, 0, 0, 0] first None
+Rect1(2): updates/frame_fail/version_fail/either [527, 16, 0, 16] first Some((401, 3, Some((0, 0, 65535)), 1, 1))
+Rect2(2): updates/frame_fail/version_fail/either [548, 473, 0, 473] first Some((11, 2, Some((2, 21162, 65535)), 1, 1))
+Full4(2): updates/frame_fail/version_fail/either [511, 511, 0, 511] first Some((1, 2, Some((0, 0, 35921)), 1, 1))
+Full1(3): updates/frame_fail/version_fail/either [520, 0, 0, 0] first None
+Full2(3): updates/frame_fail/version_fail/either [522, 0, 0, 0] first None
+Rect1(3): updates/frame_fail/version_fail/either [536, 15, 0, 15] first Some((16, 2, Some((5, 0, 65535)), 1, 1))
+Rect2(3): updates/frame_fail/version_fail/either [500, 426, 0, 426] first Some((2, 2, Some((9, 21162, 65535)), 1, 1))
+Full4(3): updates/frame_fail/version_fail/either [469, 469, 0, 469] first Some((0, 1, Some((0, 0, 8452)), 1, 1))
+Full1(4): updates/frame_fail/version_fail/either [503, 503, 16, 503] first Some((2, 4, Some((0, 0, 65535)), 1, 1))
+Full2(4): updates/frame_fail/version_fail/either [525, 525, 0, 525] first Some((4, 2, Some((0, 0, 44373)), 1, 1))
+Rect1(4): updates/frame_fail/version_fail/either [539, 539, 29, 539] first Some((3, 7, Some((20, 0, 65535)), 1, 1))
+Rect2(4): updates/frame_fail/version_fail/either [490, 490, 0, 490] first Some((0, 5, Some((0, 0, 44373)), 1, 1))
+Full4(4): updates/frame_fail/version_fail/either [493, 493, 0, 493] first Some((4, 4, Some((0, 0, 4226)), 1, 1))
+Diff1: updates/frame_fail/version_fail/either [502, 19, 0, 19] first Some((19, 5, Some((0, 0, 65535)), 0, 0))
+Diff2: updates/frame_fail/version_fail/either [487, 97, 0, 97] first Some((4, 3, Some((5, 21162, 65535)), 1, 1))
+Rows1: updates/frame_fail/version_fail/either [519, 30, 0, 30] first Some((19, 6, Some((0, 0, 65535)), 1, 1))
+Rows2: updates/frame_fail/version_fail/either [498, 100, 0, 100] first Some((7, 2, Some((10, 44373, 65535)), 1, 1))
+Fast1: updates/frame_fail/version_fail/either [513, 0, 0, 0] first None
+Smooth1(true): updates/frame_fail/version_fail/either [545, 0, 0, 0] first None
+Smooth1(false): updates/frame_fail/version_fail/either [506, 0, 0, 0] first None
+Totals [16384, 6144, 45, 6144]; noops=403 drops=4108 drop_publishes=0 setup=1754
+default scope stats [1500, 1474, 1559, 1470, 1287, 1257, 1286, 1323, 757, 1235, 736, 1215, 1285]; unchanged=1294 drops=4117 errors=0 first=None
+isolated aligned 1bpp rect totals/failures by mode [[128, 0], [128, 0], [128, 0], [128, 0], [128, 128]]
+faults total/next failure/second failure/all following four fail/after rail failure [[512, 166, 166, 166, 0], [512, 222, 222, 222, 0], [512, 436, 436, 436, 0]]
+extra neutral then full1 0: pixel=0xffff version=0
+extra neutral then full1 1: pixel=0x0000 version=1
+extra neutral then full1 2: pixel=0xffff version=2
+extra neutral then full1 3: pixel=0x0000 version=3
+after boost cycle: pixel=0xffff, version=4
+1bpp differential 5 passes + rail-off: pixel=0xffff, version=0
+1bpp differential 5 passes + rail-off: pixel=0xffff, version=0
+CLEAR_BLACK full2 light gray: pixel=0x0000, version=1
+smooth black then all black: pixel=0x0000, version=1
+follow-up full1 white: pixel=0x0000, version=1
+4bpp full level seven: pixel=0xffff, version=0
+missing full preamble + rail off + four nonempty differential updates across rail cycles: wrong white pixels persist
