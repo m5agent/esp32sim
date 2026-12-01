@@ -474,3 +474,17 @@ On `m5stack-cores3+rs232-module`, `rs232-line` with 1–64 printable ASCII
 characters in `line` schedules that line plus CRLF on GPIO10 at 115200 baud.
 `unit-example-state` for `rs232-module` returns the delivered byte count.
 These fixtures cover the digital interfaces.
+
+### CoreS3 SIMCom NB-IoT documentation fixtures
+
+`m5stack-cores3+sim7020` and `m5stack-cores3+sim7028` attach the
+selected digital modem on RX18/TX17 at 115200 baud. The original examples
+issue AT commands through UART1 for the Unit or UART2 for the Module. The
+model resolves the documented HTTP and MQTT destinations to local test
+addresses and serves `POST /post` and MQTT 3.1.1 QoS 0 on `testtopic/a` in
+memory. It refuses other destinations. The model has no host network transport.
+
+Send `nbiot-mqtt-message` with a 1–64-character printable ASCII `message` after the original
+guest subscribes. The next receive polls deliver the MQTT publication over
+the same AT socket. `unit-example-state` with `unit:"sim7020"` or
+`unit:"sim7028"` reports the current session's UART, HTTP and MQTT counters.

@@ -40,6 +40,7 @@ mod cores3_instruments;
 mod cores3_rs232;
 mod cores3_port_a_units;
 mod cores3_oled_units;
+mod cores3_nbiot;
 mod cores3_unit_examples;
 mod cores3_usb_module;
 mod module_llm;
@@ -133,6 +134,8 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+thermal-unit" => Some(Box::new(Cores3::new().with_thermal())),
         "m5stack-cores3+servo180" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo180))),
         "m5stack-cores3+servo360" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Servo360))),
+        "m5stack-cores3+sim7020" => Some(Box::new(Cores3::new().with_nbiot(cores3_nbiot::Chip::Sim7020))),
+        "m5stack-cores3+sim7028" => Some(Box::new(Cores3::new().with_nbiot(cores3_nbiot::Chip::Sim7028))),
         "m5stack-cores3+modbus-rtu-master" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestMaster))),
         "m5stack-cores3+modbus-rtu-slave" => Some(Box::new(Cores3::new().with_modbus(cores3_modbus::Role::GuestSlave))),
         "m5stack-cores3+fingerprint2" => Some(Box::new(Cores3::new().with_fingerprint2())),

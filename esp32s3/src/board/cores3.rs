@@ -36,6 +36,7 @@ use super::cores3_usb_module::{self, UsbModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::{cores3_instruments::{self, Instrument}, cores3_modbus, cores3_rs232::Rs232, cores3_rui3::Rui3Module};
+use super::cores3_nbiot::{self, Modem};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -215,6 +216,7 @@ pub struct Cores3 {
     nfc: Option<Rc<RefCell<Nfc>>>,
     instrument: Option<Rc<RefCell<Instrument>>>,
     rs232: Option<Box<Rs232>>,
+    nbiot: Option<Box<Modem>>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -237,7 +239,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -309,6 +311,10 @@ impl Cores3 {
     }
     pub(super) fn with_rs232(mut self) -> Self {
         self.rs232 = Some(Box::default());
+        self
+    }
+    pub(super) fn with_nbiot(mut self, chip: cores3_nbiot::Chip) -> Self {
+        self.nbiot = Some(Box::new(Modem::new(chip)));
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {
@@ -438,13 +444,14 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.nbiot.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
         }
         if let Some(peer) = &mut self.modbus { peer.transmit(cycle, route, byte); }
         if let Some(peer) = &mut self.rui3 { peer.transmit(cycle, route, byte); }
+        if let Some(modem) = &mut self.nbiot { modem.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.fingerprint2 { sensor.transmit(cycle, route, byte); }
         if let Some(unit) = &mut self.uart_example { unit.transmit(route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
@@ -459,6 +466,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &mut self.modbus { return peer.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.rui3 { return peer.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.rs232 { return peer.receive(cycle).into_iter().collect(); }
+        if let Some(modem) = &mut self.nbiot { return modem.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
         if let Some(unit) = &mut self.uart_example { return unit.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
@@ -707,6 +715,7 @@ impl BoardModel for Cores3 {
             .chain(self.thermal.as_ref().and_then(|sensor| sensor.borrow().deadline()))
             .chain(self.nfc.as_ref().and_then(|nfc| nfc.borrow().deadline()))
             .chain(self.uart_example.as_ref().and_then(UartExample::deadline))
+            .chain(self.nbiot.as_deref().and_then(Modem::deadline))
             .chain(self.fingerprint2.as_ref().and_then(|sensor| sensor.deadline())).min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -765,6 +774,7 @@ impl BoardModel for Cores3 {
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
             || (self.port_a_unit.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
             || (self.oled_unit.is_some() && verb == "unit-example-state")
+            || (self.nbiot.is_some() && matches!(verb, "unit-example-state" | "nbiot-mqtt-message"))
             || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
             || ((self.ultrasonic.is_some() || self.relay.is_some()) && verb == "unit-example-state")
@@ -839,6 +849,7 @@ impl BoardModel for Cores3 {
             ("instrument-sample", [sample]) => self.instrument.as_ref()
                 .is_some_and(|unit| unit.borrow_mut().sample(sample)),
             ("rs232-line", [line]) => self.rs232.as_mut().is_some_and(|peer| peer.queue(cycle, line)),
+            ("nbiot-mqtt-message", [message]) => self.nbiot.as_mut().is_some_and(|modem| modem.publish(message)),
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -963,6 +974,7 @@ impl BoardModel for Cores3 {
             let unit = unit.borrow();
             nodes.push((unit.kind.name(), unit.state()));
         }
+        if let Some(modem) = &self.nbiot { nodes.push((modem.chip.name(), modem.state())); }
         if let Some(present) = self.hall_magnet {
             nodes.push(("hall-effect", Json::object([("output-high", Json::Bool(!present))])));
         }
