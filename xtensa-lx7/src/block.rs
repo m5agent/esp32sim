@@ -871,3 +871,21 @@ pub(crate) mod ownership_tests {
         assert_eq!(cpu.get_ar(3), 11);
     }
 }
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use emu_core::Core;
+
+    #[test]
+    fn compiled_trap_does_not_retire() {
+        let mut cpu = Cpu::new(0);
+        let mut ram = emu_core::FlatRam::new(0, 64);
+        let trap = Trap::Exception(crate::state::exc::ILLEGAL);
+        cpu.jit_trap = Some(trap);
+        let result = 1 | crate::jit::CODE_TRAP << 16;
+        assert_eq!(retire(&mut cpu, &mut ram, result, 0, 0, 0), (1, Some(trap)));
+        assert_eq!(cpu.insn_count, 1);
+        assert_eq!(cpu.retired_count(), 0);
+    }
+}

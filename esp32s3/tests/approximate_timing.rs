@@ -130,3 +130,20 @@ fn guest_progress_counts_retirement_and_observes_chip_reset() {
     assert_eq!(after.get("cores"), executed.get("cores"));
     assert!(field(&after, "virtual_time_ns") >= field(&idle, "virtual_time_ns"));
 }
+
+#[test]
+fn guest_progress_excludes_machine_stub_returns() {
+    let mut machine = esp32s3::machine([0; 6]);
+    let pc = 0x4038_0000;
+    machine.cores[0].pc = pc;
+    machine.cores[0].ps = 0;
+    machine.cores[0].set_ar(0, pc + 4);
+    machine.stubs.insert(pc, 7);
+    machine.quantum = 1;
+
+    let before = machine.guest_progress();
+    assert!(matches!(machine.run(1), esp_soc::Stop::MaxInsns));
+    assert_eq!(machine.cores[0].insn_count, 1);
+    assert_eq!(machine.cores[0].pc, pc + 4);
+    assert_eq!(machine.guest_progress().get("cores"), before.get("cores"));
+}
