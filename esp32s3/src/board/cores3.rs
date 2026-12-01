@@ -499,6 +499,12 @@ impl BoardModel for Cores3 {
     fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
         if let Some(unit) = &mut self.port_b_unit { unit.rmt_frame(pin, bits); }
     }
+    fn rmt_symbol_capture_limit(&self) -> usize {
+        self.port_b_unit.as_ref().map_or(0, PortBUnit::rmt_symbol_capture_limit)
+    }
+    fn rmt_symbols(&mut self, pin: u8, hz: u32, symbols: &[u32]) {
+        if let Some(unit) = &mut self.port_b_unit { unit.rmt_symbols(pin, hz, symbols); }
+    }
     fn observes_ledc(&self) -> bool { self.stackchan.is_some() || self.pwm_unit.is_some() }
     fn ledc_output_at(&mut self, cycle: u64, pwm: &dyn Fn(u8) -> Option<(f64, u32)>) {
         if let Some(unit) = &mut self.pwm_unit { unit.observe(cycle, pwm); }

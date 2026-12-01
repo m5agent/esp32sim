@@ -135,6 +135,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+fader-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Fader))),
         "m5stack-cores3+nfc-unit" => Some(Box::new(Cores3::new().with_nfc())),
         "m5stack-cores3+flashlight-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Flashlight))),
+        "m5stack-cores3+rf433t-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Rf433t))),
         "m5stack-cores3+watering-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Watering))),
         "m5stack-cores3+grove2grove-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Grove2Grove))),
         "m5stack-cores3+catch-unit" => Some(Box::new(Cores3::new().with_pwm_unit(cores3_pwm_units::Kind::Catch))),

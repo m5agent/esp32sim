@@ -337,6 +337,7 @@ impl SocBus {
 
     /// Attach fresh peripheral-side devices and restore the levels driven by the persistent board.
     pub fn attach_board_devices(&mut self) {
+        self.periph.rmt.set_raw_tx_capture(self.board.rmt_symbol_capture_limit());
         self.periph.gpio.set_open_drain_readback(self.board.open_drain_readback());
         if self.cycles == 0 && matches!(self.board.name(),
             "m5stack-sticks3" | "m5stack-atoms3r" | "m5stack-atoms3r-gc9107"
@@ -1147,17 +1148,18 @@ impl SocBus {
         for (ch, bits) in std::mem::take(&mut self.periph.rmt.done) {
             let rmt = &self.periph.rmt;
             let channel = &rmt.ch[ch];
-            let raw = if channel.conf0 & ((1 << 3) | (1 << 25)) == 0
+            let short_view = if channel.conf0 & ((1 << 3) | (1 << 25)) == 0
                 && channel.rd <= esp_periph::rmt::RMT_MEM_WORDS && channel.rd == bits.len() {
                 let start = ch * esp_periph::rmt::RMT_MEM_WORDS;
-                let tick_hz = 80_000_000 / ((channel.conf0 >> 8) & 0xff).max(1);
-                Some((tick_hz, &rmt.mem[start..start + channel.rd]))
+                Some(&rmt.mem[start..start + channel.rd])
             } else { None };
+            let tick_hz = 80_000_000 / ((channel.conf0 >> 8) & 0xff).max(1);
+            let raw = rmt.raw_tx_symbols(ch, bits.len()).or(short_view);
             for pin in esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux).output_pins(RMT_SIG_OUT0 + ch as u32) {
                 let old = if self.debug.has("leds") { self.board.leds().map(|(_, updates)| updates) } else { None };
                 self.board.rmt_frame(pin, &bits);
-                if let Some((tick_hz, symbols)) = raw {
-                    self.board.rmt_symbols(pin, tick_hz, symbols);
+                if let Some(symbols) = raw { self.board.rmt_symbols(pin, tick_hz, symbols); }
+                if let Some(symbols) = short_view {
                     self.board.rmt_output_at(pin, esp_soc::board::RmtOutput {
                         end_cycle: self.cycles.saturating_sub(channel.acc_cycles.max(0) as u64),
                         cycles_per_tick: (CPU_HZ / esp_periph::APB_HZ) * u64::from(((channel.conf0 >> 8) & 0xff).max(1)),

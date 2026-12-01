@@ -525,3 +525,7 @@ The `m5stack-cores3+ecg-module` profile attaches a UART1 fixture at 115,200 baud
 Use the `m5stack-cores3+lcd-unit` board profile to attach the 135×240 color LCD Unit on Port A at I²C address `0x3e` (SDA GPIO2, SCL GPIO1). The model receives the identification, buffer, window, and drawing commands emitted by M5GFX. It supports RGB and alpha pixel streams and run-length encoded pixels. Set `unit` to `lcd-unit` in `unit-example-state` to read byte counts and the portrait-order hexadecimal `frame-rgb565le` snapshot.
 
 The controller model uses the published firmware protocol. Its drawing path does not model the firmware updater, flash-backed address changes, or physical brightness. [M5Stack LCD Unit firmware](https://github.com/m5stack/M5Unit-LCD-Internal-FW/blob/8c123afa3e9cc7dec0cc1d56c3ce469ba750a9d7/src/command_processor.cpp)
+
+### CoreS3 RF433T Unit
+
+The `m5stack-cores3+rf433t-unit` profile attaches a protocol observer to Port B GPIO9. It decodes the sync, header, length, payload and tail from the ESP32-S3 RMT transfer used by the stock UIFlow2 RF433T driver. Read `unit-example-state` with `unit:"rf433t-unit"` to inspect the number of accepted frames and the last payload. This fixture observes the controller output in the current session.
