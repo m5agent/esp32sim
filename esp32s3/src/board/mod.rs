@@ -32,6 +32,7 @@ mod cores3_mini_scales;
 mod cores3_pwm_units;
 mod cores3_port_b_units;
 mod cores3_thermal;
+mod cores3_nfc;
 mod cores3_qrcode;
 mod cores3_modbus;
 mod cores3_rui3;
@@ -118,6 +119,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+usb-module-mouse" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Mouse))),
         "m5stack-cores3+key-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Key))),
         "m5stack-cores3+fader-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Fader))),
+        "m5stack-cores3+nfc-unit" => Some(Box::new(Cores3::new().with_nfc())),
         "m5stack-cores3+flashlight-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Flashlight))),
         "m5stack-cores3+watering-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Watering))),
         "m5stack-cores3+grove2grove-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Grove2Grove))),

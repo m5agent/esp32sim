@@ -431,3 +431,12 @@ for the guest's existing temperature algorithm.
 `sensor:"als"` on CoreS3. The existing BMI270 and LTR553 bus models
 provide register values to the firmware. These controller inputs
 exercise the example displays without a physical sensor.
+
+### CoreS3 NFC Unit
+
+The `m5stack-cores3+nfc-unit` fixture attaches the ST25R3916 to Port A
+address `0x50` and starts with the virtual tag absent. Use
+`unit-example-value` with `unit:"nfc-unit"` and value `"1"` or `"0"` to
+present or remove the same synthetic Classic tag for the session. Repeating the same state
+keeps the current modeled tag memory. `unit-example-state` with
+`unit:"nfc-unit"` reports tag presence and the number of guest selections.
