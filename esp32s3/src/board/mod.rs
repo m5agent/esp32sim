@@ -41,6 +41,7 @@ mod cores3_modbus;
 mod cores3_rui3;
 mod cores3_instruments;
 mod cores3_rs232;
+mod cores3_gateway_h2;
 mod cores3_port_a_units;
 mod cores3_lcd_unit;
 mod cores3_display_module;
@@ -129,6 +130,8 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+pps-module" => Some(Box::new(Cores3::new().with_instrument(cores3_instruments::Kind::Pps))),
         "m5stack-cores3+rs232-module" => Some(Box::new(Cores3::new().with_rs232())),
         "m5stack-cores3+espnow-echo" => Some(Box::new(Cores3::new().with_espnow_fixture())),
+        "m5stack-cores3+gateway-h2-unit" => Some(Box::new(Cores3::new().with_gateway_h2(cores3_gateway_h2::Kind::Unit))),
+        "m5stack-cores3+gateway-h2-module" => Some(Box::new(Cores3::new().with_gateway_h2(cores3_gateway_h2::Kind::Module))),
         "m5stack-cores3+rui3-module" => Some(Box::new(Cores3::new().with_rui3())),
         "m5stack-cores3+e220-433" => Some(Box::new(Cores3::new().with_e220())),
         "m5stack-cores3+dof6" => Some(Box::new(Cores3::new().with_dof(cores3_dof::Kind::Six))),

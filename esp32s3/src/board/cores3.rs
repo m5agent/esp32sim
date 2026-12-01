@@ -46,6 +46,7 @@ use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
 use super::{cores3_instruments::{self, Instrument}, cores3_modbus, cores3_rs232::Rs232, cores3_rui3::Rui3Module};
 use super::cores3_mqtt_units::{self, MqttUnit};
 use super::cores3_nbiot::{self, Modem};
+use super::cores3_gateway_h2::{self, Gateway};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -216,6 +217,7 @@ pub struct Cores3 {
     modbus: Option<Box<cores3_modbus::Peer>>,
     rui3: Option<Box<Rui3Module>>,
     espnow_fixture: bool,
+    gateway_h2: Option<Box<Gateway>>,
     dof: Option<DofUnit>,
     mbus_radio: Option<Box<Cap>>,
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
@@ -261,7 +263,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, espnow_fixture: false, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, display_module: None, usb_module: None, lan_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, espnow_fixture: false, gateway_h2: None, nbiot: None, dof: None, mbus_radio: None, e220: None, port_a_unit: None, oled_unit: None, lcd_unit: None, display_module: None, usb_module: None, lan_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, mqtt_unit: None, weight_unit: None, zigbee: None, uhf_rfid: None, hall_magnet: None, pdm_unit: false, cardkb: None, finger: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -392,6 +394,10 @@ impl Cores3 {
 
     pub(super) fn with_espnow_fixture(mut self) -> Self {
         self.espnow_fixture = true;
+        self
+    }
+    pub(super) fn with_gateway_h2(mut self, kind: cores3_gateway_h2::Kind) -> Self {
+        self.gateway_h2 = Some(Box::new(Gateway::new(kind)));
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {
@@ -526,7 +532,7 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.finger.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.mqtt_unit.is_some() || self.nbiot.is_some() || self.zigbee.is_some() || self.uhf_rfid.is_some() || self.e220.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.finger.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.mqtt_unit.is_some() || self.nbiot.is_some() || self.zigbee.is_some() || self.uhf_rfid.is_some() || self.e220.is_some() || self.gateway_h2.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
@@ -539,6 +545,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &mut self.zigbee { peer.transmit(cycle, route, byte); }
         if let Some(reader) = &mut self.uhf_rfid { reader.transmit(cycle, route, byte); }
         if let Some(peer) = &mut self.e220 { peer.transmit(cycle, route, byte); }
+        if let Some(gateway) = &mut self.gateway_h2 { gateway.transmit(cycle, route, byte); }
         if let Some(sensor) = &mut self.fingerprint2 { sensor.transmit(cycle, route, byte); }
         if let Some(unit) = &mut self.uart_example { unit.transmit(route, byte); }
         if let Some(base) = &mut self.stackchan { base.uart_tx(cycle, route, byte); }
@@ -559,6 +566,7 @@ impl BoardModel for Cores3 {
         if let Some(peer) = &mut self.zigbee { return peer.receive(cycle).into_iter().collect(); }
         if let Some(reader) = &mut self.uhf_rfid { return reader.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.e220 { return peer.receive(cycle).into_iter().collect(); }
+        if let Some(gateway) = &mut self.gateway_h2 { return gateway.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
         if let Some(unit) = &mut self.uart_example { return unit.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
@@ -840,6 +848,7 @@ impl BoardModel for Cores3 {
             .chain(self.modbus.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.rui3.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.rs232.as_deref().and_then(Rs232::deadline))
+            .chain(self.gateway_h2.as_deref().and_then(Gateway::deadline))
             .chain(self.mbus_radio.as_ref().and_then(|radio| radio.deadline(self.cycle)))
             .chain(self.usb_module.as_ref().and_then(|module| module.chip.deadline()))
             .chain(self.lan_module.as_ref().and_then(|module| module.deadline()))
@@ -907,6 +916,7 @@ impl BoardModel for Cores3 {
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
             || (self.instrument.is_some() && matches!(verb, "instrument-sample" | "unit-example-state"))
             || (self.rs232.is_some() && matches!(verb, "rs232-line" | "unit-example-state"))
+            || (self.gateway_h2.is_some() && matches!(verb, "gateway-h2-join" | "unit-example-state"))
             || ((self.pwm_unit.is_some() || self.display_module.is_some()) && verb == "unit-example-state")
             || (self.thermal.is_some() && matches!(verb, "unit-example-state" | "thermal-scene"))
             || (self.nfc.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
@@ -1007,6 +1017,7 @@ impl BoardModel for Cores3 {
             ("rs232-line", [line]) => self.rs232.as_mut().is_some_and(|peer| peer.queue(cycle, line)),
             ("mqtt-unit-message", [message]) => self.mqtt_unit.as_mut().is_some_and(|unit| unit.publish(cycle, message)),
             ("nbiot-mqtt-message", [message]) => self.nbiot.as_mut().is_some_and(|modem| modem.publish(message)),
+            ("gateway-h2-join", []) => self.gateway_h2.as_mut().is_some_and(|gateway| gateway.join(cycle)),
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -1121,6 +1132,7 @@ impl BoardModel for Cores3 {
             nodes.push((unit.kind.name(), unit.state()));
         }
         if let Some(peer) = &self.rs232 { nodes.push(("rs232-module", peer.state())); }
+        if let Some(gateway) = &self.gateway_h2 { nodes.push((gateway.kind.name(), gateway.state())); }
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(module) = &self.usb_module { nodes.push((module.name(), module.state())); }
         if let Some(module) = &self.lan_module { nodes.push(("lan-module", module.state())); }

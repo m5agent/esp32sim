@@ -679,3 +679,16 @@ logical frame dimensions. Send `{"t":"display-module-frame"}` to request
 a snapshot. Each item in `rgb-runs` contains a run length and a packed
 24-bit RGB color, in raster order. The snapshot returns null if the
 device is absent or the image exceeds the bounded compressed response.
+
+### CoreS3 Gateway H2 Unit and Module
+
+`m5stack-cores3+gateway-h2-unit` uses UART1, RX1 and TX2.
+`m5stack-cores3+gateway-h2-module` uses UART2, RX10 and TX17.
+Both profiles exchange the Gateway H2 network coordinator protocol at
+115200 baud. After the guest forms its virtual network, `gateway-h2-join`
+announces one synthetic On/Off endpoint through the UART interface.
+
+The original program discovers and binds that endpoint and issues its own
+On/Off cluster commands. `unit-example-state` for the selected profile
+returns network setup, join, bind and light state. The fixture models the
+serial protocol and one virtual endpoint.
