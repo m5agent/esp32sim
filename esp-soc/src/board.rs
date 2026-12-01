@@ -276,6 +276,8 @@ pub trait BoardModel {
     fn i2s_bitstream_pin(&self) -> Option<u8> { None }
     /// Flush the final paired-radio transmissions and report transport failures.
     fn finish_radio_peer(&mut self) -> std::io::Result<()> { Ok(()) }
+    /// Network behind an explicitly attached SPI Ethernet controller.
+    fn wired_network(&mut self, _cycle: VirtualCycle) -> Option<&mut crate::net::VirtualNet> { None }
 }
 
 pub type Board = Box<dyn BoardModel>;

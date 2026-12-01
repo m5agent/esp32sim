@@ -652,3 +652,16 @@ Wi-Fi transmit descriptors and returns their data over the simulated receive
 ring. It accepts the single-element unencrypted frames used by the example.
 The peer derives the destination addressing from each simulated frame and
 reports only transmit and echo counts through `espnow-state`.
+
+### CoreS3 LAN Module
+
+The `m5stack-cores3+lan-module` profile attaches W5500 socket 0 in MACRAW
+mode to SPI2. GPIO1 selects it, GPIO0 resets it, and GPIO10 carries its
+active-low interrupt. The Ethernet frame path uses the per-session virtual
+network, including DHCP and ARP. The browser can attach its existing bounded
+NAT relay to this wired network by calling `esp32sim_nat_relay` with the
+existing flags. The profile has no external socket backend by default.
+
+`unit-example-state lan-module` reports SPI transactions, TX and RX frames,
+DHCP ACKs and ARP replies. These counters reflect the emulated SPI controller
+and network. They do not describe physical Ethernet timings.

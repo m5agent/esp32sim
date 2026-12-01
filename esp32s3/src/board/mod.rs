@@ -49,6 +49,8 @@ mod cores3_nbiot;
 mod cores3_unit_examples;
 mod cores3_drive_modules;
 mod cores3_usb_module;
+mod cores3_lan_module;
+mod w5500_macraw;
 mod module_llm;
 mod dial;
 mod i2c_wiring;
@@ -137,6 +139,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+lora1262" => Some(Box::new(Cores3::new().with_mbus_radio(cardputer_adv_cap::CoreS3Radio::LoRa1262))),
         "m5stack-cores3+dc-motor-module" => Some(Box::new(Cores3::new().with_drive_module(cores3_drive_modules::Kind::DcMotor))),
         "m5stack-cores3+fan-module" => Some(Box::new(Cores3::new().with_drive_module(cores3_drive_modules::Kind::Fan))),
+        "m5stack-cores3+lan-module" => Some(Box::new(Cores3::new().with_lan_module())),
         "m5stack-cores3+usb-module-gpio" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Gpio))),
         "m5stack-cores3+usb-module-mouse" => Some(Box::new(Cores3::new().with_usb_module(esp_periph::usb_otg::Max3421eFixture::Mouse))),
         "m5stack-cores3+key-unit" => Some(Box::new(Cores3::new().with_port_b_unit(cores3_port_b_units::Kind::Key))),
