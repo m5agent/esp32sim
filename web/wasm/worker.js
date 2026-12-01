@@ -43,10 +43,16 @@ function reviewEndpoint(mode, address) {
       || first === 192 && second === 168)) return null;
   return {address,port:8000};
 }
-const lanEndpoint = {
-  address: [192,0,2,52], port: 443, name: 'wttr.in',
-  path: '/?format=%22%C,%20%t%22', contentType: 'text/plain', body: enc.encode('M5 weather fixture: Clear +19 C'),
-};
+const reviewTlsEndpoints = Object.freeze({
+  'lan-module': {
+    address:[192,0,2,52], port:443, name:'wttr.in', wired:true,
+    path:'/?format=%22%C,%20%t%22', contentType:'text/plain', body:enc.encode('M5 weather fixture: Clear +19 C'),
+  },
+  'https-get': {
+    address:[192,0,2,53], port:443, name:'httpbin.org',
+    path:'/get', contentType:'application/json', body:enc.encode('{"M5 HTTPS":"fixture response","path":"/get"}'),
+  },
+});
 const emptyBytes = new Uint8Array();
 let reviewTcp = null;
 function reviewEvent(kind,id,arg=0,bytes=emptyBytes) {
@@ -463,13 +469,17 @@ onmessage = async (ev) => {
     }
     else if (m.op === 'review-tls') {
       let ok = false;
-      if (m.wasm instanceof ArrayBuffer && !reviewTcp && wasm.esp32sim_nat_relay
-          && wasm.esp32sim_nat_relay(emu,3) === 0) {
+      const mode = m.mode;
+      const endpoint = Object.hasOwn(reviewTlsEndpoints,mode) ? reviewTlsEndpoints[mode] : null;
+      if (endpoint && m.wasm instanceof ArrayBuffer && !reviewTcp && !reviewServer && wasm.esp32sim_nat_relay) {
         try {
+          if (!endpoint.wired && withBytes(enc.encode('ssid=M5ExampleNet'),(p,n)=>wasm.esp32sim_wifi(emu,p,n)) !== 0)
+            throw new Error('restricted TLS Wi-Fi configuration is unavailable');
+          if (wasm.esp32sim_nat_relay(emu,3) !== 0) throw new Error('restricted TLS relay is unavailable');
           await import('../../../runtime/workbench-tls/wasm_exec.js');
-          const tlsPeer = await createTlsWorkerPeer(m.wasm,globalThis.Go,lanEndpoint.name);
+          const tlsPeer = await createTlsWorkerPeer(m.wasm,globalThis.Go,endpoint.name);
           reviewTcp = {
-            mode:'lan-module', endpoint:lanEndpoint, tlsPeer, flows:new Map(),
+            mode, endpoint, tlsPeer, flows:new Map(),
             connects:0, exchanges:0, denied:0, handshakes:0, subscriptions:0, last:null,
           };
           ok = true;
