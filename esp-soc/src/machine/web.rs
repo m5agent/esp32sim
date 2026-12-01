@@ -392,8 +392,11 @@ impl<S: Soc> Machine<S> {
                     }
                 }
                 "power-key" if self.bus.board_ref().accepts_command("pwrkey") => {
-                    // A short PMIC press, measured in guest time.
-                    self.bus.board_command("pwrkey", &["200"]);
+                    // The PMIC measures the pulse in guest time.
+                    let duration = field("duration_ms").map_or(Some(200), |ms| ms.parse::<u32>().ok());
+                    if let Some(ms) = duration {
+                        self.bus.board_command("pwrkey", &[&ms.clamp(200, 3_000).to_string()]);
+                    }
                 }
                 "knobpress" => {
                     let down = field("v").as_deref() == Some("1");
