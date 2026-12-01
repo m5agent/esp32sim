@@ -313,8 +313,17 @@ impl<S: Soc> Machine<S> {
                     let ok = field("sample").is_some_and(|sample| self.bus.board_command("uart-example-sample", &[&sample]));
                     w.send_text(&format!(r#"{{"t":"uart-example-sample","ok":{ok}}}"#));
                 }
+                "instrument-sample" => {
+                    let ok = field("sample").is_some_and(|sample|
+                        self.bus.board_command("instrument-sample", &[&sample]));
+                    w.send_text(&format!(r#"{{"t":"instrument-sample","ok":{ok}}}"#));
+                }
+                "rs232-line" => {
+                    let ok = field("line").is_some_and(|line| self.bus.board_command("rs232-line", &[&line]));
+                    w.send_text(&format!(r#"{{"t":"rs232-line","ok":{ok}}}"#));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse" | "glass" | "glass2" | "mini-oled" | "oled" | "watering-unit" | "grove2grove-unit" | "catch-unit" | "thermal-unit" | "nfc-unit" | "laser-tx" | "midi-unit" | "synth-unit" | "asr-unit")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse" | "glass" | "glass2" | "mini-oled" | "oled" | "watering-unit" | "grove2grove-unit" | "catch-unit" | "thermal-unit" | "nfc-unit" | "laser-tx" | "midi-unit" | "synth-unit" | "asr-unit" | "module-16340" | "pps-module" | "rs232-module")) = field("unit").as_deref() {
                         let mut state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
                         if matches!(kind, "fader-unit" | "watering-unit" | "grove2grove-unit") {

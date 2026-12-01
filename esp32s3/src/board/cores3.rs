@@ -35,7 +35,7 @@ use super::cores3_thermal::{self, Thermal};
 use super::cores3_usb_module::{self, UsbModule};
 use super::cores3_unit_examples::{Relay, Ultrasonic, UltrasonicPort, RELAY_PIN, ULTRASONIC_ADDRESS};
 use super::{soft_i2c::{SoftI2c, SoftOp}, stackchan::{StackChan, IR_RX, IR_TX}};
-use super::{cores3_modbus, cores3_rui3::Rui3Module};
+use super::{cores3_instruments::{self, Instrument}, cores3_modbus, cores3_rs232::Rs232, cores3_rui3::Rui3Module};
 use super::module_llm::{self, ModuleLlm};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -213,6 +213,8 @@ pub struct Cores3 {
     port_b_unit: Option<PortBUnit>,
     thermal: Option<Rc<RefCell<Thermal>>>,
     nfc: Option<Rc<RefCell<Nfc>>>,
+    instrument: Option<Rc<RefCell<Instrument>>>,
+    rs232: Option<Box<Rs232>>,
     hall_magnet: Option<bool>,
     cardkb: Option<Rc<RefCell<cores3_cardkb::CardKb>>>,
     fingerprint2: Option<Box<Fingerprint2>>,
@@ -235,7 +237,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -299,6 +301,14 @@ impl Cores3 {
             outputs
         });
         self.mbus_radio = Some(Box::new(Cap::with_cores3_wiring(kind, expander)));
+        self
+    }
+    pub(super) fn with_instrument(mut self, kind: cores3_instruments::Kind) -> Self {
+        self.instrument = Some(Rc::new(RefCell::new(Instrument::new(kind))));
+        self
+    }
+    pub(super) fn with_rs232(mut self) -> Self {
+        self.rs232 = Some(Box::default());
         self
     }
     pub(super) fn with_rui3(mut self) -> Self {
@@ -428,7 +438,7 @@ impl BoardModel for Cores3 {
     fn name(&self) -> &'static str {
         if self.stackchan.is_some() { "m5stack-stackchan" } else { "m5stack-cores3" }
     }
-    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.hw.borrow().qrcode.is_some() }
+    fn uses_uart_pins(&self) -> bool { self.stackchan.is_some() || self.module_llm.is_some() || self.fingerprint2.is_some() || self.uart_example.is_some() || self.modbus.is_some() || self.rui3.is_some() || self.rs232.is_some() || self.hw.borrow().qrcode.is_some() }
     fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
         if matches!(route.port, 1 | 2) && route.transmits_on(cores3_qrcode::TX_PIN) && route.matches_baud(cores3_qrcode::BAUD) {
             if let Some(module) = &mut self.hw.borrow_mut().qrcode { module.transmit(cycle, byte); }
@@ -448,6 +458,7 @@ impl BoardModel for Cores3 {
         if let Some(module) = &mut self.hw.borrow_mut().qrcode { return module.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.modbus { return peer.receive(cycle).into_iter().collect(); }
         if let Some(peer) = &mut self.rui3 { return peer.receive(cycle).into_iter().collect(); }
+        if let Some(peer) = &mut self.rs232 { return peer.receive(cycle).into_iter().collect(); }
         if let Some(sensor) = &mut self.fingerprint2 { return sensor.receive(cycle).into_iter().collect(); }
         if let Some(unit) = &mut self.uart_example { return unit.receive(cycle).into_iter().collect(); }
         if let Some(module) = &mut self.module_llm { return module.receive(cycle).into_iter().collect(); }
@@ -627,6 +638,10 @@ impl BoardModel for Cores3 {
         if let Some(keyboard) = &self.cardkb {
             v.push((0, cores3_cardkb::ADDRESS, Box::new(cores3_cardkb::Port(keyboard.clone()))));
         }
+        if let Some(unit) = &self.instrument {
+            let address = unit.borrow().kind.address();
+            for bus in 0..2 { v.push((bus, address, Box::new(cores3_instruments::Port(unit.clone())))); }
+        }
         if let Some(unit) = &self.mini_scales {
             for bus in 0..2 { v.push((bus, MiniScales::ADDRESS, Box::new(MiniScalesPort(unit.clone())))); }
         }
@@ -685,6 +700,7 @@ impl BoardModel for Cores3 {
             .chain(self.module_llm.as_ref().and_then(|module| module.deadline()))
             .chain(self.modbus.as_ref().and_then(|peer| peer.deadline()))
             .chain(self.rui3.as_ref().and_then(|peer| peer.deadline()))
+            .chain(self.rs232.as_deref().and_then(Rs232::deadline))
             .chain(self.mbus_radio.as_ref().and_then(|radio| radio.deadline(self.cycle)))
             .chain(self.usb_module.as_ref().and_then(|module| module.chip.deadline()))
             .chain(self.port_b_unit.as_ref().and_then(PortBUnit::deadline))
@@ -695,6 +711,7 @@ impl BoardModel for Cores3 {
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = self.cycle.max(cycle);
+        if let Some(unit) = &self.instrument { unit.borrow_mut().advance(self.cycle); }
         if let Some(radio) = &mut self.mbus_radio { radio.advance(self.cycle); }
         if let Some(module) = &mut self.usb_module { module.chip.advance(self.cycle); }
         if let Some(unit) = &mut self.port_b_unit { unit.advance(self.cycle); }
@@ -734,6 +751,8 @@ impl BoardModel for Cores3 {
         matches!(verb, "pwrkey" | "battery" | "imu" | "als")
             || (self.stackchan.is_none() && self.rui3.is_none() && verb == "module-llm")
             || (self.rui3.is_some() && matches!(verb, "rui3-payload" | "unit-example-state"))
+            || (self.instrument.is_some() && matches!(verb, "instrument-sample" | "unit-example-state"))
+            || (self.rs232.is_some() && matches!(verb, "rs232-line" | "unit-example-state"))
             || (self.pwm_unit.is_some() && verb == "unit-example-state")
             || (self.thermal.is_some() && matches!(verb, "unit-example-state" | "thermal-scene"))
             || (self.nfc.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
@@ -817,6 +836,9 @@ impl BoardModel for Cores3 {
             ("usb-module-input", args) => self.usb_module.as_mut().is_some_and(|module| module.input(args)),
             ("thermal-scene", [scene]) => self.thermal.as_ref().is_some_and(|sensor| sensor.borrow_mut().set_scene(scene)),
             ("dof-sample", [sample]) => self.dof.as_mut().is_some_and(|unit| unit.set_sample(sample)),
+            ("instrument-sample", [sample]) => self.instrument.as_ref()
+                .is_some_and(|unit| unit.borrow_mut().sample(sample)),
+            ("rs232-line", [line]) => self.rs232.as_mut().is_some_and(|peer| peer.queue(cycle, line)),
             ("rui3-payload", [payload]) => self.rui3.as_mut().is_some_and(|peer| peer.present(cycle, payload)),
             ("rtu-peer", [action]) => self.modbus.as_mut().is_some_and(|peer| match *action {
                 "attach" | "detach" => { peer.attach(*action == "attach"); true }
@@ -921,6 +943,11 @@ impl BoardModel for Cores3 {
         if let Some(env) = &self.env { nodes.push(("env", env.state())); }
         if let Some(peer) = &self.modbus { nodes.push(("modbus-rtu", peer.state())); }
         if let Some(peer) = &self.rui3 { nodes.push(("rui3-module", peer.state())); }
+        if let Some(unit) = &self.instrument {
+            let unit = unit.borrow();
+            nodes.push((unit.kind.name(), unit.state()));
+        }
+        if let Some(peer) = &self.rs232 { nodes.push(("rs232-module", peer.state())); }
         if let Some(unit) = &self.dof { nodes.push(("dof", unit.state())); }
         if let Some(module) = &self.usb_module { nodes.push((module.name(), module.state())); }
         if let Some(unit) = &self.pwm_unit { nodes.push((unit.kind.name(), unit.state())); }

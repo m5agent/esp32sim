@@ -460,3 +460,17 @@ number of transmitted and received bytes and the last 64 guest TX
 bytes. The fixtures model the digital UART data plane. Optical output,
 speech recognition, instrument synthesis and acoustics remain outside
 these profiles.
+
+### CoreS3 16340 Battery, PPS and RS232 fixtures
+
+The 16340 Battery module exposes the INA226 register interface at I²C
+address 0x45 with its 20 mΩ shunt. PPS exposes its digital setup and
+readback registers at 0x35. On either profile, `instrument-sample`
+with `sample:"a"` or `"b"` selects the virtual source or load scenario.
+Use `unit-example-state` with `module-16340` or `pps-module` to read
+the corresponding controller counts and digital outputs.
+
+On `m5stack-cores3+rs232-module`, `rs232-line` with 1–64 printable ASCII
+characters in `line` schedules that line plus CRLF on GPIO10 at 115200 baud.
+`unit-example-state` for `rs232-module` returns the delivered byte count.
+These fixtures cover the digital interfaces.
