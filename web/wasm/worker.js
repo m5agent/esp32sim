@@ -2,6 +2,8 @@ import { createJitHost } from './jit.mjs';
 import { createPacing } from './pacing.mjs';
 import { applyExperiments } from './experiments.mjs';
 import { serveReviewMqtt } from './review-mqtt.mjs';
+import { createTlsWorkerPeer } from './tls-worker-peer.mjs';
+import { serveHttpsFixture } from './https-app.mjs';
 import { makeModbusRequest, newModbusRegisters, readModbusStream, respondToModbus } from './review-modbus-tcp.mjs';
 let pacing = createPacing();
 // Optional host-stage diagnostics. Run entry is not controller consumption;
@@ -41,6 +43,10 @@ function reviewEndpoint(mode, address) {
       || first === 192 && second === 168)) return null;
   return {address,port:8000};
 }
+const lanEndpoint = {
+  address: [192,0,2,52], port: 443, name: 'wttr.in',
+  path: '/?format=%22%C,%20%t%22', contentType: 'text/plain', body: enc.encode('M5 weather fixture: Clear +19 C'),
+};
 const emptyBytes = new Uint8Array();
 let reviewTcp = null;
 function reviewEvent(kind,id,arg=0,bytes=emptyBytes) {
@@ -89,11 +95,44 @@ function drainReviewTcp() {
         reviewTcp.denied++;
         reviewEvent(2,id,3);
       }else{
-        flows.set(id,{pending:emptyBytes,connected:false,subscribed:false});
+        const flow = {pending:emptyBytes,connected:false,subscribed:false,replied:false};
+        const tls = reviewTcp.tlsPeer;
+        if (tls && !tls.open(id, {
+          ciphertext(data) {
+            if (reviewEvent(3,id,0,data) !== data.length) throw new Error('TLS fixture response is full');
+          },
+          plaintext(data) {
+            const response = serveHttpsFixture(flow,data,endpoint);
+            if (!response) return;
+            for (const chunk of response) {
+              if (!tls.reply(id,chunk)) throw new Error('TLS fixture response queue is full');
+            }
+            if (!tls.finish(id)) throw new Error('TLS fixture close queue is full');
+            reviewTcp.exchanges++;
+          },
+          handshake() { reviewTcp.handshakes++; },
+          closed() { flows.delete(id); reviewEvent(4,id); },
+          failed() { flows.delete(id); reviewTcp.denied++; reviewEvent(5,id); },
+        })) {
+          reviewTcp.denied++;
+          reviewEvent(2,id,3);
+          continue;
+        }
+        flows.set(id,flow);
         reviewTcp.connects++;
         reviewEvent(1,id,4096);
       }
     }else if(op===2&&flows.has(id)){
+      if (reviewTcp.tlsPeer) {
+        if (reviewTcp.tlsPeer.receive(id,bytes)) reviewEvent(6,id,size);
+        else {
+          reviewTcp.tlsPeer.close(id);
+          flows.delete(id);
+          reviewTcp.denied++;
+          reviewEvent(5,id);
+        }
+        continue;
+      }
       if (reviewTcp.mode === 'label-plus') {
         try {
           const response = respondReviewHttp(flows.get(id), bytes, reviewTcp.httpData);
@@ -168,6 +207,7 @@ function drainReviewTcp() {
     }else if(op===3&&flows.has(id)){
       reviewEvent(4,id);
     }else if(op===4){
+      reviewTcp.tlsPeer?.close(id);
       flows.delete(id);
     }else if(op===5||op===6){
       reviewTcp.denied++;
@@ -420,6 +460,24 @@ onmessage = async (ev) => {
       if (withBytes(enc.encode(m.spec), (p, n) => wasm.esp32sim_wifi(emu, p, n)) !== 0) setupError ||= 'invalid WiFi configuration (see console)';
       // the Network panel: the station's frames as type-5 messages (a module without the export has none)
       else if (m.netmon && wasm.esp32sim_netmon) wasm.esp32sim_netmon(emu);
+    }
+    else if (m.op === 'review-tls') {
+      let ok = false;
+      if (m.wasm instanceof ArrayBuffer && !reviewTcp && wasm.esp32sim_nat_relay
+          && wasm.esp32sim_nat_relay(emu,3) === 0) {
+        try {
+          await import('../../../runtime/workbench-tls/wasm_exec.js');
+          const tlsPeer = await createTlsWorkerPeer(m.wasm,globalThis.Go,lanEndpoint.name);
+          reviewTcp = {
+            mode:'lan-module', endpoint:lanEndpoint, tlsPeer, flows:new Map(),
+            connects:0, exchanges:0, denied:0, handshakes:0, subscriptions:0, last:null,
+          };
+          ok = true;
+        } catch (error) {
+          setupError ||= String(error);
+        }
+      }
+      postMessage({text:JSON.stringify({t:'review-tls-ready',ok})});
     }
     else if (m.op === 'review-tcp') {
       const mode=m.mode||'tcp-client';
