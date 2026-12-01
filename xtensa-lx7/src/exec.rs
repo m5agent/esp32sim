@@ -282,6 +282,7 @@ fn step_outcome_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
             + u32::from(taken && transfers(i.op) && straddles(bus, cpu.pc));
     }
     cpu.insn_count += 1;
+    if r.is_err() { cpu.trapping_insns += 1; }
     cpu.advance_ccount(cpu.approximate_cpi);
     let kind = match r { Ok(()) => StepKind::Retired, Err(trap) => StepKind::TrapDuring(trap) };
     StepOutcome { pc, next_pc: cpu.pc, bytes: Some(bytes), length: i.len, kind, control }

@@ -1,4 +1,4 @@
-//! ByteSwitch, Step16 and NCIR2 register paths on CoreS3 Port A (SDA2, SCL1).
+//! Switch, temperature and motor Unit registers on CoreS3 Port A (SDA2, SCL1).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,6 +11,8 @@ pub(super) enum Kind {
     ByteSwitch,
     Step16,
     Ncir2,
+    BldcDriver,
+    Hbridge,
 }
 
 impl Kind {
@@ -19,6 +21,8 @@ impl Kind {
             Self::ByteSwitch => 0x46,
             Self::Step16 => 0x48,
             Self::Ncir2 => 0x5a,
+            Self::BldcDriver => 0x65,
+            Self::Hbridge => 0x20,
         }
     }
 
@@ -27,6 +31,8 @@ impl Kind {
             Self::ByteSwitch => "byteswitch",
             Self::Step16 => "step16",
             Self::Ncir2 => "ncir2",
+            Self::BldcDriver => "bldc-driver",
+            Self::Hbridge => "hbridge",
         }
     }
 
@@ -35,6 +41,8 @@ impl Kind {
             Self::ByteSwitch => matches!(register, 0x10..=0x58 | 0x70..=0xaf | 0xf1),
             Self::Step16 => matches!(register, 0x10 | 0x20 | 0x30 | 0x40 | 0x41 | 0x50..=0x52),
             Self::Ncir2 => false, // The official example reads object temperature and thresholds.
+            Self::BldcDriver => matches!(register, 0x00 | 0x10..=0x11 | 0xd0..=0xd3),
+            Self::Hbridge => matches!(register, 0x00..=0x05),
         }
     }
 }
@@ -69,6 +77,7 @@ impl PortAUnit {
                 regs[0x20..0x22].copy_from_slice(&1000i16.to_le_bytes());
                 regs[0x22..0x24].copy_from_slice(&4500i16.to_le_bytes());
             }
+            Kind::BldcDriver | Kind::Hbridge => {}
         }
         Self { kind, regs, reads: 0, writes: 0 }
     }
@@ -97,16 +106,20 @@ impl PortAUnit {
 
     pub fn state(&self) -> Json {
         let signed_register = |start| i16::from_le_bytes([self.regs[start], self.regs[start + 1]]);
-        let input: i64 = match self.kind {
-            Kind::Ncir2 => signed_register(0).into(),
-            _ => self.regs[0].into(),
+        let unsigned_register = |start| u16::from_le_bytes([self.regs[start], self.regs[start + 1]]);
+        let input = match self.kind {
+            Kind::Ncir2 => Some(i64::from(signed_register(0))),
+            Kind::BldcDriver | Kind::Hbridge => None,
+            _ => Some(i64::from(self.regs[0])),
         };
         let mut state = vec![
             ("i2c-address", Json::Int(self.kind.address().into())),
-            ("input-value", Json::Int(input)),
             ("read-bytes", Json::counter(self.reads)),
             ("written-bytes", Json::counter(self.writes)),
         ];
+        if let Some(value) = input {
+            state.push(("input-value", Json::Int(value)));
+        }
         match self.kind {
             Kind::ByteSwitch => {
                 let rgb = |start| Json::register_bytes(self.regs[start..start + 3].iter().copied());
@@ -128,6 +141,20 @@ impl PortAUnit {
             Kind::Ncir2 => state.extend([
                 ("low-alarm-centi-c", Json::Int(signed_register(0x20).into())),
                 ("high-alarm-centi-c", Json::Int(signed_register(0x22).into())),
+            ]),
+            Kind::BldcDriver => {
+                let rpm = i32::from_le_bytes([self.regs[0xd0], self.regs[0xd1], self.regs[0xd2], self.regs[0xd3]]);
+                state.extend([
+                    ("loop-mode", Json::Int(self.regs[0].into())),
+                    ("open-loop-pwm", Json::Int(signed_register(0x10).into())),
+                    ("target-rpm", Json::Int(rpm.into())),
+                ]);
+            }
+            Kind::Hbridge => state.extend([
+                ("direction", Json::Int(self.regs[0].into())),
+                ("pwm8-duty", Json::Int(self.regs[1].into())),
+                ("pwm16-duty", Json::Int(unsigned_register(0x02).into())),
+                ("pwm-hz", Json::Int(unsigned_register(0x04).into())),
             ]),
         }
         Json::Obj(state.into_iter().map(|(k, v)| (k.into(), v)).collect())

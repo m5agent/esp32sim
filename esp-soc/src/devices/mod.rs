@@ -24,6 +24,8 @@ pub mod ed2208;
 pub mod et047tc1;
 pub mod ft5x06;
 pub mod gt911;
+pub mod i2c_wiring;
+pub mod hx711;
 pub mod imu_motion;
 pub mod ina226;
 pub mod ina3221;
@@ -47,6 +49,7 @@ pub mod spi_bitbang;
 pub mod ssd1677;
 pub mod st25r3916;
 pub mod sx1262;
+pub mod sx1276;
 pub mod tca8418;
 pub mod ws2812;
 

@@ -69,8 +69,9 @@ with tracking issues where available that list items and what "done" means:
 12. **ESP32-P4 (RISC-V, dual HP core)** — in progress ([#215](https://github.com/mikroverk/esp32sim/issues/215)):
    F, CLIC, L2MEM/PSRAM, SDMMC, USB-OTG and Wi-Fi from an
    emulated C6 over ESP-Hosted (`--coproc`) are there, rev ≥ 3 runs the Waveshare
-   Touch-LCD-3.5 board (`waveshare-p4-lcd35`); Xesppie, MIPI-DSI and DMA2D/PPA for the MIPI
-   display boards are not.
+   Touch-LCD-3.5 board (`waveshare-p4-lcd35`). Rev 0/1 has a legacy Xesppie subset for
+   vector memory operations, rendering, and context transfers. The remaining PIE instructions,
+   MIPI-DSI and DMA2D/PPA coverage are open.
 13. **One model per IP block** — chips were added by copying their nearest sibling, and the
    copies drift. Done: the AES DMA of the C3 and C6 through the shared GDMA walker, one GDMA
    adapter for the C3/C6 layouts, the reboot survivors of the classic ESP32 and S3 brought in

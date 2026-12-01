@@ -1,4 +1,4 @@
-//! Native two-process packet medium for the SX1262 and CC1101 board models.
+//! Native two-process packet medium for the SX1262, SX1276 and CC1101 board models.
 //! Both guests start at zero after rendezvous. At each 1 ms boundary they exchange
 //! completed transmissions before granting each other the next slice. A frame's
 //! fixed 2 ms delivery delay gives the receiver time to schedule its exact guest
@@ -17,6 +17,7 @@ const FINISH: u64 = u64::MAX;
 
 pub const SX1262: u8 = 1;
 pub const CC1101: u8 = 2;
+pub const SX1276: u8 = 3;
 
 pub struct Frame {
     due: u64,

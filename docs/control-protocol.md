@@ -16,6 +16,7 @@ boundary.
 | Operation | Arguments | Result |
 | --- | --- | --- |
 | `checkpoint` | empty | `cycle`, `clock_hz`, `instructions`, `interrupts`, `exceptions`. Divide cycle by clock_hz for guest seconds. These are execution counters, not wall-clock pacing estimates. |
+| `guest-progress` | empty | Schema 1 CPU retirement and reset sample (below). |
 | `state-snapshot` | empty | JSON object keyed by absolute device paths. |
 | `state-get` | `PATH [PROPERTY]` | The node or one of its properties, with the same shape and names as the snapshot. |
 | `state-set` | `/soc/gpio/PIN input_drive true\|false\|null` | Drive a modeled GPIO input or release the host drive. The resolved input is readable under `level`. |
@@ -30,6 +31,20 @@ boundary.
 | `state-set` | `/board/imu PROPERTY VALUE`, `/board/magnetometer PROPERTY VALUE` | Set a supported scalar sensor input. Other axes retain their current sample. The corresponding guest data registers apply the chip's normal range and encoding. |
 | `state-set` | `/board/pmic PROPERTY VALUE`, `/board/ioe1 PROPERTY VALUE`, `/board/ip5306 PROPERTY VALUE` | Set a supported board input. The PMIC and expander read paths use these values for voltage, ADC, charging or pin status. |
 | `state-set` | `/board/sht40 temperature-c\|humidity-pct VALUE` | Set one PaperColor environmental input, leaving the other at its current value. |
+
+The read-only `guest-progress` operation samples cumulative CPU retirement
+without flushing deferred peripheral ticks. It returns `schema_version: 1`,
+`source: "runtime"`, `kind: "retired_instructions"`, and `value` (the sum
+of `cores[].retired`, indexed by zero-based `cores[].id`). Only retired CPU
+instructions contribute. Idle skipping, trapping instructions, trap entry and
+host function hooks do not contribute. The `waiti` or `wfi` instruction
+itself retires once. The counts survive core and chip reset.
+
+`virtual_time_ns` is the scheduler time in nanoseconds. It can advance
+while all CPU cores are idle. `reset_count` counts completed chip reboots
+after launch and `last_reset_reason` holds the SoC's numeric cause from the
+last reboot, or null initially. CPU execution alone does not establish
+application readiness.
 
 Paths describe device roles, with `/soc` for controller state and
 `/board` for board-wired devices. Model-specific detail can use a child
@@ -386,3 +401,233 @@ The input commands reject unsupported profiles.
 `unit-example-state` reports observed key/LED, ADC conversion, or flash
 duration state according to the selected Unit. LED colors and timed
 GPIO states represent inputs and outputs of the digital model.
+
+### CoreS3 monochrome display Units
+
+`m5stack-cores3+glass`, `+glass2`, `+mini-oled`, and `+oled` attach a
+single display on Port A (SDA2 and SCL1). The original GLASS uses address
+`0x3d` and the distinct STM32 picture-buffer, blit and show commands.
+GLASS2 and MiniOLED use SSD1306-compatible page/window addressing at
+`0x3c`; OLED uses SH1107 at `0x3c`. The simulated read phase supports the
+one-byte presence check in the bundled M5GFX driver.
+
+Query `unit-example-state` with the Unit name to read the dimensions,
+I²C counters, and controller frame. Each byte of `frame` stores eight
+consecutive pixels in a row with the leftmost pixel in bit 0.
+
+### CoreS3 Watering, Grove2Grove and Catch Units
+
+The Watering and Grove2Grove profiles use the existing `port-b-adc`
+request for a raw reading on GPIO8. Their `unit-example-state` replies
+report the last ADC conversion and the guest-driven GPIO9 output. Use
+`watering-unit` or `grove2grove-unit` for the state name.
+
+The `catch-unit` profile reports the LEDC waveform routed to GPIO9 using
+the same frequency and pulse-width fields as the Servo Units. These
+fixtures observe data through ADC, GPIO and LEDC. They carry no pump,
+current draw or clamp mechanics model.
+
+### CoreS3 Thermal Unit
+
+`m5stack-cores3+thermal-unit` exposes an MLX90640 at I²C address `0x33`
+on Port A. The guest reads synthetic EEPROM calibration and alternating
+RAM subpages through the bus. Register `0x800d` sets the refresh rate and
+the guest clears the ready bit of `0x8000` after each subpage.
+
+`{"t":"thermal-scene","scene":"left"}` or `"right"` selects a generated
+heat pattern at the next pair boundary. `unit-example-state` with
+`unit:"thermal-unit"` reports the active scene, subpage count, refresh
+register and RAM/EEPROM transfer counts. The fixture supplies raw words
+for the guest's existing temperature algorithm.
+
+### CoreS3 built-in sensor examples
+
+`cores3-sensor-sample` selects sample `a` or `b` for `sensor:"imu"` or
+`sensor:"als"` on CoreS3. The existing BMI270 and LTR553 bus models
+provide register values to the firmware. These controller inputs
+exercise the example displays without a physical sensor.
+
+### CoreS3 NFC Unit
+
+The `m5stack-cores3+nfc-unit` fixture attaches the ST25R3916 to Port A
+address `0x50` and starts with the virtual tag absent. Use
+`unit-example-value` with `unit:"nfc-unit"` and value `"1"` or `"0"` to
+present or remove the same synthetic Classic tag for the session. Repeating the same state
+keeps the current modeled tag memory. `unit-example-state` with
+`unit:"nfc-unit"` reports tag presence and the number of guest selections.
+
+### CoreS3 UART Unit examples
+
+The profiles `m5stack-cores3+laser-tx`, `m5stack-cores3+midi-unit`,
+`m5stack-cores3+synth-unit`, and `m5stack-cores3+asr-unit` expose separate
+session fixtures. The first three observe guest UART1 bytes on the
+configured output pin and baud. MIDI uses GPIO17 at 31,250 baud. Synth
+uses GPIO2 at 31,250 baud. Laser TX uses GPIO2 at 9,600 baud.
+
+Only the ASR profile accepts a `uart-example-sample` message with a sample
+field of `hello` or `up`. The fixture emits the documented five-byte ASR
+frame on GPIO1 at 115,200 baud. The guest's configured UART receives
+those bytes through its normal RX FIFO. An in-flight frame rejects a
+second sample.
+
+Query `unit-example-state` with the matching fixture name to read the
+number of transmitted and received bytes and the last 64 guest TX
+bytes. The fixtures model the digital UART data plane. Optical output,
+speech recognition, instrument synthesis and acoustics remain outside
+these profiles.
+
+### CoreS3 Finger Unit
+
+`m5stack-cores3+finger-unit` attaches the FPC1020A fixture to Port C.
+It handles the version, user count, add mode, enrollment, match and clear
+commands through UART1 (TX GPIO17, RX GPIO18, 19200 baud). `finger-input`
+accepts `sample-a`, `sample-b` and `release`. The samples are synthetic.
+`unit-example-state` with `unit:"finger-unit"` reports command, enrolled
+user, match and miss counts. Enrollment is discarded with the session.
+
+### CoreS3 16340 Battery, PPS and RS232 fixtures
+
+The 16340 Battery module exposes the INA226 register interface at I²C
+address 0x45 with its 20 mΩ shunt. PPS exposes its digital setup and
+readback registers at 0x35. On either profile, `instrument-sample`
+with `sample:"a"` or `"b"` selects the virtual source or load scenario.
+Use `unit-example-state` with `module-16340` or `pps-module` to read
+the corresponding controller counts and digital outputs.
+
+On `m5stack-cores3+rs232-module`, `rs232-line` with 1–64 printable ASCII
+characters in `line` schedules that line plus CRLF on GPIO10 at 115200 baud.
+`unit-example-state` for `rs232-module` returns the delivered byte count.
+These fixtures cover the digital interfaces.
+
+### CoreS3 SIMCom NB-IoT documentation fixtures
+
+`m5stack-cores3+sim7020` and `m5stack-cores3+sim7028` attach the
+selected digital modem on RX18/TX17 at 115200 baud. The original examples
+issue AT commands through UART1 for the Unit or UART2 for the Module. The
+model resolves the documented HTTP and MQTT destinations to local test
+addresses and serves `POST /post` and MQTT 3.1.1 QoS 0 on `testtopic/a` in
+memory. It refuses other destinations. The model has no host network transport.
+
+Send `nbiot-mqtt-message` with a 1–64-character printable ASCII `message` after the original
+guest subscribes. The next receive polls deliver the MQTT publication over
+the same AT socket. `unit-example-state` with `unit:"sim7020"` or
+`unit:"sim7028"` reports the current session's UART, HTTP and MQTT counters.
+
+### CoreS3 BLDC Driver and HBridge Units
+
+`m5stack-cores3+bldc-driver` and `m5stack-cores3+hbridge` each attach one
+Unit to Port A (SDA2 and SCL1). The BLDC Driver uses `0x65`; its example
+writes the loop mode, signed 16-bit open-loop PWM and signed 32-bit target
+RPM. The HBridge uses `0x20`; its example writes PWM frequency, 8-bit duty
+and direction. Multi-byte registers use little-endian order.
+
+`unit-example-state` with `unit:"bldc-driver"` or `unit:"hbridge"`
+reports the guest's last register values and bus byte counts. The values
+are digital commands to the modeled Unit.
+
+### CoreS3 M-Bus drive modules
+
+`m5stack-cores3+dc-motor-module` exposes the DC Motor module's signed
+command and encoder registers at address 0x56 on CoreS3 M-Bus I²C1. The
+fixture `{"t":"drive-module-sample","step":-125}` sets the signed encoder
+increment per complete channel 1 command. It does not derive mechanical
+speed from PWM.
+
+`m5stack-cores3+fan-module` exposes the Fan module control and tachometer
+registers on the same bus at 0x18. The fixture
+`{"t":"drive-module-sample","rpm":2340,"frequency":78}` provides the two
+independent 16-bit feedback readings. They read zero while the guest has
+disabled the fan. `unit-example-state` reports the actual register reads and
+writes, output settings and fixture feedback.
+
+### CoreS3 PDM Unit
+
+`m5stack-cores3+pdm-unit` selects the PDM microphone on I²S0. The Unit
+uses GPIO1 for clock and GPIO2 for data on Port A. Browser PCM16 WAV
+input (binary type 6) queues samples for that receiver. The guest has
+to configure the PDM-to-PCM path and GDMA before samples enter its
+recording buffer. The speaker remains on the board's I²S1 path. The
+fixture supplies digital samples at the decimator output.
+
+### CoreS3 ECG Module
+
+The `m5stack-cores3+ecg-module` profile attaches a UART1 fixture at 115,200 baud. The guest's TX is GPIO1 and its RX is GPIO7. Send `{"t":"uart-example-sample","sample":"sample-a"}` or `sample-b` to deliver eight synthetic frames in the format consumed by the official ECG driver. Each frame includes a 16-bit sample and a configured rate of 72 or 105. The command is rejected for an unconnected fixture or while a burst is pending. The `ecg-module` state reports UART traffic. These synthetic samples exercise the protocol and guest display.
+
+### CoreS3 LoRa868 SX1276 Module
+
+`m5stack-cores3+lora868-sx1276` attaches the LoRa-mode SX1276 SPI and
+DIO0 fixture. M-Bus uses GPIO36 SCK, GPIO37 MOSI, GPIO35 MISO, GPIO0
+NSS, GPIO5 reset and GPIO10 DIO0. `cap-radio-frame` accepts protocol
+kind `03` with a matching modem configuration only while receive is
+armed. The fixture fills the actual FIFO, raises DIO0 and clears the
+IRQ through register writes. This is a virtual packet link.
+
+### CoreS3 LCD Unit
+
+Use the `m5stack-cores3+lcd-unit` board profile to attach the 135×240 color LCD Unit on Port A at I²C address `0x3e` (SDA GPIO2, SCL GPIO1). The model receives the identification, buffer, window, and drawing commands emitted by M5GFX. It supports RGB and alpha pixel streams and run-length encoded pixels. Set `unit` to `lcd-unit` in `unit-example-state` to read byte counts and the portrait-order hexadecimal `frame-rgb565le` snapshot.
+
+The controller model uses the published firmware protocol. Its drawing path does not model the firmware updater, flash-backed address changes, or physical brightness. [M5Stack LCD Unit firmware](https://github.com/m5stack/M5Unit-LCD-Internal-FW/blob/8c123afa3e9cc7dec0cc1d56c3ce469ba750a9d7/src/command_processor.cpp)
+
+### CoreS3 RF433T Unit
+
+The `m5stack-cores3+rf433t-unit` profile attaches a protocol observer to Port B GPIO9. It decodes the sync, header, length, payload and tail from the ESP32-S3 RMT transfer used by the stock UIFlow2 RF433T driver. Read `unit-example-state` with `unit:"rf433t-unit"` to inspect the number of accepted frames and the last payload. This fixture observes the controller output in the current session.
+
+### CoreS3 MQTT and MQTTPoE Units
+
+`m5stack-cores3+mqtt-unit` and `m5stack-cores3+mqttpoe-unit` serve the
+original examples' AT protocol over UART1 at 9600 baud, RX18 and TX17.
+Each Unit accepts the documented MQTT server and the `SubTopic` subscription
+in its own session. The fixture has no host network connection.
+
+`mqtt-unit-message` publishes a 1–64-character printable ASCII `message`
+without double quotes after the guest subscribes. The Unit serializes each
+publication as a `+MQRECV` line. `unit-example-state` returns the command,
+delivered byte and publication counters for `mqtt-unit` or `mqttpoe-unit`.
+
+### CoreS3 Weight Unit
+
+`m5stack-cores3+weight-unit` attaches an HX711 to Port B with GPIO9 clock
+and GPIO8 data. The guest clocks the signed 24-bit sample most-significant
+bit first. Data goes high after the transfer and returns low at the next
+conversion deadline.
+
+`{"t":"weight-unit-sample","raw":250}` supplies a signed 24-bit sample for
+the next transfer. A transfer retains a single word when the sample is
+updated mid-read. Other profiles and values outside the signed 24-bit
+range reject the command. `unit-example-state` with `unit:"weight-unit"`
+reports the setpoint, last transferred word, conversion count and data
+level. The signed sample represents ADC counts.
+
+### CoreS3 Zigbee send examples
+
+`m5stack-cores3+zigbee-unit` uses UART1 and `m5stack-cores3+zigbee-module`
+uses UART2. Both original examples use RX18, TX17 and 38,400 baud.
+Each session has a DRF1609H command endpoint that responds to checksummed
+identification, parameter read/write and restart requests. After the guest
+has configured and restarted its adapter, the endpoint records writes to
+the documented local peer at `0x0066` and broadcast address `0xffff`.
+`unit-example-state` with the corresponding Unit or Module name reports
+actual sent payloads and counters. The fixture covers the adapter's UART
+exchange and local transmit observation.
+
+
+### CoreS3 UHF-RFID Unit
+
+The `m5stack-cores3+uhf-rfid-unit` profile attaches a JRD4035 fixture
+on UART2 (TX GPIO17, RX GPIO18, 115200 baud). The fixture implements
+single inventory, the 96-bit Select mask and Reserved-bank read/write
+through the serialized JRD4035 frames. It holds one synthetic tag
+and discards that tag's memory when the session ends.
+
+`unit-example-state` with `unit:"uhf-rfid-unit"` reports inventory,
+read and write counts, Select bank, last error, and the eight
+Reserved-bank bytes. The fixture covers the reader's digital commands.
+
+### Restricted LabelPlus HTTP peer
+
+The browser worker admits one private IPv4 address from the verified example
+source on port 8000 using the `label-plus` restricted TCP mode. It parses `GET /data` from the guest
+socket and returns a bounded JSON response before closing the connection.
+`review-http-data` sets the next `data` string to 1–32 ASCII letters, digits,
+spaces or hyphens. The worker exposes its completed request count and last
+reply using `review-tcp-state`. The route stays inside the virtual network.

@@ -94,3 +94,56 @@ fn modeled_self_modifying_code_invalidates_through_the_dram_alias() {
     assert_eq!(machine.cores[0].get_ar(2), 6, "the second ADDI must use the rewritten immediate");
     assert_eq!(machine.cores[0].insn_count, 4);
 }
+
+#[test]
+fn guest_progress_counts_retirement_and_observes_chip_reset() {
+    use esp_soc::SocBus;
+
+    let mut machine = esp32s3::machine([0; 6]);
+    let pc = 0x4038_0000;
+    machine.bus.load_bytes(pc, &[0x06, 0xff, 0xff]).unwrap(); // j .
+    machine.cores[0].pc = pc;
+    let field = |sample: &esp_soc::json::Json, name| sample.get(name).unwrap().as_i64();
+    let initial = machine.guest_progress();
+    assert_eq!(field(&initial, "value"), Some(0));
+    assert_eq!(field(&initial, "last_reset_reason"), None);
+
+    assert!(matches!(machine.run(64), esp_soc::Stop::MaxInsns));
+    let executed = machine.guest_progress();
+    assert_eq!(field(&executed, "value"), Some(64));
+    assert_eq!(executed.get("cores").unwrap().encode(),
+               r#"[{"id":0,"retired":64},{"id":1,"retired":0}]"#);
+
+    machine.cores[0].waiting = true;
+    assert!(matches!(machine.run(128), esp_soc::Stop::MaxInsns));
+    let idle = machine.guest_progress();
+    assert_eq!(field(&idle, "value"), Some(64));
+    assert!(field(&idle, "virtual_time_ns") > field(&executed, "virtual_time_ns"));
+    assert_eq!(idle.encode(), machine.guest_progress().encode());
+
+    machine.bus.request_reset(esp_periph::RST_SW_SYS);
+    assert!(matches!(machine.run(64), esp_soc::Stop::SwReset));
+    assert_eq!(machine.reboot(), esp_periph::RST_SW_SYS);
+    let after = machine.guest_progress();
+    assert_eq!(field(&after, "reset_count"), Some(1));
+    assert_eq!(field(&after, "last_reset_reason"), Some(i64::from(esp_periph::RST_SW_SYS)));
+    assert_eq!(after.get("cores"), executed.get("cores"));
+    assert!(field(&after, "virtual_time_ns") >= field(&idle, "virtual_time_ns"));
+}
+
+#[test]
+fn guest_progress_excludes_machine_stub_returns() {
+    let mut machine = esp32s3::machine([0; 6]);
+    let pc = 0x4038_0000;
+    machine.cores[0].pc = pc;
+    machine.cores[0].ps = 0;
+    machine.cores[0].set_ar(0, pc + 4);
+    machine.stubs.insert(pc, 7);
+    machine.quantum = 1;
+
+    let before = machine.guest_progress();
+    assert!(matches!(machine.run(1), esp_soc::Stop::MaxInsns));
+    assert_eq!(machine.cores[0].insn_count, 1);
+    assert_eq!(machine.cores[0].pc, pc + 4);
+    assert_eq!(machine.guest_progress().get("cores"), before.get("cores"));
+}

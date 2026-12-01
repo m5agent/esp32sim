@@ -216,6 +216,16 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
         m.console.mask = 2;
         prepare(&mut m);
         MachineKind::S31(Box::new(m))
+    } else if matches!(board.as_str(), "c61" | "esp32c61" | "m5stack-corematrix") {
+        if !matches!(flash_mb, 2 | 4 | 8 | 16) || !matches!(psram_mb, 0 | 2 | 8) {
+            log("[emu] C61 supports 2/4/8/16 MiB Flash and 0/2/8 MiB PSRAM");
+            return std::ptr::null_mut();
+        }
+        let make = if board == "m5stack-corematrix" { esp32c61::corematrix } else { esp32c61::machine };
+        let mut m = make([2, 0, 0, 0, 0, 0x61], flash_bytes, psram_bytes);
+        m.console.mask = 1;
+        prepare(&mut m);
+        MachineKind::C61(Box::new(m))
     } else if let Some(b) = c6_board {
         let mac = [0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc];
         let mut m = esp32c6::machine(mac, flash_bytes);

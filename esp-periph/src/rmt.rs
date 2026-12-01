@@ -43,6 +43,11 @@ pub struct RmtTxCh {
     pub tx_completions: u64,
     pub tx_errors: u64,
 }
+struct RawTxCapture {
+    max_symbols: usize,
+    channels: [Vec<u32>; 4],
+}
+
 pub struct Rmt {
     pub ch: [RmtTxCh; 4],
     pub mem: [u32; RMT_MEM_WORDS * 8],
@@ -54,11 +59,27 @@ pub struct Rmt {
     /// S3 TX3 DMA symbols staged at MMIO boundaries; allocated on first use. It takes the
     /// slot of the former `i64` clock ratio (now a `u8` after `running`), so `Rmt` keeps its layout.
     dma_fifo: Option<Box<DmaQueue>>,
+    raw_tx_capture: Option<Box<RawTxCapture>>,
     running: u8,
     cpu_per_apb: u8,
 }
 impl Rmt {
-    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
+    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, raw_tx_capture: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
+    /// Capture actual consumed symbols for a board that needs pulse durations.
+    /// Zero disables capture. Long frames are rejected in full by the reader.
+    pub fn set_raw_tx_capture(&mut self, max_symbols: usize) {
+        if self.raw_tx_capture.as_ref().map_or(0, |trace| trace.max_symbols) != max_symbols {
+            self.raw_tx_capture = (max_symbols != 0).then(|| Box::new(RawTxCapture {
+                max_symbols: max_symbols.min(MAX_FRAME_BITS), channels: Default::default(),
+            }));
+        }
+    }
+
+    pub fn raw_tx_symbols(&self, channel: usize, consumed: usize) -> Option<&[u32]> {
+        let symbols = self.raw_tx_capture.as_ref()?.channels.get(channel)?;
+        (symbols.len() == consumed).then_some(symbols)
+    }
+
     pub fn is_running(&self) -> bool { self.running != 0 }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     pub fn read(&self, off: u32) -> u32 {
@@ -84,6 +105,9 @@ impl Rmt {
                 if v & (1 << 2) != 0 { c.wr = 0; }                          // APB_MEM_RST
                 if v & (1 << 1) != 0 { c.rd = 0; c.mem_empty = false; c.end_pending = false; }      // MEM_RD_RST
                 if v & (1 << 0) != 0 { c.running = true; c.rd = 0; c.mem_empty = false; c.end_pending = false; c.since_thr = 0; c.acc_cycles = 0; c.bits.clear(); c.loop_count = 0; }   // TX_START
+                if v & 1 != 0 {
+                    if let Some(trace) = &mut self.raw_tx_capture { trace.channels[n].clear(); }
+                }
                 if v & (1 << 7) != 0 { c.running = false; }                 // TX_STOP
                 self.running = (self.running & !(1 << n)) | ((c.running as u8) << n);
             }
@@ -170,6 +194,10 @@ impl Rmt {
                 continue;
             }
             if c.bits.len() <= MAX_FRAME_BITS { c.bits.push(ws2812_bit!(d0, l0, d1, l1)); }
+            if let Some(trace) = &mut self.raw_tx_capture {
+                let symbols = &mut trace.channels[n];
+                if symbols.len() < trace.max_symbols { symbols.push(sym); }
+            }
             c.acc_cycles -= (d0 + d1) * cycles_per_tick;
             c.rd += 1;
             c.tx_symbols += 1;
@@ -281,6 +309,28 @@ mod tx_stop_tests {
             assert_eq!(r.done.pop().unwrap().0, ((n + 1) % 4) as usize);
         }
     }
+    #[test]
+    fn raw_capture_keeps_consumed_symbols_across_memory_refills() {
+        let mut rmt = Rmt::new(160_000_000);
+        let first = 1 | (2 << 16);
+        let last = 3 | (1 << 16);
+        rmt.set_raw_tx_capture(RMT_MEM_WORDS + 1);
+        rmt.mem[..RMT_MEM_WORDS].fill(first);
+        rmt.write(0x20, 1 | (1 << 4));
+        rmt.tick((RMT_MEM_WORDS as u64 * 6) - 1);
+        rmt.mem[0] = last;
+        rmt.mem[1] = 0;
+        rmt.tick(10);
+        let (_, bits) = rmt.done.pop().unwrap();
+        let symbols = rmt.raw_tx_symbols(0, bits.len()).unwrap();
+        assert_eq!(symbols.len(), RMT_MEM_WORDS + 1);
+        assert!(symbols[..RMT_MEM_WORDS].iter().all(|&symbol| symbol == first));
+        assert_eq!(symbols.last(), Some(&last));
+        assert!(rmt.raw_tx_symbols(0, bits.len() + 1).is_none());
+        rmt.set_raw_tx_capture(0);
+        assert!(rmt.raw_tx_symbols(0, bits.len()).is_none());
+    }
+
     /// The IDF 4.4 legacy driver stops a channel (TX_STOP = 1) and later starts it with a
     /// read-modify-write of CONF0: the stop must not come back and cancel the start.
     #[test]

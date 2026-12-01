@@ -1075,7 +1075,7 @@ Beyond that, the ROMs and IDF's own sources are what this page is checked agains
 
 | | |
 | --- | --- |
-| CPU | two RV32IMAFC cores (`Cpu::new_esp32p4`, `misa` 0x40001125): F with the lazy FPU traps, EXT_ILL, Zicntr, CLIC mode, `mhartid`; on rev ≥ 3 the specification's CLIC CSRs (`Cpu::new_esp32p4_rev3`); core 1 held in reset until HP_SYS_CLKRST releases it. The hardware loops (Xesploop) are modelled; Xesppie decodes as illegal |
+| CPU | two RV32IMAFC cores (`Cpu::new_esp32p4`, `misa` 0x40001125): F with the lazy FPU traps, EXT_ILL, Zicntr, CLIC mode, `mhartid`; on rev ≥ 3 the specification's CLIC CSRs (`Cpu::new_esp32p4_rev3`); core 1 held in reset until HP_SYS_CLKRST releases it. Hardware loops (Xesploop) are modelled. Rev 0/1 supports the Xesppie subset described below |
 | Memory | 128 KB mask ROM at 0x4FC00000 (reset vector), 768 KB L2MEM at 0x4FF00000 and its uncached alias at 0x8FF00000, 8 KB TCM at 0x30100000, LP ROM (empty) and 32 KB LP RAM; flash (0x40000000) and PSRAM (0x48000000) windows behind two 1024-entry MMUs of 64 KB pages, reached through SPI_MEM_C / SPI_MEM_S item registers, with their uncached aliases |
 | Interrupts | both interrupt matrices (128 sources, rev < 3) and both CLIC register blocks, delivered through the cores' CLIC mode |
 | Peripherals | UART0/1, USB-Serial/JTAG, systimer (16 MHz from XTAL), TIMG0/1, SHA, efuse (v1.0 or v3.1, block v0.3, security efuses zero), the flash controller (SPI0 cache side, SPI1 commands, a GigaDevice part answering RDID), the PSRAM controller with an AP Memory x16 PSRAM, the cache controller, HP_SYSTEM (cross-core interrupts, stall status), HP_SYS_CLKRST (divider update, PLL calibration done, core 1 clock and reset), LP_SYSTEM / LP_CLKRST / LP_TIMER (reset cause, software reset, core 1 boot address, RTC counter, the SDMMC reset), the analog I2C master (regi2c read-back), ASSIST_DEBUG's saved PC, the RNG (LP_SYSTEM's RNG_DATA, and LP_TRNG's that rev ≥ 3 builds read), GPIO with the P4's register layout, PCNT (four units on the GPIO matrix's inputs), MCPWM0/1 (clocked from HP_SYS_CLKRST; `--pwm PIN`), the SDMMC host with its IDMAC and an SD card in the board's socket (`--sd`), the high-speed USB-OTG core as a device with buffer DMA and a host on its port (`--usb-host`), an SDIO function on slot 1 with its interrupt on DAT1 (`--coproc`: an ESP32-C6 running ESP-Hosted's slave, "The co-processor"), and for `--board waveshare-p4-lcd35` ([boards.md](boards.md)): GPSPI2 (the shared model) with transmit DMA through the AXI-GDMA, I2C1 (its clock from HP_SYS_CLKRST), I2S1 transmitting through the AHB-GDMA at 44.1 kHz, LEDC (duty updates and gamma fades; `--pwm PIN`), and GPIO's pins 49–56 and its interrupt status words; everything else is register RAM, listed by `--log-periph` |
@@ -1087,6 +1087,17 @@ runs both: `web/wasm/fw/p4-hello.json` boots the rev < 3 hello_world (board `esp
 `web/wasm/fw/p4-c6-hosted.json` the rev ≥ 3 ESP-Hosted station with its C6 (board
 `esp32p4-rev3+c6`), both run by `tools/wasm-test.mjs`; the firmware dialog offers `esp32p4` and
 `esp32p4-rev3`.
+
+Rev 0/1 decodes the legacy Xesppie encodings of the vector load, store, broadcast and
+byte-splice operations used by the Tab5 Overpass Satellite Tracker image. The subset
+also covers vector zero, signed 32-bit add/subtract and right shift, widening signed
+16-bit multiply, bitwise AND/OR, and the lane interleaves that its render code uses.
+FreeRTOS can save and restore these tasks through the guest's Q, QACC, UA_STATE,
+XACC, SAR, SAR_BYTE, and FFT_BIT_WIDTH register transfers. Unimplemented encodings
+still trap. P4 rev 3 uses a different PIE encoding and keeps its prior coverage.
+See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
+for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
+for instruction semantics.
 
 ## Not there yet
 
@@ -1105,8 +1116,8 @@ runs both: `web/wasm/fw/p4-hello.json` boots the rev < 3 hello_world (board `esp
   (IDF v5.5.3 `mbedtls/port/crypto_shared_gdma`, `SOC_AXI_GDMA_SUPPORTED`), so SHA_BUSY
   (0x50091018) never clears and the caller spins on it. I2S1's clock dividers (HP_SYS_CLKRST)
   are not read: it streams at 44.1 kHz.
-- **The LP core, MIPI-DSI/CSI, DMA2D/PPA**, and Xesppie's save and restore, which FreeRTOS runs
-  only for a task that uses PIE.
+- **The LP core, MIPI-DSI/CSI, DMA2D/PPA**, and Xesppie instructions outside the supported subset
+  remain model gaps.
 - **The co-processor**: the SDIO link without timing by default and the slave
   without busy or read wait, CRC or suspend ("The co-processor"); faults are injected on the link
   rather than arising from a model of the bus. `--usb-host` does not run with `--coproc` yet.

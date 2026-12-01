@@ -242,6 +242,11 @@ impl<S: Soc> Machine<S> {
                         w.send_text(&format!(r#"{{"t":"cap-radio-frame","ok":{ok}}}"#));
                     }
                 }
+                "finger-input" => {
+                    let ok = self.bus.board_ref().accepts_command("finger-input")
+                        && field("action").is_some_and(|action| self.bus.board_command("finger-input", &[&action]));
+                    w.send_text(&format!(r#"{{"t":"finger-input","ok":{ok}}}"#));
+                }
                 "fingerprint2-input" if self.bus.board_ref().accepts_command("fingerprint2-input") => {
                     let ok = field("action").is_some_and(|action| self.bus.board_command("fingerprint2-input", &[&action]));
                     w.send_text(&format!(r#"{{"t":"fingerprint2-input","ok":{ok}}}"#));
@@ -285,17 +290,71 @@ impl<S: Soc> Machine<S> {
                     let ok = field("action").is_some_and(|action| self.bus.board_command("port-b-key", &[&action]));
                     w.send_text(&format!(r#"{{"t":"port-b-key","ok":{ok}}}"#));
                 }
+                "cores3-sensor-sample" => {
+                    let sensor = field("sensor");
+                    let sample = field("sample");
+                    let arguments: &[&str] = match (sensor.as_deref(), sample.as_deref()) {
+                        (Some("imu"), Some("a")) => &["0", "0", "1", "0", "0", "0"],
+                        (Some("imu"), Some("b")) => &["0.5", "-0.25", "0.75", "32", "-16", "8"],
+                        (Some("als"), Some("a")) => &["100", "10", "17"],
+                        (Some("als"), Some("b")) => &["1000", "300", "17"],
+                        _ => &[],
+                    };
+                    let ok = !arguments.is_empty() && self.bus.board_ref().name() == "m5stack-cores3"
+                        && self.bus.board_command(sensor.as_deref().unwrap_or_default(), arguments);
+                    w.send_text(&format!(r#"{{"t":"cores3-sensor-sample","ok":{ok}}}"#));
+                }
                 "port-b-adc" => {
                     let ok = self.bus.board_ref().accepts_command("port-b-adc")
                         && field("raw").and_then(|value| value.parse::<u16>().ok())
                             .is_some_and(|raw| self.bus.adc_set_raw(8, raw));
                     w.send_text(&format!(r#"{{"t":"port-b-adc","ok":{ok}}}"#));
                 }
+                "thermal-scene" => {
+                    let ok = field("scene").is_some_and(|scene| self.bus.board_command("thermal-scene", &[&scene]));
+                    w.send_text(&format!(r#"{{"t":"thermal-scene","ok":{ok}}}"#));
+                }
+                "uart-example-sample" => {
+                    let ok = field("sample").is_some_and(|sample| self.bus.board_command("uart-example-sample", &[&sample]));
+                    w.send_text(&format!(r#"{{"t":"uart-example-sample","ok":{ok}}}"#));
+                }
+                "instrument-sample" => {
+                    let ok = field("sample").is_some_and(|sample|
+                        self.bus.board_command("instrument-sample", &[&sample]));
+                    w.send_text(&format!(r#"{{"t":"instrument-sample","ok":{ok}}}"#));
+                }
+                "rs232-line" => {
+                    let ok = field("line").is_some_and(|line| self.bus.board_command("rs232-line", &[&line]));
+                    w.send_text(&format!(r#"{{"t":"rs232-line","ok":{ok}}}"#));
+                }
+                "mqtt-unit-message" => {
+                    let ok = field("message").is_some_and(|message|
+                        self.bus.board_command("mqtt-unit-message", &[&message]));
+                    w.send_text(&format!(r#"{{"t":"mqtt-unit-message","ok":{ok}}}"#));
+                }
+                "nbiot-mqtt-message" => {
+                    let ok = field("message").is_some_and(|message|
+                        self.bus.board_command("nbiot-mqtt-message", &[&message]));
+                    w.send_text(&format!(r#"{{"t":"nbiot-mqtt-message","ok":{ok}}}"#));
+                }
+                "drive-module-sample" => {
+                    let ok = self.bus.board_ref().accepts_command("drive-module-sample")
+                        && match (field("step"),field("rpm"),field("frequency")) {
+                            (Some(step),None,None) => self.bus.board_command("drive-module-sample", &[&step]),
+                            (None,Some(rpm),Some(frequency)) => self.bus.board_command("drive-module-sample", &[&rpm,&frequency]),
+                            _ => false,
+                        };
+                    w.send_text(&format!(r#"{{"t":"drive-module-sample","ok":{ok}}}"#));
+                }
+                "weight-unit-sample" => {
+                    let ok = field("raw").is_some_and(|raw| self.bus.board_command("weight-unit-sample", &[&raw]));
+                    w.send_text(&format!(r#"{{"t":"weight-unit-sample","ok":{ok}}}"#));
+                }
                 "unit-example-state" if self.bus.board_ref().accepts_command("unit-example-state") => {
-                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "usb-module-gpio" | "usb-module-mouse")) = field("unit").as_deref() {
+                    if let Some(kind @ ("ultrasonic-i2c" | "relay" | "qrcode-module" | "faces-module" | "env" | "modbus-rtu" | "cardkb" | "mini-scales" | "finger-unit" | "fingerprint2" | "8servos" | "rui3-module" | "hall-effect" | "audio-module" | "dof" | "byteswitch" | "step16" | "ncir2" | "dc-motor-module" | "fan-module" | "bldc-driver" | "hbridge" | "servo180" | "servo360" | "key-unit" | "fader-unit" | "flashlight-unit" | "rf433t-unit" | "usb-module-gpio" | "usb-module-mouse" | "glass" | "glass2" | "mini-oled" | "oled" | "lcd-unit" | "watering-unit" | "grove2grove-unit" | "catch-unit" | "thermal-unit" | "nfc-unit" | "laser-tx" | "midi-unit" | "synth-unit" | "asr-unit" | "ecg-module" | "module-16340" | "pps-module" | "rs232-module" | "mqtt-unit" | "mqttpoe-unit" | "sim7020" | "sim7028" | "weight-unit" | "zigbee-unit" | "zigbee-module" | "uhf-rfid-unit")) = field("unit").as_deref() {
                         let mut state = self.bus.board_ref().service_state().into_iter()
                             .find(|(name, _)| *name == kind).map_or(crate::json::Json::Null, |(_, state)| state);
-                        if kind == "fader-unit" {
+                        if matches!(kind, "fader-unit" | "watering-unit" | "grove2grove-unit") {
                             if let (crate::json::Json::Obj(values), Some(adc)) = (&mut state, self.bus.adc_observation(8)) {
                                 values.push(("adc-raw".into(), crate::json::Json::Int(adc.raw.into())));
                                 values.push(("adc-conversions".into(), crate::json::Json::counter(adc.generation)));

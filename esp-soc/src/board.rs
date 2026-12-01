@@ -261,7 +261,12 @@ pub trait BoardModel {
     /// GPIO that receives the camera master clock, if required for parallel capture.
     fn camera_xclk_pin(&self) -> Option<u8> { None }
     fn i2s_buzzer_audio(&mut self, _rate: u32, _samples: &mut [i16]) {}
-    /// Observe a short, non-wrapping RMT transfer routed to this pin.
+    /// Samples emitted by a board-owned oscillator, such as an I2C expander's PWM.
+    fn board_audio(&self) -> (&[i16], u32) { (&[], 0) }
+    /// Maximum number of consumed RMT symbols retained for this board per transfer.
+    /// Zero keeps the default single-block view.
+    fn rmt_symbol_capture_limit(&self) -> usize { 0 }
+    /// Observe a completed RMT transfer routed to this pin.
     fn rmt_symbols(&mut self, _pin: u8, _tick_hz: u32, _symbols: &[u32]) {}
     /// Observe the timing and carrier of a completed single-block RMT transfer.
     fn rmt_output_at(&mut self, _pin: u8, _output: RmtOutput<'_>) {}

@@ -18,6 +18,7 @@ impl emu_core::Core for Cpu {
     fn set_pc(&mut self, pc: u32) { self.pc = pc; }
     fn waiting(&self) -> bool { self.waiting }
     fn insn_count(&self) -> u64 { self.insn_count }
+    fn retired_count(&self) -> u64 { self.retired_count }
     fn set_irq(&mut self, line: Option<u32>) { self.irq = line; }
     /// A CLIC core in CLINT mode takes nothing the SoC presents (`exec::step_outcome`).
     fn irq_pending(&self) -> bool { self.irq.is_some() }   // CLINT mode on a CLIC core delivers too (exec.rs)

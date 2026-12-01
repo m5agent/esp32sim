@@ -644,6 +644,8 @@ fn retire<B: Bus>(cpu: &mut Cpu, bus: &mut B, r: u32, ei: u32, k: u32, end: u32)
         done -= 1;
         // EX172 s3: the refused instruction is dispatched again, usually from mid-block.
         if ALIAS && ALIAS_SEQ { cpu.blocks.alias_pc = cpu.pc; }
+    } else if exit == crate::jit::CODE_TRAP {
+        cpu.trapping_insns += 1;
     }
 
     // EX171: instructions the chain loop interpreted in place are not compiled instructions.
@@ -766,7 +768,7 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
             cpu.timing_extra += crate::exec::control_price(e.insn.op, taken) + cpu.blocks.extras[k as usize - 1] as u32
                 + u32::from(taken && crate::exec::transfers(e.insn.op) && crate::exec::straddles(bus, cpu.pc));
         }
-        if let Err(t) = r { trap = Some(t); break; }
+        if let Err(t) = r { cpu.trapping_insns += 1; trap = Some(t); break; }
         if cpu.pc != expected || bus.block_break() { broke = true; break; }
     }
     cpu.insn_count += done as u64;
@@ -867,5 +869,23 @@ pub(crate) mod ownership_tests {
         cpu.pc = first.0.base;
         assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
         assert_eq!(cpu.get_ar(3), 11);
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use emu_core::Core;
+
+    #[test]
+    fn compiled_trap_does_not_retire() {
+        let mut cpu = Cpu::new(0);
+        let mut ram = emu_core::FlatRam::new(0, 64);
+        let trap = Trap::Exception(crate::state::exc::ILLEGAL);
+        cpu.jit_trap = Some(trap);
+        let result = 1 | crate::jit::CODE_TRAP << 16;
+        assert_eq!(retire(&mut cpu, &mut ram, result, 0, 0, 0), (1, Some(trap)));
+        assert_eq!(cpu.insn_count, 1);
+        assert_eq!(cpu.retired_count(), 0);
     }
 }
