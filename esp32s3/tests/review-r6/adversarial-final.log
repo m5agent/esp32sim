@@ -1,0 +1,40 @@
+   Compiling esp32s3 v0.4.0 (/private/tmp/fastepd-r6-20261201/wt/esp32s3)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running tests/fastepd_round6_probe.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp32s3/8a3c4e9b80ff266e/out/fastepd_round6_probe-8a3c4e9b80ff266e)
+
+running 5 tests
+uniform shade 7 after erase and rail edge: held=0xce79 off=0xce79 expected=0x73ae
+
+thread 'rail_edge_strands_unambiguous_uniform_matrix_draw' (72143023) panicked at esp32s3/tests/fastepd_round6_probe.rs:212:5:
+assertion `left == right` failed
+  left: (52857, 52857)
+ right: (29614, 29614)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test rail_edge_strands_unambiguous_uniform_matrix_draw ... FAILED
+CLEAR_SLOW after zero-fine diff2: erase publications=1, erase pixels=[ffff, ffff], final held=0xffff, final off=0xffff, expected=0x73ae
+
+thread 'extra_neutral_from_diff2_leaks_the_four_polarity_erase' (72143022) panicked at esp32s3/tests/fastepd_round6_probe.rs:191:5:
+assertion `left == right` failed
+  left: (1, 65535, 65535)
+ right: (0, 29614, 29614)
+test extra_neutral_from_diff2_leaks_the_four_polarity_erase ... FAILED
+mixed session passed 16 FastEPD and 16 M5GFX quality updates
+test clean_m5gfx_quality_and_fastepd_alternate_in_one_session ... ok
+fault sweep [insert, remove, abort][legacy mixed][cases, wrong finals]=[[[12, 0], [12, 0]], [[12, 0], [12, 0]], [[12, 0], [12, 0]]]; first=None
+test random_faults_with_random_gaps_and_legacy_interleaving ... ok
+erase sweep [drop][zero-fine diff2 prelude][cases, leaks, missing final]=[[[32, 0, 0], [32, 22, 16]], [[32, 0, 16], [32, 23, 16]]]; first=Some((12, 1, true, true, false, false, 147155, 0, true, false))
+
+thread 'random_erase_pauses_and_final_deadlines' (72143024) panicked at esp32s3/tests/fastepd_round6_probe.rs:262:5:
+assertion failed: first.is_none()
+test random_erase_pauses_and_final_deadlines ... FAILED
+
+failures:
+
+failures:
+    extra_neutral_from_diff2_leaks_the_four_polarity_erase
+    rail_edge_strands_unambiguous_uniform_matrix_draw
+    random_erase_pauses_and_final_deadlines
+
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.71s
+
+error: test failed, to rerun pass `-p esp32s3 --test fastepd_round6_probe`

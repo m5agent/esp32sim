@@ -40,12 +40,16 @@ pub struct Et047tc1 {
     burst_active: bool,
     draw_scans: usize,
     neutral_scans: u8,
+    optional_fine_neutral: bool,
+    drive_since_discharge: bool,
     last_discharge_erase: bool,
     pipeline_dirty: bool,
     candidate_pending: bool,
     discharge_id: u64,
     draw_has_preamble: bool,
     erase_like: bool,
+    erase_signature: u8,
+    erase_mask: Vec<u8>,
     pub scans: u64,
     pub latched_lines: u64,
     pub frames: u64,
@@ -61,9 +65,11 @@ impl Default for Et047tc1 {
             pipelined: false, optical: vec![15; COLUMNS * ROWS],
             pixel_wave: vec![0; COLUMNS * ROWS], pixel_passes: vec![0; COLUMNS * ROWS],
             applied_bytes: 0, burst_active: false,
-            draw_scans: 0, neutral_scans: 0, last_discharge_erase: false,
+            draw_scans: 0, neutral_scans: 0, optional_fine_neutral: false,
+            drive_since_discharge: false, last_discharge_erase: false,
             pipeline_dirty: false, candidate_pending: false, discharge_id: 0,
-            draw_has_preamble: false, erase_like: true,
+            draw_has_preamble: false, erase_like: true, erase_signature: 0,
+            erase_mask: Vec::with_capacity(LINE_BYTES * ROWS),
             scanning: false, scans: 0, latched_lines: 0, frames: 0, version: 0,
         }
     }
@@ -160,6 +166,7 @@ impl Et047tc1 {
                 match symbol {
                     1 | 2 => {
                         self.pipeline_dirty = true;
+                        self.drive_since_discharge = true;
                         self.pixel_wave[pixel] = (self.pixel_wave[pixel] << 2) | u16::from(symbol);
                         self.pixel_passes[pixel] = (self.pixel_passes[pixel] + 1).min(8);
                         let level = &mut self.optical[pixel];
@@ -185,41 +192,77 @@ impl Et047tc1 {
         self.pixel_wave[pixel] = 0;
     }
 
+    fn active_mask(byte: u8) -> u8 { (byte ^ (byte >> 1)) & 0x55 }
+
     fn record_pipeline_pass(&mut self) {
-        let polarity = self.scan.iter().fold(0, |polarity, &byte| {
-            let active = (byte ^ (byte >> 1)) & 0x55;
-            polarity | ((byte & active) != 0) as u8 | ((((byte >> 1) & active) != 0) as u8) << 1
-        });
         if self.scan.iter().all(|&byte| byte == 0) {
-            self.neutral_scans = self.neutral_scans.saturating_add(1);
-            if self.pipeline_dirty {
-                self.last_discharge_erase = !self.draw_has_preamble && self.draw_scans >= 8
-                    && self.draw_scans % 8 == 0 && self.erase_like;
-                self.discharge_id = self.discharge_id.wrapping_add(1);
-                // A recognised erase stays in the optical plane. Keep
-                // the previous eligible frame available to the deadline.
-                if !self.last_discharge_erase {
-                    self.commit_optical_frame();
-                }
-                self.pipeline_dirty = false;
+            if self.drive_since_discharge {
+                self.record_pipeline_discharge();
+            } else if !std::mem::take(&mut self.optional_fine_neutral) {
+                self.neutral_scans = self.neutral_scans.saturating_add(1);
             }
             return;
         }
         if self.neutral_scans != 0 || self.draw_scans == 0 {
-            // One neutral after a draw is its discharge. A second neutral,
-            // the initial blank, or a recognised erase opens a full draw.
             self.draw_has_preamble = self.neutral_scans >= 2
                 || (self.draw_scans == 0 && self.neutral_scans != 0)
                 || self.last_discharge_erase;
             self.draw_scans = 0;
             self.erase_like = true;
+            self.erase_signature = 0;
         }
         self.neutral_scans = 0;
+        self.optional_fine_neutral = false;
         // Code 3 is optically neutral, but its presence distinguishes
         // a binary skip draw from the all-zero discharge.
         self.pipeline_dirty = true;
-        self.erase_like &= matches!(polarity, 1 | 2);
+        self.drive_since_discharge = true;
+        self.track_erase_pass();
         self.draw_scans += 1;
+    }
+
+    fn track_erase_pass(&mut self) {
+        if !self.erase_like { return; }
+        if self.draw_scans == 0 {
+            self.erase_mask.clear();
+            self.erase_mask.extend(self.scan.iter().copied().map(Self::active_mask));
+        }
+        let mut polarity = 0;
+        for (&byte, &mask) in self.scan.iter().zip(&self.erase_mask) {
+            if Self::active_mask(byte) != mask {
+                self.erase_like = false;
+                return;
+            }
+            polarity |= u8::from(byte & mask != 0) | (u8::from((byte >> 1) & mask != 0) << 1);
+        }
+        // The pinned clear schedules keep the same driven region and hold
+        // one polarity for each block of eight passes.
+        if !matches!(polarity, 1 | 2) || self.draw_scans >= 32 {
+            self.erase_like = false;
+        } else if self.draw_scans % 8 == 0 {
+            self.erase_signature = (self.erase_signature << 2) | polarity;
+        } else {
+            self.erase_like = self.erase_signature & 3 == polarity;
+        }
+    }
+
+    fn record_pipeline_discharge(&mut self) {
+        self.last_discharge_erase = self.erase_like && match (self.draw_scans, self.erase_signature) {
+            (8, 1 | 2) => !self.draw_has_preamble,
+            (16, 0x06) | (32, 0x66) => true,
+            _ => false,
+        };
+        // In the two-bit differential schedule, five coarse passes can
+        // be followed by an all-zero fine pass and an all-zero discharge.
+        // The second zero is part of that update, not the next preamble.
+        self.optional_fine_neutral = self.draw_scans == 5 && !self.draw_has_preamble;
+        self.neutral_scans = 1;
+        self.drive_since_discharge = false;
+        self.discharge_id = self.discharge_id.wrapping_add(1);
+        if !self.last_discharge_erase {
+            self.commit_optical_frame();
+        }
+        self.pipeline_dirty = false;
     }
 
     pub fn pipeline_discharge_id(&self) -> u64 { self.discharge_id }
@@ -268,9 +311,13 @@ impl Et047tc1 {
         self.burst_active = false;
         self.draw_scans = 0;
         self.neutral_scans = 0;
+        self.optional_fine_neutral = false;
+        self.drive_since_discharge = false;
         self.draw_has_preamble = false;
         self.last_discharge_erase = false;
         self.erase_like = true;
+        self.erase_signature = 0;
+        self.erase_mask.clear();
     }
 
     fn rgb(level: u16) -> u16 {
@@ -303,8 +350,12 @@ impl Et047tc1 {
 
     pub fn power_off(&mut self) {
         self.finish_pipeline_scan();
+        let held_erase = self.last_discharge_erase && !self.drive_since_discharge;
         self.settle_pipeline_refresh();
         self.reset_pipeline_sequence();
+        // The erase has already changed the optical plane. A rail edge
+        // ends row transfer, but does not replace its completed preamble.
+        self.last_discharge_erase = held_erase;
         self.scanning = false;
         self.line = None;
         self.flush_legacy_wave();

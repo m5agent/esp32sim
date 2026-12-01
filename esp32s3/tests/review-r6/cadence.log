@@ -1,0 +1,19 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running tests/fastepd_round5.rs (/tmp/fastepd-r6-20261201/target/debug/build/esp32s3/b4c7dec3b91cb4ed/out/fastepd_round5-b4c7dec3b91cb4ed)
+
+running 1 test
+5 ms held rail kind=0: publications=32, first=Some(33630)us, max_gap=33631us, trailing=0us, update=28631us, erase=0
+5 ms held rail kind=1: publications=3, first=Some(254501)us, max_gap=250412us, trailing=59990us, update=20451us, erase=0
+5 ms held rail kind=2: publications=10, first=Some(252221)us, max_gap=252222us, trailing=13180us, update=73621us, erase=0
+5 ms held rail kind=3: publications=32, first=Some(70440)us, max_gap=70441us, trailing=0us, update=65441us, erase=0
+5 ms held rail kind=4: publications=32, first=Some(66350)us, max_gap=66351us, trailing=0us, update=61351us, erase=0
+5 ms held rail kind=5: publications=32, first=Some(70440)us, max_gap=70441us, trailing=0us, update=65441us, erase=0
+5 ms held rail kind=6: publications=3, first=Some(254501)us, max_gap=250412us, trailing=59990us, update=20451us, erase=0
+5 ms held rail kind=7: publications=4, first=Some(251771)us, max_gap=269041us, trailing=54990us, update=28631us, erase=0
+5 ms held rail kind=8: publications=6, first=Some(254041)us, max_gap=249952us, trailing=95891us, update=44991us, erase=0
+5 ms held rail kind=9: publications=6, first=Some(254041)us, max_gap=249952us, trailing=95891us, update=44991us, erase=0
+5 ms held rail kind=10: publications=7, first=Some(253131)us, max_gap=253132us, trailing=240862us, update=57261us, erase=0
+5 ms held rail kind=11: publications=10, first=Some(252221)us, max_gap=252222us, trailing=13180us, update=73621us, erase=0
+test repeated_five_ms_animation_reports_cadence_and_erase_frames ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 33.97s

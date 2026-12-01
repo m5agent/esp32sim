@@ -36,7 +36,13 @@ discharge is classified the same way whether LE, the next SPV, the
 last-row dwell, or rail shutdown finishes that scan. An eligible
 discharge commits a candidate frame. The optical plane retains a
 recognised erase until the draw completes, and the previous eligible
-candidate remains available to publish. A known five- or six-pass full
+candidate remains available to publish. The erase matcher checks the
+driven region and polarity across each eight-pass block. The known
+two- and four-block alternating clears remain recognisable after a
+two-bit differential whose fine pass and discharge are both neutral.
+A completed erase can stay pending across a rail edge so the resumed
+draw can replace it. Uniform four-bit draws with polarity changes
+within a block remain eligible. A known five- or six-pass full
 draw can publish after 3 ms of virtual quiet. A 250 ms deadline from the
 last publication, or initial activity before the first publication,
 can publish the latest eligible candidate even while another scan is in

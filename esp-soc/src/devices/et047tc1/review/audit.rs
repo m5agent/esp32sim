@@ -222,3 +222,8 @@ fn publishing_committed_pixels_preserves_an_active_matrix_draw() {
     assert_eq!(frame(&panel), vec![rgb(7); PIXELS]);
     assert_eq!(panel.version, 2);
 }
+
+mod neutrality_probe {
+    use super::*;
+    include!("neutrality_probe.rs");
+}
