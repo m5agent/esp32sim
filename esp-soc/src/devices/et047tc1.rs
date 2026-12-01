@@ -121,6 +121,12 @@ impl Et047tc1 {
                 // CLEAR_NONE starts with neutral, and the 2bpp coarse
                 // passes can all be neutral. Keep their temporal slots.
                 self.neutral_prefix = (self.neutral_prefix + 1).min(5);
+            } else if self.neutral_prefix == 5 && self.pipelined_scans == 1 {
+                // Exactly one active pass after the neutral coarse train
+                // identifies the fine pass. A second active pass instead
+                // starts a new train after a preceding no-op refresh.
+                self.pipelined_scans = 6;
+                self.finish_pipeline_refresh();
             } else if self.erase_candidate && matches!(self.pipelined_scans, 8 | 13 | 16 | 32) {
                 // Full-update erase train followed by its pre-draw discharge.
                 // Keep the conditioned shade internally for the fine drives.
@@ -141,9 +147,9 @@ impl Et047tc1 {
         }
 
         if self.pipelined_scans == 0 {
-            let prefix = std::mem::take(&mut self.neutral_prefix);
-            self.full_preamble = prefix == 1;
-            if prefix == 5 { self.pipelined_scans = 5; }
+            self.full_preamble = self.neutral_prefix == 1;
+        } else {
+            self.neutral_prefix = 0;
         }
         let mut polarity = 0;
         for (index, &byte) in self.scan.iter().enumerate() {
@@ -205,6 +211,7 @@ impl Et047tc1 {
             *base = shade | 4;
         }
         self.pipelined_scans = 0;
+        self.neutral_prefix = 0;
         self.erase_candidate = true;
         self.full_preamble = false;
     }
@@ -394,6 +401,18 @@ mod tests {
             panel.power_off();
             assert_eq!(panel.frame[0], if discharges == 2 { 0 } else { 0xffff });
         }
+    }
+
+    #[test]
+    fn noop_refresh_does_not_supply_coarse_slots_to_following_active_train() {
+        let mut panel = Et047tc1::default();
+        for _ in 0..7 { pipeline_scan(&mut panel, 0); }
+        for _ in 0..5 { pipeline_scan(&mut panel, 0x40); }
+        pipeline_scan(&mut panel, 0); // neutral fine slot
+        assert_eq!(panel.version, 0);
+        pipeline_scan(&mut panel, 0); // terminal discharge
+        assert_eq!(panel.frame[0], 0);
+        assert_eq!(panel.version, 1);
     }
 
 }
