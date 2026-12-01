@@ -39,6 +39,7 @@ mod cores3_rui3;
 mod cores3_instruments;
 mod cores3_rs232;
 mod cores3_port_a_units;
+mod cores3_lcd_unit;
 mod cores3_oled_units;
 mod cores3_nbiot;
 mod cores3_unit_examples;
@@ -112,6 +113,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cores3+glass" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::Glass))),
         "m5stack-cores3+glass2" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::Glass2))),
         "m5stack-cores3+mini-oled" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::MiniOled))),
+        "m5stack-cores3+lcd-unit" => Some(Box::new(Cores3::new().with_lcd_unit())),
         "m5stack-cores3+oled" => Some(Box::new(Cores3::new().with_oled_unit(cores3_oled_units::Kind::Oled))),
         "m5stack-cores3+hall-effect" => Some(Box::new(Cores3::new().with_hall_effect())),
         "m5stack-cores3+module-16340" => Some(Box::new(Cores3::new().with_instrument(cores3_instruments::Kind::Battery))),

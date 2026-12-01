@@ -30,6 +30,7 @@ use super::cores3_fingerprint2::Fingerprint2;
 use super::cores3_uart_examples::{self, UartExample};
 use super::cores3_nfc::{self, Nfc};
 use super::cores3_port_a_units::{self, PortAUnit};
+use super::cores3_lcd_unit::{self, LcdUnit};
 use super::cores3_oled_units::{self, OledUnit};
 use super::cores3_thermal::{self, Thermal};
 use super::cores3_drive_modules::{self, DriveModule};
@@ -210,6 +211,7 @@ pub struct Cores3 {
     mbus_radio: Option<Box<Cap>>,
     port_a_unit: Option<Rc<RefCell<PortAUnit>>>,
     oled_unit: Option<Rc<RefCell<OledUnit>>>,
+    lcd_unit: Option<Rc<RefCell<LcdUnit>>>,
     usb_module: Option<Box<UsbModule>>,
     pwm_unit: Option<PwmUnit>,
     drive_module: Option<Rc<RefCell<DriveModule>>>,
@@ -241,7 +243,7 @@ impl Cores3 {
             lcd_in_reset: true, lcd_id_offset: None, panel_version: 0, sd: None,
         };
         Cores3 { hw: Rc::new(RefCell::new(hw)), soft: SoftI2c::idle(), sda_release: false, imu, lcd_cs_low: false, sd_cs_low: false, cycle: 0, faces_irq: true, int_level: true, powered: true,
-                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
+                 edges: Vec::new(), gpio_events: 0, spi_bytes: 0, stackchan: None, module_llm: None, ultrasonic: None, mini_scales: None, servos8: None, relay: None, env: None, modbus: None, rui3: None, nbiot: None, dof: None, mbus_radio: None, port_a_unit: None, oled_unit: None, lcd_unit: None, usb_module: None, pwm_unit: None, drive_module: None, port_b_unit: None, thermal: None, nfc: None, instrument: None, rs232: None, hall_magnet: None, cardkb: None, fingerprint2: None, uart_example: None }
     }
 
     pub(super) fn with_ultrasonic(mut self) -> Self {
@@ -256,6 +258,11 @@ impl Cores3 {
 
     pub(super) fn with_port_a_unit(mut self, kind: cores3_port_a_units::Kind) -> Self {
         self.port_a_unit = Some(Rc::new(RefCell::new(PortAUnit::new(kind))));
+        self
+    }
+
+    pub(super) fn with_lcd_unit(mut self) -> Self {
+        self.lcd_unit = Some(Rc::new(RefCell::new(LcdUnit::default())));
         self
     }
 
@@ -642,6 +649,11 @@ impl BoardModel for Cores3 {
                 v.push((bus, address, Box::new(cores3_oled_units::Port::new(unit.clone()))));
             }
         }
+        if let Some(unit) = &self.lcd_unit {
+            for bus in 0..2 {
+                v.push((bus, cores3_lcd_unit::ADDRESS, Box::new(cores3_lcd_unit::Port::new(unit.clone()))));
+            }
+        }
         if let Some(unit) = &self.thermal {
             for bus in 0..2 {
                 v.push((bus, cores3_thermal::ADDRESS, Box::new(cores3_thermal::Port::new(unit.clone()))));
@@ -783,7 +795,7 @@ impl BoardModel for Cores3 {
             || (self.drive_module.is_some() && matches!(verb, "drive-module-sample" | "unit-example-state"))
             || (self.mbus_radio.is_some() && matches!(verb, "cap-radio-state" | "cap-radio-frame"))
             || (self.port_a_unit.is_some() && matches!(verb, "unit-example-value" | "unit-example-state"))
-            || (self.oled_unit.is_some() && verb == "unit-example-state")
+            || ((self.oled_unit.is_some() || self.lcd_unit.is_some()) && verb == "unit-example-state")
             || (self.nbiot.is_some() && matches!(verb, "unit-example-state" | "nbiot-mqtt-message"))
             || (self.hall_magnet.is_some() && matches!(verb, "hall-magnet" | "unit-example-state"))
             || (self.ultrasonic.is_some() && verb == "ultrasonic-distance")
@@ -989,6 +1001,7 @@ impl BoardModel for Cores3 {
             let unit = unit.borrow();
             nodes.push((unit.kind.name(), unit.state()));
         }
+        if let Some(unit) = &self.lcd_unit { nodes.push(("lcd-unit", unit.borrow().state())); }
         if let Some(modem) = &self.nbiot { nodes.push((modem.chip.name(), modem.state())); }
         if let Some(present) = self.hall_magnet {
             nodes.push(("hall-effect", Json::object([("output-high", Json::Bool(!present))])));

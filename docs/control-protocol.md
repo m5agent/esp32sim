@@ -519,3 +519,9 @@ writes, output settings and fixture feedback.
 ### CoreS3 ECG Module
 
 The `m5stack-cores3+ecg-module` profile attaches a UART1 fixture at 115,200 baud. The guest's TX is GPIO1 and its RX is GPIO7. Send `{"t":"uart-example-sample","sample":"sample-a"}` or `sample-b` to deliver eight synthetic frames in the format consumed by the official ECG driver. Each frame includes a 16-bit sample and a configured rate of 72 or 105. The command is rejected for an unconnected fixture or while a burst is pending. The `ecg-module` state reports UART traffic. These synthetic samples exercise the protocol and guest display.
+
+### CoreS3 LCD Unit
+
+Use the `m5stack-cores3+lcd-unit` board profile to attach the 135×240 color LCD Unit on Port A at I²C address `0x3e` (SDA GPIO2, SCL GPIO1). The model receives the identification, buffer, window, and drawing commands emitted by M5GFX. It supports RGB and alpha pixel streams and run-length encoded pixels. Set `unit` to `lcd-unit` in `unit-example-state` to read byte counts and the portrait-order hexadecimal `frame-rgb565le` snapshot.
+
+The controller model uses the published firmware protocol. Its drawing path does not model the firmware updater, flash-backed address changes, or physical brightness. [M5Stack LCD Unit firmware](https://github.com/m5stack/M5Unit-LCD-Internal-FW/blob/8c123afa3e9cc7dec0cc1d56c3ce469ba750a9d7/src/command_processor.cpp)
