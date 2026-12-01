@@ -609,3 +609,16 @@ the documented local peer at `0x0066` and broadcast address `0xffff`.
 `unit-example-state` with the corresponding Unit or Module name reports
 actual sent payloads and counters. The fixture covers the adapter's UART
 exchange and local transmit observation.
+
+
+### CoreS3 UHF-RFID Unit
+
+The `m5stack-cores3+uhf-rfid-unit` profile attaches a JRD4035 fixture
+on UART2 (TX GPIO17, RX GPIO18, 115200 baud). The fixture implements
+single inventory, the 96-bit Select mask and Reserved-bank read/write
+through the serialized JRD4035 frames. It holds one synthetic tag
+and discards that tag's memory when the session ends.
+
+`unit-example-state` with `unit:"uhf-rfid-unit"` reports inventory,
+read and write counts, Select bank, last error, and the eight
+Reserved-bank bytes. The fixture covers the reader's digital commands.
