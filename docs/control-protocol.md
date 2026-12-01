@@ -16,6 +16,7 @@ boundary.
 | Operation | Arguments | Result |
 | --- | --- | --- |
 | `checkpoint` | empty | `cycle`, `clock_hz`, `instructions`, `interrupts`, `exceptions`. Divide cycle by clock_hz for guest seconds. These are execution counters, not wall-clock pacing estimates. |
+| `guest-progress` | empty | Schema 1 CPU retirement and reset sample (below). |
 | `state-snapshot` | empty | JSON object keyed by absolute device paths. |
 | `state-get` | `PATH [PROPERTY]` | The node or one of its properties, with the same shape and names as the snapshot. |
 | `state-set` | `/soc/gpio/PIN input_drive true\|false\|null` | Drive a modeled GPIO input or release the host drive. The resolved input is readable under `level`. |
@@ -30,6 +31,19 @@ boundary.
 | `state-set` | `/board/imu PROPERTY VALUE`, `/board/magnetometer PROPERTY VALUE` | Set a supported scalar sensor input. Other axes retain their current sample. The corresponding guest data registers apply the chip's normal range and encoding. |
 | `state-set` | `/board/pmic PROPERTY VALUE`, `/board/ioe1 PROPERTY VALUE`, `/board/ip5306 PROPERTY VALUE` | Set a supported board input. The PMIC and expander read paths use these values for voltage, ADC, charging or pin status. |
 | `state-set` | `/board/sht40 temperature-c\|humidity-pct VALUE` | Set one PaperColor environmental input, leaving the other at its current value. |
+
+The read-only `guest-progress` operation samples cumulative CPU retirement
+without flushing deferred peripheral ticks. It returns `schema_version: 1`,
+`source: "runtime"`, `kind: "retired_instructions"`, and `value` (the sum
+of `cores[].retired`, indexed by zero-based `cores[].id`). Only retired CPU
+instructions contribute. Idle time, trapping instructions, trap entry and
+host function hooks do not. The counts survive core and chip reset.
+
+`virtual_time_ns` is the scheduler time in nanoseconds. It can advance
+while all CPU cores are idle. `reset_count` counts completed chip reboots
+after launch and `last_reset_reason` holds the SoC's numeric cause from the
+last reboot, or null initially. CPU execution alone does not establish
+application readiness.
 
 Paths describe device roles, with `/soc` for controller state and
 `/board` for board-wired devices. Model-specific detail can use a child

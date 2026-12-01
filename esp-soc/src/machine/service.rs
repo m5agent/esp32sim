@@ -6,14 +6,16 @@ impl<S: Soc> Machine<S> {
     pub(super) fn service_state_command(&mut self, w: &WebServer, field: &impl Fn(&str) -> Option<String>) -> bool {
         let Some(op) = field("op") else { return false };
         if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "state-snapshot" |
-                     "state-get" | "state-set" | "checkpoint" | "controller-report" | "sd-media" | "network-fault") { return false; }
+                     "state-get" | "state-set" | "checkpoint" | "guest-progress" | "controller-report" | "sd-media" | "network-fault") { return false; }
         let Some(id) = field("id").and_then(|value| value.parse::<u32>().ok()) else { return true };
         let args = field("args").unwrap_or_default();
         let mut args: Vec<_> = args.split_ascii_whitespace().collect();
         if matches!(op.as_str(), "state-get" | "state-set") && args.first() == Some(&"/machine/m5-lcd-cam") {
             args[0] = "/board/camera";
         }
-        self.bus.flush_ticks();
+        // This query reads counters already accounted for by the scheduler. In particular,
+        // it must not materialize deferred peripheral ticks or change an interrupt boundary.
+        if op != "guest-progress" { self.bus.flush_ticks(); }
         let value = match (op.as_str(), args.as_slice()) {
             ("flash-snapshot" | "flash-stop", []) => self.service_flash_snapshot().ok().map(|bytes| {
                 Json::object([("bytes", Json::counter(bytes as u64)), ("cycle", Json::counter(self.bus.cycles()))])
@@ -22,6 +24,7 @@ impl<S: Soc> Machine<S> {
                 let applied = self.bus.wifi_link_mut().is_some_and(|link| link.set_fault(*target == "radio", *action == "up"));
                 applied.then(|| self.service_network_state()).flatten()
             }
+            ("guest-progress", []) => Some(self.guest_progress()),
             ("checkpoint", []) => Some(self.service_checkpoint()),
             ("controller-report", []) => Some(Json::object([
                 ("checkpoint", self.service_checkpoint()),
@@ -64,6 +67,28 @@ impl<S: Soc> Machine<S> {
             w.send_text(&format!(r#"{{"t":"service","id":{id},"ok":false}}"#));
         }
         true
+    }
+
+    /// Read scheduler-accounted CPU progress without changing the machine.
+    pub fn guest_progress(&self) -> Json {
+        let cores = self.cores.iter().zip(&self.synthetic_retirements).enumerate().map(|(id, (cpu, synthetic))| {
+            (id, cpu.retired_count() - synthetic)
+        }).collect::<Vec<_>>();
+        let value = cores.iter().fold(0u64, |total, (_, retired)| total.saturating_add(*retired));
+        let virtual_ns = u128::from(self.bus.cycles()) * 1_000_000_000 / u128::from(S::CPU_HZ);
+        Json::object([
+            ("schema_version", Json::Int(1)),
+            ("source", Json::Str("runtime".into())),
+            ("kind", Json::Str("retired_instructions".into())),
+            ("value", Json::counter(value)),
+            ("cores", Json::Arr(cores.into_iter().map(|(id, retired)| Json::object([
+                ("id", Json::counter(id as u64)),
+                ("retired", Json::counter(retired)),
+            ])).collect())),
+            ("virtual_time_ns", Json::counter(u64::try_from(virtual_ns).unwrap_or(u64::MAX))),
+            ("reset_count", Json::counter(self.reboots)),
+            ("last_reset_reason", self.last_reset_reason.map_or(Json::Null, |reason| Json::Int(i64::from(reason)))),
+        ])
     }
 
     fn service_checkpoint(&self) -> Json {

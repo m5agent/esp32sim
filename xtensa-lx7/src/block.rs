@@ -644,6 +644,8 @@ fn retire<B: Bus>(cpu: &mut Cpu, bus: &mut B, r: u32, ei: u32, k: u32, end: u32)
         done -= 1;
         // EX172 s3: the refused instruction is dispatched again, usually from mid-block.
         if ALIAS && ALIAS_SEQ { cpu.blocks.alias_pc = cpu.pc; }
+    } else if exit == crate::jit::CODE_TRAP {
+        cpu.trapping_insns += 1;
     }
 
     // EX171: instructions the chain loop interpreted in place are not compiled instructions.
@@ -766,7 +768,7 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
             cpu.timing_extra += crate::exec::control_price(e.insn.op, taken) + cpu.blocks.extras[k as usize - 1] as u32
                 + u32::from(taken && crate::exec::transfers(e.insn.op) && crate::exec::straddles(bus, cpu.pc));
         }
-        if let Err(t) = r { trap = Some(t); break; }
+        if let Err(t) = r { cpu.trapping_insns += 1; trap = Some(t); break; }
         if cpu.pc != expected || bus.block_break() { broke = true; break; }
     }
     cpu.insn_count += done as u64;

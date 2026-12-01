@@ -223,6 +223,7 @@ impl Core for Lx106 {
     fn set_pc(&mut self, pc: u32) { self.cpu.pc = pc; }
     fn waiting(&self) -> bool { self.cpu.waiting }
     fn insn_count(&self) -> u64 { self.cpu.insn_count }
+    fn retired_count(&self) -> u64 { self.cpu.retired_count() }
     fn set_irq(&mut self, lines: u32) {
         let rising = lines & !self.cpu.ext_irq_lines & (EDGE | NMI);
         self.cpu.interrupt = (self.cpu.interrupt & !LEVEL) | (lines & LEVEL) | rising;
@@ -257,6 +258,7 @@ impl Core for Lx106 {
                     if supports(&i) { out.control = exec::control_event(&self.cpu, &i); }
                     out.kind = match self.execute(bus, i) { Ok(()) => StepKind::Retired, Err(t) => StepKind::TrapDuring(t) };
                     self.cpu.insn_count += 1;
+                    if matches!(out.kind, StepKind::TrapDuring(_)) { self.cpu.trapping_insns += 1; }
                     self.advance_cycles(self.cpu.approximate_cpi);
                 }
             }

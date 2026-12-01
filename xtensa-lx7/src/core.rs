@@ -17,6 +17,7 @@ impl emu_core::Core for Cpu {
     fn set_pc(&mut self, pc: u32) { self.pc = pc; }
     fn waiting(&self) -> bool { self.waiting }
     fn insn_count(&self) -> u64 { self.insn_count }
+    fn retired_count(&self) -> u64 { self.insn_count - self.trapping_insns }
     fn set_irq(&mut self, lines: u32) {
         let rising = lines & !self.ext_irq_lines & (INTTYPE_EDGE | INTTYPE_NMI);
         self.interrupt = (self.interrupt & !INTTYPE_LEVEL) | (lines & INTTYPE_LEVEL) | rising;
@@ -347,6 +348,7 @@ mod tests {
         assert_eq!((illegal.bytes, illegal.length), (Some([0, 0, 0, 0xaa]), 3));
         assert_eq!(illegal.kind, StepKind::TrapDuring(Trap::Exception(exc::ILLEGAL)));
         assert_eq!((cpu.insn_count, cpu.ccount), (1, 1));
+        assert_eq!(cpu.retired_count(), 0);
     }
 
     /// #220: a CPU reset starts CCOUNT again, and a comparator left set counts from there.

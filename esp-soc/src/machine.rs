@@ -156,6 +156,8 @@ pub struct Machine<S: Soc> {
     /// at waiti, batches that ran the whole grant, granted rounds, batches the bound refused, reserved.
     pub bb_stats: [u64; 8],
     run_steps: u64,
+    synthetic_retirements: Vec<u64>,
+    last_reset_reason: Option<u32>,
 }
 
 /// Default scheduling quantum; `Machine::quantum` can change it (not bit-exact with the default). q256: 256 on wasm32,
@@ -178,7 +180,7 @@ impl<S: Soc> Machine<S> {
     pub fn new(mac: [u8; 6], bus: S::Bus) -> Self {
         Machine {
             web_restart: false, button_reset: false, mac, reboots: 0, stubs: HashMap::new(), stub_bloom: 0, probe_bloom: 0, stub_hits: 0, fn_probes: HashMap::new(),
-            cores: (0..S::CORES).map(|i| S::new_core_with_bus(i, &bus)).collect(), core_held: (0..S::CORES).map(|i| i > 0).collect(), quantum: QUANTUM, run_steps: 0, vq_stats: [0; 4], vq_skip: 0, vq_penalty: 0, vq_max: std::env::var("ESP32SIM_VQ").ok().and_then(|v| v.parse().ok()).unwrap_or(VQ_DEFAULT),
+            cores: (0..S::CORES).map(|i| S::new_core_with_bus(i, &bus)).collect(), core_held: (0..S::CORES).map(|i| i > 0).collect(), quantum: QUANTUM, run_steps: 0, synthetic_retirements: vec![0; S::CORES], last_reset_reason: None, vq_stats: [0; 4], vq_skip: 0, vq_penalty: 0, vq_max: std::env::var("ESP32SIM_VQ").ok().and_then(|v| v.parse().ok()).unwrap_or(VQ_DEFAULT),
             bb_max: std::env::var("ESP32SIM_BB").ok().and_then(|v| v.parse().ok()).unwrap_or(BB_DEFAULT).min(4096), bb_stats: [0; 8],
             bus, symbols: BTreeMap::new(),
             dbg: Debug { stop_on_unimplemented: true, stop_after_exceptions: u64::MAX },
@@ -345,6 +347,7 @@ impl<S: Soc> Machine<S> {
         let cause = self.bus.reboot(self.mac);
         for (i, c) in self.cores.iter_mut().enumerate() { S::reset_core_with_bus(c, &mut self.bus, i); if i > 0 { self.core_held[i] = true; } }
         self.reboots += 1;
+        self.last_reset_reason = Some(cause);
         self.model_ready_at.fill(self.bus.cycles());
         if let Some(model) = &mut self.cost {
             let facts = LifecycleFacts { kind: LifecycleKind::ChipReset, chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
@@ -470,8 +473,17 @@ impl<S: Soc> Machine<S> {
                 let (args, ret) = (cpu.probe_args(&mut self.bus), cpu.return_address(&mut self.bus));
                 eprintln!("[fn] i={} t={:.4}s c{} {}({}) ret={:#x}", cpu.insn_count(), self.bus.cycles() as f64 / S::CPU_HZ as f64, core, name, args, ret);
             }
-            if S::function_hook(cpu, &mut self.bus) { return (1, None); }
-            if let Some(&ret) = self.stubs.get(&pc) { cpu.return_from_stub(&mut self.bus, ret); self.stub_hits += 1; return (1, None); }
+            let before = cpu.retired_count();
+            if S::function_hook(cpu, &mut self.bus) {
+                self.synthetic_retirements[core] += cpu.retired_count() - before;
+                return (1, None);
+            }
+            if let Some(&ret) = self.stubs.get(&pc) {
+                cpu.return_from_stub(&mut self.bus, ret);
+                self.synthetic_retirements[core] += cpu.retired_count() - before;
+                self.stub_hits += 1;
+                return (1, None);
+            }
         }
         let (used, trap) = cpu.run(&mut self.bus, budget);
         self.finish_step(core, pc, used, trap)
@@ -544,8 +556,17 @@ impl<S: Soc> Machine<S> {
             }
         }
         if self.stub_bloom & pc_bit(pc) != 0 && !cpu.waiting() {
-            if S::function_hook(cpu, &mut self.bus) { return None; }
-            if let Some(&ret) = self.stubs.get(&pc) { cpu.return_from_stub(&mut self.bus, ret); self.stub_hits += 1; return None; }
+            let before = cpu.retired_count();
+            if S::function_hook(cpu, &mut self.bus) {
+                self.synthetic_retirements[core] += cpu.retired_count() - before;
+                return None;
+            }
+            if let Some(&ret) = self.stubs.get(&pc) {
+                cpu.return_from_stub(&mut self.bus, ret);
+                self.synthetic_retirements[core] += cpu.retired_count() - before;
+                self.stub_hits += 1;
+                return None;
+            }
         }
         {
             let cx = Ctx { symbols: &self.symbols, cycles: self.bus.cycles(), cpu_hz: S::CPU_HZ };
