@@ -20,6 +20,27 @@ pub const PERIPH_BASE: u32 = 0x3ff0_0000;
 pub const PERIPH_END: u32 = 0x3ff8_0000;
 pub(crate) const NUM_SOURCES: usize = 69;
 
+// ECO3 ROM r_ld_read_clock (0x4003c9e4) requests a sample with bit 31,
+// waits for it to clear, then converts the low 28 bits from half-slots.
+// r_ld_reset and r_rwble_init use the adjacent link control/version registers.
+// Reset and abort requests complete synchronously. The slot/fine clock and
+// reset values follow the classic QEMU model (esp-emulator patches 0001,
+// 0198 and 0200), with the sample/abort bits verified in ECO3 ROM.
+const RWBT_CONTROL: u32 = 0x3ff7_1000;
+const RWBT_VERSION: u32 = 0x3ff7_1004;
+const RWBLE_CONTROL: u32 = 0x3ff7_1200;
+const RWBLE_VERSION: u32 = 0x3ff7_1204;
+const RWBLE_BASE_TIME: u32 = 0x3ff7_121c;
+const RWBLE_FINE_TIME: u32 = 0x3ff7_1220;
+const BT_RESET: u32 = 1 << 31;
+const BT_ABORT: u32 = 1 << 30;
+const BT_CONTROL_STROBES: u32 = BT_RESET | BT_ABORT;
+const RWBT_BASE_TIME: u32 = 0x3ff7_101c;
+const RWBT_FINE_TIME: u32 = 0x3ff7_1020;
+const RWBT_SAMPLE: u32 = 1 << 31;
+const RWBT_HALF_SLOT_CYCLES: u64 = CPU_HZ / 3200;
+const RWBT_SLOT_CYCLES: u64 = 2 * RWBT_HALF_SLOT_CYCLES;
+
 // ESP-IDF v5.5.4 components/soc/esp32/include/soc/interrupts.h:32-86.
 const SRC_WIFI_MAC: usize = 0;
 const SRC_TG0_T0: usize = 14;
@@ -853,6 +874,9 @@ pub struct Peripherals {
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
+    rwbt_sample_cycles: u64,
+    rwble_sample_cycles: u64,
+    rwble_epoch_cycles: u64,
     pub aes: ClassicAes,
     pub rsa: ClassicRsa,
     pub(crate) crypto_enabled: [bool; 3],
@@ -955,6 +979,9 @@ impl Peripherals {
             spi_exec: false, mcpwm_on: false,
             clock: Self::new_clock(),
             apb_phase: 0,
+            rwbt_sample_cycles: 0,
+            rwble_sample_cycles: 0,
+            rwble_epoch_cycles: 0,
             aes: ClassicAes::new(),
             rsa: ClassicRsa::new(),
             crypto_enabled: [false; 3],
@@ -994,6 +1021,7 @@ impl Peripherals {
             0x44 => "GPIO",
             0x46 => "FE",
             0x4e => "I2C_MST",
+            0x71 => "RWBT",
             0x73..=0x75 => "WIFI_MAC",
             0x48 => "RTCCNTL",
             0x49 => "IO_MUX",
@@ -1023,9 +1051,39 @@ impl Peripherals {
             };
             return self.source_status(core)[word];
         }
-        mmio::read32(self, addr)
+        match addr {
+            RWBT_VERSION => 0x0800_0b00,
+            RWBLE_VERSION => 0x0800_0900,
+            RWBT_BASE_TIME => (self.rwbt_sample_cycles / RWBT_HALF_SLOT_CYCLES) as u32 & 0x0fff_ffff,
+            RWBT_FINE_TIME => ((RWBT_SLOT_CYCLES - 1 - self.rwbt_sample_cycles % RWBT_SLOT_CYCLES)
+                / (CPU_HZ / 1_000_000)) as u32,
+            RWBLE_BASE_TIME => (self.rwble_sample_cycles / RWBT_SLOT_CYCLES) as u32 & 0x07ff_ffff,
+            RWBLE_FINE_TIME => ((RWBT_SLOT_CYCLES - 1 - self.rwble_sample_cycles % RWBT_SLOT_CYCLES)
+                / (CPU_HZ / 1_000_000)) as u32,
+            _ => mmio::read32(self, addr),
+        }
     }
     pub fn write32(&mut self, addr: u32, mut v: u32) {
+        match addr {
+            RWBT_BASE_TIME => {
+                if v & RWBT_SAMPLE != 0 { self.rwbt_sample_cycles = self.clock.cycles(); }
+                return;
+            }
+            RWBLE_BASE_TIME => {
+                if v & RWBT_SAMPLE != 0 { self.rwble_sample_cycles = self.clock.cycles() - self.rwble_epoch_cycles; }
+                return;
+            }
+            RWBT_CONTROL => v &= !BT_CONTROL_STROBES,
+            RWBLE_CONTROL => {
+                if v & BT_RESET != 0 {
+                    self.rwble_epoch_cycles = self.clock.cycles();
+                    self.rwble_sample_cycles = 0;
+                }
+                v &= !BT_CONTROL_STROBES;
+            }
+            RWBT_FINE_TIME | RWBLE_FINE_TIME | RWBT_VERSION | RWBLE_VERSION => return,
+            _ => {}
+        }
         let crypto = match addr {
             0x3ff0_1000 => Some(0),
             0x3ff0_3080..=0x3ff0_30b8 => Some(1),
@@ -1294,6 +1352,36 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_bt_link_clocks_latch_time_and_release_command_bits() {
+        let mut p = Peripherals::new([0; 6]);
+        assert_eq!(p.read32(RWBT_VERSION), 0x0800_0b00);
+        assert_eq!(p.read32(RWBLE_VERSION), 0x0800_0900);
+        p.write32(RWBT_VERSION, 0);
+        assert_eq!(p.read32(RWBT_VERSION), 0x0800_0b00);
+
+        p.tick(RWBT_SLOT_CYCLES + RWBT_HALF_SLOT_CYCLES);
+        p.write32(RWBT_BASE_TIME, RWBT_SAMPLE);
+        p.write32(RWBLE_BASE_TIME, RWBT_SAMPLE);
+        assert_eq!(p.read32(RWBT_BASE_TIME), 3);
+        assert_eq!(p.read32(RWBLE_BASE_TIME), 1);
+        assert_eq!(p.read32(RWBT_FINE_TIME), 312);
+        assert_eq!(p.read32(RWBLE_FINE_TIME), 312);
+        p.tick(RWBT_SLOT_CYCLES);
+        assert_eq!(p.read32(RWBT_BASE_TIME), 3);
+        p.write32(RWBT_BASE_TIME, RWBT_SAMPLE);
+        assert_eq!(p.read32(RWBT_BASE_TIME), 5);
+
+        p.write32(RWBT_CONTROL, BT_ABORT | BT_RESET | 0x100);
+        assert_eq!(p.read32(RWBT_CONTROL), 0x100);
+        p.write32(RWBLE_CONTROL, BT_RESET | 0x100);
+        assert_eq!(p.read32(RWBLE_CONTROL), 0x100);
+        p.tick(RWBT_SLOT_CYCLES);
+        p.write32(RWBLE_BASE_TIME, RWBT_SAMPLE);
+        assert_eq!(p.read32(RWBLE_BASE_TIME), 1);
+        assert_eq!(p.read32(RWBLE_FINE_TIME), 624);
+    }
 
     #[test]
     fn classic_reports_eco3_silicon_revision_v3_0() {

@@ -319,3 +319,22 @@ fn full_ble_script_connect_read_and_stop() {
     let stopped = r.stderr.lines().find(|l| l.starts_with("[ble-central] stopped")).unwrap();
     assert!((1_200_000..1_260_000).contains(&time(stopped, "hus=")));
 }
+
+fn check_rom_initializer<S: esp_soc::Soc>(mut machine: esp_soc::Machine<S>) {
+    use emu_core::Bus;
+    let bytes = std::fs::read(esp_soc::rom::require(S::ROM_ELF)).unwrap();
+    let elf = esp_soc::elf::parse(&bytes).unwrap();
+    let data = elf.sections.iter().find(|s| s.name == ".data_btdm").unwrap();
+    assert!(data.data.iter().any(|&b| b != 0));
+    machine.load_rom(&bytes).unwrap();
+    let source = machine.bus.read32_unpriced(elf.by_name["_data_start_btdm_rom"]).unwrap();
+    let actual: Vec<_> = (0..data.data.len()).map(|i| machine.bus.read8_unpriced(source + i as u32).unwrap()).collect();
+    assert_eq!(actual, data.data);
+}
+
+#[test]
+#[ignore = "needs the ESP32 ECO3 and ESP32-S3 ROM ELFs (ESP32SIM_ROM_DIR or ESP-IDF)"]
+fn xtensa_bluetooth_rom_initializers_have_their_source_copies() {
+    check_rom_initializer(esp32::machine([0; 6], 8 << 20));
+    check_rom_initializer(esp32s3::machine([0; 6]));
+}
