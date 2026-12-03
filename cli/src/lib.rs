@@ -24,7 +24,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, m5stack-cores3, m5stack-stamplc, m5stack-stackchan, m5stack-cardputer, m5stack-cardputer-adv, m5stack-dial, m5stack-sticks3, m5stack-paperdiy, m5stack-papers3, m5stack-papermono, m5stack-papercolor, none;");
     eprintln!("                        m5stack-atoms3[-lite|-gc9107], m5stack-atoms3u, m5stack-atoms3r[-gc9107|-cam|-m12], m5stack-atom-echos3r;");
-    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1, none; C61: m5stack-corematrix, none; P4: waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123, m5stack-tab5-dsi-only, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1, m5stack-unit-c6l, none; C61: m5stack-corematrix, none; P4: waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123, m5stack-tab5-dsi-only, none; S31: mosaico, none;");
     eprintln!("                        classic: m5stack-basic-v27, m5stack-fire-v26, m5stack-m5go-v26, m5stack-core2[-axp192], m5stack-tough, m5stack-atom-lite, m5stack-atom-matrix[-v11], m5stack-atomu, m5stack-atom-echo,");
     eprintln!("                        m5stack-stickc[-plus|-plus-se|-plus2], m5stack-m5stick, m5stack-stickt2, ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, esp32dev, none)");
     eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, Cardputer-ADV 8 / 0, C3, C6 and classic 4 / 0, Basic v2.7 16 / 0, Core2 16 / 8, StickC Plus2 8 / 2, P4 16 / 0, S31 2, mosaico 16 / 16)");
@@ -843,7 +843,7 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
 
 fn setup_c6(o: &Opts) -> esp32c6::Machine {
     let name = if o.board == "atech14" { "none" } else { o.board.as_str() };
-    let flash_mb = o.flash_mb.unwrap_or(if name == "arduino-nesso-n1" { 16 } else { 4 });
+    let flash_mb = o.flash_mb.unwrap_or(if matches!(name, "arduino-nesso-n1" | "m5stack-unit-c6l") { 16 } else { 4 });
     let mac = o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc]);
     let mut m = esp32c6::machine(mac, flash_mb << 20);
     if name == "arduino-nesso-n1" {
@@ -858,7 +858,7 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
         Box::new(board)
     } else {
         esp32c6::board::make_board(name).unwrap_or_else(|| usage_error(&format!(
-            "--board {name}: none, waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii] or arduino-nesso-n1 on the C6")))
+            "--board {name}: none, waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1 or m5stack-unit-c6l on the C6")))
     };
     set_imu_motion(m.bus.board.as_mut(), o);
     m.bus.attach_board_devices();
