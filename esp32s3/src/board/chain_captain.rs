@@ -48,7 +48,7 @@ impl ChainCaptain {
         let rtc = Rc::new(RefCell::new(Rx8130::new(CPU_HZ)));
         let imu = Rc::new(RefCell::new(Bmi270::new(Arc::new(ImuMotion::default()), CPU_HZ)));
         let codec = Es8311::new();
-        let bus = I2cWiring::new((2, 3), vec![
+        let bus = I2cWiring::new((3, 2), vec![
             (M5pm1::ADDRESS, power.pmic.clone()),
             (0x4f, ioe.clone()),
             (Rx8130::ADDRESS, rtc.clone()),
