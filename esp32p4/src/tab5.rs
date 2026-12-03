@@ -3,7 +3,7 @@ use esp_soc::devices::{ina226::Ina226, pi4ioe5v6408::Pi4ioe5v6408, rx8130::Rx813
 use esp_periph::i2c::{I2cDevice, Reg8Device};
 use esp_soc::board::{BoardEdge, I2sCodecs, SpiPins, VirtualCycle};
 use esp_soc::devices::es7210::Es7210;
-use esp_soc::devices::{Bmi270, BMI270_ADDRESS};
+use esp_soc::devices::Bmi270;
 use esp_soc::devices::imu_motion::ImuMotion;
 use esp_soc::devices::gt911::{Gt911, TouchState};
 use esp_soc::devices::soft_i2c::{SoftI2c, SoftOp};
@@ -156,7 +156,8 @@ impl Tab5 {
                            (Es7210::ADDRESS, DevicePort(mic.clone())), (0x10, DevicePort(dac.clone()))];
         let motion = Arc::<ImuMotion>::default();
         let imu = Rc::new(RefCell::new(Bmi270::new(motion.clone(), crate::periph::CPU_HZ)));
-        bus.push((BMI270_ADDRESS, DevicePort(imu.clone())));
+        // The Tab5 board straps BMI270 SDO low.
+        bus.push((0x68, DevicePort(imu.clone())));
         let goodix_pending = Rc::new(Cell::new(false));
         let goodix = Gt911::new_multi(contacts.clone(), WIDTH as u16, HEIGHT as u16)
             .with_pending(goodix_pending.clone());
@@ -431,6 +432,20 @@ impl BoardModel for Tab5 {
 mod tests {
     use super::*;
     use esp_periph::Device;
+
+    #[test]
+    fn tab5_imu_uses_the_board_strapped_address() {
+        for mut board in [Tab5::new(Panel::Ili9881c), Tab5::new(Panel::St7123), Tab5::auto()] {
+            let mut ports = board.i2c_devices();
+            assert!(ports.iter().all(|(_, address, _)| *address != 0x69));
+            let (_, _, imu) = ports.iter_mut().find(|(_, address, _)| *address == 0x68).unwrap();
+            assert!(imu.start(false));
+            assert!(imu.write(0));
+            assert!(imu.start(true));
+            assert_eq!(imu.read(), 0x24);
+            imu.stop();
+        }
+    }
 
     #[test]
     fn auto_board_latches_the_first_touch_address_across_controller_routes() {
