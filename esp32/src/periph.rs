@@ -687,6 +687,7 @@ impl ClassicRtc {
         let mut rtc = RtcCntl::with_wdt_base(0x8c);
         // IDF v5.5.4 rtc_cntl_reg.h:505-523: WAKEUP_ENA resets to 12.
         rtc.ram.write(0x34, 12 << 11);
+        rtc.ram.write(0x8c, 1 << 7); // WDT_PAUSE_IN_SLP resets set.
         Self(rtc)
     }
     /// Synchronous RTC FAST CRC. IDF v5.5.4 esp_rom/esp32/include/esp32/rom/rtc.h:172-181
@@ -766,8 +767,13 @@ impl Device for ClassicRtc {
         Device::clock(&self.0)
     }
     fn tick(&mut self, ticks: u64) {
-        Device::tick(&mut self.0, ticks);
+        if self.0.ram.read(0x18) & (1 << 31) != 0 && self.0.ram.read(0x8c) & (1 << 7) != 0 {
+            self.0.slow_ticks += ticks;
+        } else {
+            Device::tick(&mut self.0, ticks);
+        }
     }
+    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left() }
 }
 
 // ESP-IDF v5.5.4 register/soc/syscon_reg.h:273-274: SYSCON_DATE_REG resets to 0x16042000. Bit 31 is

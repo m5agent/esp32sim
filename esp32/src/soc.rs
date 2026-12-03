@@ -66,7 +66,10 @@ impl Soc for Esp32 {
             }
         }
     }
+    const CORE0_CAN_HOLD: bool = true;
+
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
+        if bus.light_sleep { return CoreState::Held; }
         if core == 0 {
             CoreState::Running
         } else {
@@ -156,6 +159,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.deep_sleep = false;
+        self.light_sleep = false;
         self.reset_psram();
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();

@@ -35,6 +35,7 @@ pub struct UnitC6l {
     radio: Sx1262,
     radio_ready: bool,
     radio_selected: bool,
+    key_release: Option<u64>,
     cycle: u64,
     levels: u64,
     edges: Vec<BoardEdge>,
@@ -95,10 +96,16 @@ impl BoardModel for UnitC6l {
     fn advance_to(&mut self, cycle: u64) {
         self.cycle = cycle;
         self.radio.advance(cycle);
+        if self.key_release.is_some_and(|deadline| cycle >= deadline) {
+            self.key_release = None;
+            self.expander.borrow_mut().set_input(0, Some(true));
+        }
         self.sync_pins();
     }
 
-    fn next_deadline(&self) -> Option<u64> { self.radio.deadline(self.cycle) }
+    fn next_deadline(&self) -> Option<u64> {
+        self.radio.deadline(self.cycle).into_iter().chain(self.key_release).min()
+    }
     fn take_edges(&mut self) -> Vec<BoardEdge> { std::mem::take(&mut self.edges) }
 
     fn uses_spi_pins(&self) -> bool { true }
@@ -134,12 +141,17 @@ impl BoardModel for UnitC6l {
     fn accepts_command(&self, verb: &str) -> bool { verb == "key" }
 
     fn board_command(&mut self, cycle: u64, verb: &str, args: &[&str]) -> bool {
-        let level = match (verb, args) {
-            ("key", ["A", "down"]) => false,
-            ("key", ["A", "up"]) => true,
+        let (level, release) = match (verb, args) {
+            ("key", ["A", "down"]) => (false, None),
+            ("key", ["A", "up"]) => (true, None),
+            ("key", ["A", "down", millis]) => {
+                let Ok(millis @ 1..=10_000) = millis.parse::<u64>() else { return false; };
+                (false, Some(cycle.saturating_add(millis * (crate::periph::CPU_HZ / 1000))))
+            }
             _ => return false,
         };
         self.cycle = cycle;
+        self.key_release = release;
         self.expander.borrow_mut().set_input(0, Some(level));
         self.sync_pins();
         true
