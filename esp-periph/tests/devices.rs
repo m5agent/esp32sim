@@ -313,9 +313,13 @@ fn usb_serial_host_input_arrives_as_64_byte_packets_with_an_interrupt_each() {
         while got.len() < USB_PACKET && u.read(0x4) & (1 << 2) != 0 { got.push(u.read(0x0) as u8); }
         got
     };
-    let a = drain(&mut u); assert_eq!(a, &line[..64], "first packet is the first 64 bytes");
+    let a = drain(&mut u);
+    assert_eq!(u.read(0x4) & (1 << 2), 0);
+    u.tick(1);
+    assert_eq!(a, &line[..64], "first packet is the first 64 bytes");
     assert!(u.read(0x8) & (1 << 2) != 0, "the next packet re-raises RECV_PKT after the first is read out");
     let b = drain(&mut u); assert_eq!(b, &line[64..128]);
+    u.tick(1);
     let c = drain(&mut u); assert_eq!(c, &line[128..], "the last packet is the 22-byte tail");
     assert!(u.read(0x8) & (1 << 2) == 0 && u.read(0x4) & (1 << 2) == 0, "nothing left");
     // a short line is one packet, as before

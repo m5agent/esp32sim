@@ -24,10 +24,10 @@ pub struct UsbSerialJtag {
 impl UsbSerialJtag {
     pub fn new(cpu_hz: u64) -> Self { UsbSerialJtag { sof_period: cpu_hz / 4000, connected: true, dbg: false, sof_count: 0, sof_acc: 0, tx_fifo: Vec::new(), tx_out: Vec::new(), rx_packets: Default::default(), rx: Default::default(), int_raw: 0, int_ena: 0, conf0: 0, ram: RegRam::new() } }
     /// advance by CPU cycles; raise SOF interrupt every 1 ms of emulated time
-    pub fn tick(&mut self, cycles: u64) { if !self.connected { return; } self.sof_acc += cycles; if self.sof_acc >= self.sof_period { self.sof_acc -= self.sof_period; self.int_raw |= 1 << 1; if self.dbg { self.sof_count += 1; } } /* 4x per tick: HWCDC's tick hook clears it each tick */ }
+    pub fn tick(&mut self, cycles: u64) { if !self.connected { return; } self.present_packet(); self.sof_acc += cycles; if self.sof_acc >= self.sof_period { self.sof_acc -= self.sof_period; self.int_raw |= 1 << 1; if self.dbg { self.sof_count += 1; } } /* 4x per tick: HWCDC's tick hook clears it each tick */ }
     pub fn read(&mut self, off: u32) -> u32 {
         match off {
-            0x0 => { let b = self.rx.pop_front().map(|b| b as u32).unwrap_or(0); self.present_packet(); b }
+            0x0 => { self.rx.pop_front().map(|b| b as u32).unwrap_or(0) }
             0x4 => (1 << 1) | if self.rx.is_empty() { 0 } else { 1 << 2 },
             0x8 => { if self.dbg { eprintln!("[usb] int_raw read -> {:#x}", self.raw()); } self.raw() }
             0xc => { if self.dbg { eprintln!("[usb] int_st read -> {:#x} (ena {:#x})", self.raw() & self.int_ena, self.int_ena); } self.raw() & self.int_ena }
@@ -54,14 +54,15 @@ impl UsbSerialJtag {
     /// so a single interrupt for a longer line left its tail stranded and the line's newline
     /// never arrived (found with a 66-byte JSON action; every committed script action is
     /// shorter). The bytes queue as packets and the next packet's interrupt follows the
-    /// previous one being read out.
+    /// previous one being read out and acknowledged. Promote on a clock tick
+    /// so a FIFO read cannot expose bytes from the next packet to the same drain.
     pub fn host_input(&mut self, data: &[u8]) {
         for chunk in data.chunks(USB_PACKET) { self.rx_packets.push_back(chunk.to_vec()); }
         self.present_packet();
     }
     /// Move the next packet into the FIFO and raise RECV_PKT for it, once the FIFO is empty.
     fn present_packet(&mut self) {
-        if self.rx.is_empty() { if let Some(p) = self.rx_packets.pop_front() { self.rx.extend(p); self.int_raw |= 1 << 2; } }
+        if self.rx.is_empty() && self.int_raw & (1 << 2) == 0 { if let Some(p) = self.rx_packets.pop_front() { self.rx.extend(p); self.int_raw |= 1 << 2; } }
     }
     pub fn irq(&self) -> bool { self.raw() & self.int_ena != 0 }
 }
