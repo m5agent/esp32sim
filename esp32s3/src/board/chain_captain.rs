@@ -116,14 +116,14 @@ impl BoardModel for ChainCaptain {
         let ioe = self.ioe.borrow();
         let duty = |channel| Json::Int(ioe.pwm(channel).map_or(0, |(_, duty)| i64::from(duty)));
         vec![
-            ("/board/pmic", self.power.service_state(None)),
-            ("/board/chain", Json::object([
+            ("pmic", self.power.service_state(None)),
+            ("chain", Json::object([
                 ("powered", Json::Bool(self.chain_powered())),
                 ("enumerations", Json::Int(self.chain.enumerations() as i64)),
                 ("type-reads", Json::Int(self.chain.type_reads() as i64)),
                 ("encoder-reads", Json::Int(self.chain.encoder_reads() as i64)),
             ])),
-            ("/board/rgb", Json::object([("red", duty(3)), ("green", duty(1)), ("blue", duty(0))])),
+            ("rgb", Json::object([("red", duty(3)), ("green", duty(1)), ("blue", duty(0))])),
         ]
     }
     fn display_version(&self) -> u64 { self.lcd.version() }
