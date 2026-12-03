@@ -34,6 +34,26 @@ impl I2cDevice for DevicePort {
     fn stop(&mut self) { self.0.borrow_mut().stop(); }
 }
 
+/// An automatic Tab5 starts with neither panel selected. The first touch
+/// controller addressed by the guest fixes the board revision for this VM.
+struct ProbedTouch<T> {
+    device: T,
+    panel: Panel,
+    selection: Rc<Cell<Option<Panel>>>,
+}
+
+impl<T: I2cDevice> I2cDevice for ProbedTouch<T> {
+    fn start(&mut self, read: bool) -> bool {
+        if self.selection.get().is_some_and(|panel| panel != self.panel) { return false; }
+        if !self.device.start(read) { return false; }
+        self.selection.set(Some(self.panel));
+        true
+    }
+    fn write(&mut self, byte: u8) -> bool { self.device.write(byte) }
+    fn read(&mut self) -> u8 { self.device.read() }
+    fn stop(&mut self) { self.device.stop(); }
+}
+
 /// ST7123 registers as consumed by M5GFX 0.3.0 Touch_ST7123.inl. A report is
 /// latched at register 0x14 so reads split across the controller FIFO stay coherent.
 struct Sitronix { pointer: u16, phase: u8, points: Points, report: [u8; 35] }
@@ -75,6 +95,7 @@ impl I2cDevice for Sitronix {
 
 pub struct Tab5 {
     panel: Panel,
+    probe: Option<Rc<Cell<Option<Panel>>>>,
     screen: Vec<u16>,
     sleeping: bool, on: bool, page: u8,
     scans: u64, version: u64, reads: u64,
@@ -106,6 +127,18 @@ impl Tab5 {
     pub fn new(panel: Panel) -> Self { Self::with_touch(panel, true) }
 
     pub(crate) fn with_touch(panel: Panel, touch_connected: bool) -> Self {
+        Self::with_panel(panel, touch_connected, None)
+    }
+
+    pub fn auto() -> Self {
+        Self::with_panel(Panel::Ili9881c, true, Some(Rc::new(Cell::new(None))))
+    }
+
+    fn active_panel(&self) -> Panel {
+        self.probe.as_ref().and_then(|selection| selection.get()).unwrap_or(self.panel)
+    }
+
+    fn with_panel(panel: Panel, touch_connected: bool, probe: Option<Rc<Cell<Option<Panel>>>>) -> Self {
         let contacts = Points::default();
         // The two PI4IOE5V6408s retain direction and output latches across
         // transactions, including when the guest switches from bit-bang to I2C1.
@@ -125,12 +158,19 @@ impl Tab5 {
         let imu = Rc::new(RefCell::new(Bmi270::new(motion.clone(), crate::periph::CPU_HZ)));
         bus.push((BMI270_ADDRESS, DevicePort(imu.clone())));
         let goodix_pending = Rc::new(Cell::new(false));
-        match (panel, touch_connected) {
-            (Panel::Ili9881c, true) => bus.push((0x14, DevicePort::new(Gt911::new_multi(contacts.clone(), WIDTH as u16, HEIGHT as u16).with_pending(goodix_pending.clone())))),
-            (Panel::St7123, true) => bus.push((0x55, DevicePort::new(Sitronix { pointer: 0, phase: 0, points: contacts.clone(), report: [0; 35] }))),
-            (_, false) => {}
+        let goodix = Gt911::new_multi(contacts.clone(), WIDTH as u16, HEIGHT as u16)
+            .with_pending(goodix_pending.clone());
+        let sitronix = Sitronix { pointer: 0, phase: 0, points: contacts.clone(), report: [0; 35] };
+        match (&probe, panel, touch_connected) {
+            (Some(selection), _, true) => {
+                bus.push((0x14, DevicePort::new(ProbedTouch { device: goodix, panel: Panel::Ili9881c, selection: selection.clone() })));
+                bus.push((0x55, DevicePort::new(ProbedTouch { device: sitronix, panel: Panel::St7123, selection: selection.clone() })));
+            }
+            (None, Panel::Ili9881c, true) => bus.push((0x14, DevicePort::new(goodix))),
+            (None, Panel::St7123, true) => bus.push((0x55, DevicePort::new(sitronix))),
+            (_, _, false) => {}
         }
-        Self { panel, screen: Vec::new(), sleeping: true, on: false, page: 0,
+        Self { panel, probe, screen: Vec::new(), sleeping: true, on: false, page: 0,
                scans: 0, version: 0, reads: 0, contacts, bus, soft: SoftI2c::idle(),
                edges: Vec::new(), released: Vec::new(), touch_irq: true, touch_connected, goodix_pending, backlight: None, mic, dac, rails, charger, rtc, powered: true, power_off_line: false, rtc_irq: false, off_at: None, on_at: None, battery, imu, motion, sd_spi: None }
     }
@@ -142,7 +182,7 @@ impl Tab5 {
             let mut points = self.contacts.lock().unwrap();
             let Some(point) = points.get_mut(id) else { return false };
             point.update(x, y, down);
-            if self.panel == Panel::Ili9881c {
+            if self.active_panel() == Panel::Ili9881c {
                 self.goodix_pending.set(true);
                 false
             } else { !points.iter().any(|point| point.down && !point.release_pending) }
@@ -159,6 +199,7 @@ impl Tab5 {
 
 impl BoardModel for Tab5 {
     fn name(&self) -> &'static str {
+        if self.probe.is_some() { return "m5stack-tab5-auto"; }
         match (self.panel, self.touch_connected) {
             (Panel::Ili9881c, false) => "m5stack-tab5-dsi-only",
             (Panel::Ili9881c, true) => "m5stack-tab5",
@@ -190,7 +231,7 @@ impl BoardModel for Tab5 {
             ("rtc", Json::object([("registers", Json::register_bytes(rtc.registers().iter().copied())), ("irq", Json::Bool(rtc.irq()))])),
             ("imu", self.imu.borrow().service_state()),
             ("touch", Json::object([
-                ("controller", Json::Str(if self.panel == Panel::Ili9881c { "gt911" } else { "st7123" }.into())),
+                ("controller", Json::Str(if self.active_panel() == Panel::Ili9881c { "gt911" } else { "st7123" }.into())),
                 ("x", Json::Int(contact.x.into())),
                 ("y", Json::Int(contact.y.into())),
                 ("press_seen", Json::Bool(contact.seen)),
@@ -298,7 +339,7 @@ impl BoardModel for Tab5 {
         }
         self.power_off_line = power_off;
         self.rtc_irq = rtc_irq;
-        if self.panel == Panel::Ili9881c && !self.touch_irq && !self.goodix_pending.get() {
+        if self.active_panel() == Panel::Ili9881c && !self.touch_irq && !self.goodix_pending.get() {
             self.touch_irq = true;
             self.edges.push(BoardEdge { cycle, pin: INT, level: true });
         }
@@ -332,7 +373,7 @@ impl BoardModel for Tab5 {
         if channel != 0 || !matches!(dtype, 0x05 | 0x15 | 0x39 | 0x13 | 0x23 | 0x29) { return; }
         let was_visible = self.visible();
         match data {
-            [0xff, 0x98, 0x81, page] if self.panel == Panel::Ili9881c => self.page = *page,
+            [0xff, 0x98, 0x81, page] if self.active_panel() == Panel::Ili9881c => self.page = *page,
             [0x01] if self.page == 0 => { self.sleeping = true; self.on = false; }
             [0x10] if self.page == 0 => self.sleeping = true,
             [0x11] if self.page == 0 => self.sleeping = false,
@@ -345,7 +386,7 @@ impl BoardModel for Tab5 {
     fn dsi_read(&mut self, channel: u8, _dtype: u8, request: &[u8], len: usize) -> Vec<u8> {
         if channel != 0 { return Vec::new(); }
         self.reads += 1;
-        let value = match (self.panel, self.page, request) {
+        let value = match (self.active_panel(), self.page, request) {
             (Panel::Ili9881c, 1, [0]) => 0x98,
             (Panel::Ili9881c, 1, [1]) => 0x81,
             (Panel::Ili9881c, 1, [2]) => 0x0c,
@@ -390,6 +431,24 @@ impl BoardModel for Tab5 {
 mod tests {
     use super::*;
     use esp_periph::Device;
+
+    #[test]
+    fn auto_board_latches_the_first_touch_address_across_controller_routes() {
+        for (first, second, reg, expected) in [(0x14, 0x55, 0x8140u16, b'9'), (0x55, 0x14, 0u16, 3)] {
+            let mut board = Tab5::auto();
+            let mut ports = board.i2c_devices();
+            let (_, _, touch) = ports.iter_mut().find(|(bus, addr, _)| *bus == 0 && *addr == first).unwrap();
+            assert!(touch.start(false));
+            for byte in reg.to_be_bytes() { assert!(touch.write(byte)); }
+            assert!(touch.start(true));
+            assert_eq!(touch.read(), expected);
+            touch.stop();
+
+            let (_, _, other) = ports.iter_mut().find(|(bus, addr, _)| *bus == 1 && *addr == second).unwrap();
+            assert!(!other.start(false));
+            assert_eq!(board.active_panel() == Panel::St7123, first == 0x55);
+        }
+    }
 
     #[test]
     fn ili9881c_page_one_reaches_the_host_receive_fifo() {

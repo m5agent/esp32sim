@@ -406,7 +406,7 @@ pub fn run_cli(default_chip: &str) {
     }
     if o.usb_msc_image.is_some() && !matches!(o.chip.as_str(), "p4" | "esp32p4") { usage_error("--usb-msc-image requires the P4"); }
     if o.service_stereo && (o.service_fd.is_none() || !matches!(o.chip.as_str(), "p4" | "esp32p4")
-        || !matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123"))
+        || !matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto"))
     {
         usage_error("--service-stereo requires a Tab5 service session");
     }
@@ -896,7 +896,7 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
         let image = std::fs::read(path).unwrap_or_else(|e| usage_error(&format!("--usb-msc-image: {e}")));
         m.bus.periph.usb_otg.set_msc_image(image).unwrap_or_else(|e| usage_error(&format!("--usb-msc-image: {e}")));
     }
-    let tab5 = matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-dsi-only");
+    let tab5 = matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto" | "m5stack-tab5-dsi-only");
     if let Some(mb) = o.psram_mb.or(tab5.then_some(32)) { m.bus.set_psram_size(mb << 20).unwrap(); }
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
