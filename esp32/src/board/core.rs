@@ -440,7 +440,14 @@ impl BoardModel for Core {
         if self.kind.basic() { return; }
         // FT6336 extends below the 240-row glass. M5Unified maps those
         // coordinates to the capacitive A/B/C buttons.
-        self.points.lock().unwrap()[0] = down.then_some((x.min(319), y.min(if self.kind == CoreKind::Tough { 239 } else { 279 })));
+        let x = x.min(319);
+        let point = if self.kind == CoreKind::Tough {
+            // Map upright capture coordinates back to the CHSC6540 axes.
+            (319 - x, 239 - y.min(239))
+        } else {
+            (x, y.min(279))
+        };
+        self.points.lock().unwrap()[0] = down.then_some(point);
     }
 
     fn touch_irq(&self) -> Option<(u8, bool)> {
@@ -573,7 +580,7 @@ mod tests {
         assert_eq!(board.touch_irq(), Some((39, false)));
         let point = read(&mut touch, 2, 5);
         assert_eq!(point[0], 1);
-        assert_eq!([point[1] & 15, point[2], point[3] & 15, point[4]], [1, 44, 0, 239]);
+        assert_eq!([point[1] & 15, point[2], point[3] & 15, point[4]], [0, 19, 0, 0]);
         board.touch(0, 0, false);
         assert_eq!(board.touch_irq(), Some((39, true)));
         assert_eq!(read(&mut touch, 2, 1), [0]);
