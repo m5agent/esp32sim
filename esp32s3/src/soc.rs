@@ -245,6 +245,7 @@ impl esp_soc::SocBus for SocBus {
         esp_periph::Dispatch::refresh_optional(p, periph::USB_OTG_BLOCK);
         p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
+        self.reset_cache_heap();
         self.invalidate_tlb();
         self.reset_approximate_cache();
         self.attach_board_devices();
