@@ -32,6 +32,12 @@ impl Ft5x06 {
         chip
     }
 
+    /// CHSC6540 uses the same point offsets as FT6336U in M5GFX,
+    /// with a separate probe address and no FocalTech identification registers.
+    pub fn chsc6540(points: Ft5x06Points) -> Self {
+        Self { regs: [0; 256], ptr: 0, first: true, points, limit: 2, reads: 0 }
+    }
+
     /// TD_STATUS and the point records, from the fingers down now. The records are packed: the
     /// n-th finger down is the n-th record, its touch ID its slot.
     fn latch(&mut self) {

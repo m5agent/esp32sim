@@ -23,7 +23,7 @@ const LCD_ID: [u8; 3] = [0xe3, 0, 0]; // ILI9342C V102 §8.2.3, RDDID
 const LCD_ID4: [u8; 3] = [0, 0x93, 0x42]; // ILI9342C V102, RDID4
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoreKind { Basic, Core2, Core2Axp192 }
+pub(crate) enum CoreKind { Basic, Core2, Core2Axp192, Tough }
 
 impl CoreKind {
     fn basic(self) -> bool { self == Self::Basic }
@@ -35,6 +35,7 @@ impl CoreKind {
             Self::Basic => "m5stack-basic-v27",
             Self::Core2 => "m5stack-core2",
             Self::Core2Axp192 => "m5stack-core2-axp192",
+            Self::Tough => "m5stack-tough",
         }
     }
 }
@@ -70,15 +71,19 @@ impl Power {
         }
     }
 
-    fn rails(&self) -> Rails {
+    fn rails(&self, kind: CoreKind) -> Rails {
         match self {
             Self::Basic(_) => Rails { logic: true, reset: false, light: true, speaker: true, motor_mv: 0 },
             Self::Axp192(dev) => {
                 let d = dev.borrow();
                 let ldo = d.reg(0x12);
-                Rails { logic: ldo & 4 != 0, reset: d.reg(0x96) & 2 == 0, light: d.reg(0x28) >> 4 != 0,
+                let ldo3 = d.reg(0x28) & 15;
+                let tough = kind == CoreKind::Tough;
+                // M5GFX Light_M5Tough enables LDO3, with visible light at 2.5 V.
+                let light = if tough { ldo & 8 != 0 && ldo3 >= 7 } else { d.reg(0x28) >> 4 != 0 };
+                Rails { logic: ldo & 4 != 0, reset: d.reg(0x96) & 2 == 0, light,
                         speaker: d.reg(0x93) & 7 == 6,
-                        motor_mv: if ldo & 8 != 0 { 1800 + u16::from(d.reg(0x28) & 15) * 100 } else { 0 } }
+                        motor_mv: if !tough && ldo & 8 != 0 { 1800 + u16::from(ldo3) * 100 } else { 0 } }
             }
             Self::Axp2101(dev) => {
                 let d = dev.borrow();
@@ -133,19 +138,23 @@ impl Core {
         let power = match kind {
             CoreKind::Basic => Power::Basic(Rc::default()),
             CoreKind::Core2 => Power::Axp2101(Rc::new(RefCell::new(Axp2101::new(CPU_HZ)))),
-            CoreKind::Core2Axp192 => Power::Axp192(Rc::default()),
+            CoreKind::Core2Axp192 | CoreKind::Tough => Power::Axp192(Rc::default()),
         };
         let rtc = (!kind.basic()).then(|| Rc::new(RefCell::new(Bm8563::new(CPU_HZ))));
         let imu: Option<Shared<Mpu6886>> = (!kind.basic()).then(Rc::default);
         let points = Ft5x06Points::default();
-        let touch = (!kind.basic()).then(|| Rc::new(RefCell::new(Ft5x06::ft6336u(points.clone()))));
+        let touch = match kind {
+            CoreKind::Basic => None,
+            CoreKind::Tough => Some(Rc::new(RefCell::new(Ft5x06::chsc6540(points.clone())))),
+            _ => Some(Rc::new(RefCell::new(Ft5x06::ft6336u(points.clone())))),
+        };
         let ina: Option<Shared<Ina3221>> = (kind == CoreKind::Core2).then(Rc::default);
         let mut ports = vec![power.port()];
         if let Some(dev) = &ina { ports.push((ina3221::ADDRESS, Port(dev.clone()))); }
-        if let Some(dev) = &touch { ports.push((FT5X06_ADDRESS, Port(dev.clone()))); }
+        if let Some(dev) = &touch { ports.push((if kind == CoreKind::Tough { 0x2e } else { FT5X06_ADDRESS }, Port(dev.clone()))); }
         if let Some(dev) = &imu { ports.push((Mpu6886::ADDRESS, Port(dev.clone()))); }
         if let Some(dev) = &rtc { ports.push((BM8563_ADDRESS, Port(dev.clone()))); }
-        let rails = power.rails();
+        let rails = power.rails(kind);
         Self { kind, power, rtc, ina, imu, points, touch, wire: SoftI2c::idle(), ports,
                sd: None, sd_transactions: 0, sd_bit: 0, sd_shift: 0, sd_clock: false, panel: DcsPanel::new(320, 240), spi: SpiBitBang::new(CLK, DATA, kind.cs()),
                cs: true, clk: false, command: 0, read_index: 0, read_at: 0, hardware_read_bits: 0, id_probe: 0, lcd_reset: rails.reset,
@@ -327,7 +336,7 @@ impl BoardModel for Core {
                 if self.light != (duty != 0) { self.light = duty != 0; self.display_version += 1; }
             }
         } else {
-            let rails = self.power.rails();
+            let rails = self.power.rails(self.kind);
             if rails != self.rails {
                 self.set_reset(rails.reset || !rails.logic);
                 if !rails.logic && self.rails.logic {
@@ -420,7 +429,7 @@ impl BoardModel for Core {
         if self.kind.basic() { return; }
         // FT6336 extends below the 240-row glass. M5Unified maps those
         // coordinates to the capacitive A/B/C buttons.
-        self.points.lock().unwrap()[0] = down.then_some((x.min(319), y.min(279)));
+        self.points.lock().unwrap()[0] = down.then_some((x.min(319), y.min(if self.kind == CoreKind::Tough { 239 } else { 279 })));
     }
 
     fn touch_irq(&self) -> Option<(u8, bool)> {
@@ -532,6 +541,37 @@ mod tests {
         assert!(device.write(reg));
         assert!(device.start(true));
         (0..n).map(|_| device.read()).collect()
+    }
+
+    #[test]
+    fn tough_uses_chsc6540_and_ldo3_backlight() {
+        let mut board = Core::new(CoreKind::Tough);
+        assert!(board.ports.iter().all(|(addr, _)| *addr != FT5X06_ADDRESS));
+        let (_, mut touch) = board.ports.iter().find(|(addr, _)| *addr == 0x2e).unwrap().clone();
+        assert_eq!(read(&mut touch, 0, 1), [0]);
+        board.touch(300, 260, true);
+        assert_eq!(board.touch_irq(), Some((39, false)));
+        let point = read(&mut touch, 2, 5);
+        assert_eq!(point[0], 1);
+        assert_eq!([point[1] & 15, point[2], point[3] & 15, point[4]], [1, 44, 0, 239]);
+        board.touch(0, 0, false);
+        assert_eq!(board.touch_irq(), Some((39, true)));
+        assert_eq!(read(&mut touch, 2, 1), [0]);
+
+        let (_, mut pmic) = board.power.port();
+        for (enable, voltage, lit) in [(0x04, 0xff, false), (0x0c, 0xf6, false), (0x0c, 0x07, true)] {
+            pmic.start(false);
+            pmic.write(0x12);
+            pmic.write(enable);
+            pmic.stop();
+            pmic.start(false);
+            pmic.write(0x28);
+            pmic.write(voltage);
+            pmic.stop();
+            let rails = board.power.rails(board.kind);
+            assert_eq!(rails.light, lit);
+            assert_eq!(rails.motor_mv, 0);
+        }
     }
 
     #[test]
