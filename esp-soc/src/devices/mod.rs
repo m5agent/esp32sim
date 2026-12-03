@@ -42,6 +42,7 @@ pub mod pi4ioe5v6408;
 pub mod radio_peer;
 pub mod rx8130;
 pub mod scscl;
+pub mod chain;
 pub mod sh1107;
 pub mod ssd1306;
 pub mod soft_i2c;
