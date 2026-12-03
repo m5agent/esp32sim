@@ -182,6 +182,22 @@ impl<S: Soc> Machine<S> {
                         self.bus.board_command("key-edge", &[&key, &down]);
                     }
                 }
+                "chain-input" if self.bus.board_ref().accepts_command("chain-input") => {
+                    let Some(accessory) = field("accessory") else { continue };
+                    let (index, names): (&str, &[&str]) = match accessory.as_str() {
+                        "encoder" => ("1", &["count", "delta", "button"]),
+                        "joystick" => ("2", &["x", "y", "button"]),
+                        "key" => ("3", &["button"]),
+                        "angle" => ("4", &["value"]),
+                        "tof" => ("5", &["mm"]),
+                        _ => continue,
+                    };
+                    if let Some(values) = names.iter().map(|name| field(name)).collect::<Option<Vec<_>>>() {
+                        let mut args = vec![index, accessory.as_str()];
+                        args.extend(values.iter().map(String::as_str));
+                        self.bus.board_command("chain-input", &args);
+                    }
+                }
                 "plc-key" if self.bus.board_ref().accepts_command("plc-key-edge") => {
                     if let (Some(key), Some(down)) = (field("key"), field("down")) {
                         self.bus.board_command("plc-key-edge", &[&key, &down]);
