@@ -1,4 +1,4 @@
-//! Read-side source changes must reach the CPU even when the following tick is quiet.
+//! USB receive interrupt changes must reach the CPU across reads and quiet ticks.
 use emu_core::Bus;
 use esp_soc::SocBus as _;
 use esp32c6::periph::src;
@@ -45,7 +45,7 @@ fn next_usb_packet_irq_is_presented_after_guest_fifo_read() {
 }
 
 #[test]
-fn fifo_read_widths_preserve_invalidation_until_sync() {
+fn fifo_read_widths_schedule_packet_irq_and_preserve_it_until_sync() {
     for (size, offset) in [(4, 0), (2, 0), (2, 2), (1, 0), (1, 1), (1, 2), (1, 3)] {
         let mut m = queued_packet();
         match size {
@@ -53,6 +53,8 @@ fn fifo_read_widths_preserve_invalidation_until_sync() {
             2 => { m.bus.read16(FIFO + offset).unwrap(); }
             _ => { m.bus.read8(FIFO + offset).unwrap(); }
         }
+        assert!(!m.bus.periph.usb.irq(), "packet two must wait for a clock tick");
+        m.bus.tick(1);
         assert!(m.bus.periph.usb.irq());
         assert!(m.bus.irq_dirty, "width {size}, offset {offset}");
         m.bus.read32(FIFO + 4).unwrap(); // unrelated read cannot lose an invalidation
