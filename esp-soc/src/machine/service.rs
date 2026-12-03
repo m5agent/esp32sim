@@ -5,7 +5,17 @@ use crate::json::Json;
 impl<S: Soc> Machine<S> {
     pub(super) fn service_microphone_load(&mut self) -> bool {
         let board = self.bus.board_ref();
-        if !matches!(board.name(), "m5stack-cardputer" | "m5stack-cardputer-adv") { return false; }
+        if !matches!(
+            board.name(),
+            "m5stack-cardputer"
+                | "m5stack-cardputer-adv"
+                | "m5stack-atom-echo"
+                | "m5stack-atom-echos3r"
+                | "m5stack-atomu"
+                | "m5stack-stackchan"
+        ) {
+            return false;
+        }
         let Some(codec) = board.i2s_codecs() else { return false; };
         // Only load the known fixture in the private session directory.
         let Some(flash) = &self.host.service_flash_out else { return false; };
