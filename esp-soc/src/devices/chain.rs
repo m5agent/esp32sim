@@ -43,6 +43,9 @@ impl ChainInput {
 pub struct ChainBus {
     nodes: Vec<ChainInput>,
     request: Vec<u8>,
+    enumerations: u64,
+    type_reads: u64,
+    encoder_reads: u64,
 }
 
 fn checksum(body: &[u8]) -> u8 {
@@ -60,8 +63,12 @@ fn frame(index: u8, command: u8, payload: &[u8]) -> Vec<u8> {
 impl ChainBus {
     pub fn new(mut nodes: Vec<ChainInput>) -> Self {
         nodes.truncate(254);
-        Self { nodes, request: Vec::new() }
+        Self { nodes, request: Vec::new(), enumerations: 0, type_reads: 0, encoder_reads: 0 }
     }
+
+    pub fn enumerations(&self) -> u64 { self.enumerations }
+    pub fn type_reads(&self) -> u64 { self.type_reads }
+    pub fn encoder_reads(&self) -> u64 { self.encoder_reads }
 
     pub fn reset_receiver(&mut self) { self.request.clear(); }
 
@@ -109,6 +116,14 @@ impl ChainBus {
                 (1..=254, _, []) => self.nodes.get_mut(usize::from(index - 1)).and_then(|node| node.read(command)),
                 _ => None,
             };
+            if reply.is_some() {
+                match command {
+                    0xfe => self.enumerations += 1,
+                    0xfb => self.type_reads += 1,
+                    0x10 => self.encoder_reads += 1,
+                    _ => {}
+                }
+            }
             self.request.drain(..end + 2);
             return reply.map(|data| frame(index, command, &data));
         }

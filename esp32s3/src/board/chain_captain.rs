@@ -105,11 +105,26 @@ impl BoardModel for ChainCaptain {
     fn released_inputs(&mut self) -> Vec<u8> { self.lcd.released().into_iter().collect() }
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
         let frame = if self.lcd_active && self.lcd.visible() {
-            self.lcd.lcd.gram[..240 * 240].iter().map(|&pixel| {
+            self.lcd.lcd.gram[..240 * 240].iter().rev().map(|&pixel| {
                 if self.lcd.lcd.inverted { !pixel } else { pixel }
             }).collect()
         } else { vec![0; 240 * 240] };
         Some((240, 240, frame, self.lcd.version()))
+    }
+    fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
+        use esp_soc::json::Json;
+        let ioe = self.ioe.borrow();
+        let duty = |channel| Json::Int(ioe.pwm(channel).map_or(0, |(_, duty)| i64::from(duty)));
+        vec![
+            ("/board/pmic", self.power.service_state(None)),
+            ("/board/chain", Json::object([
+                ("powered", Json::Bool(self.chain_powered())),
+                ("enumerations", Json::Int(self.chain.enumerations() as i64)),
+                ("type-reads", Json::Int(self.chain.type_reads() as i64)),
+                ("encoder-reads", Json::Int(self.chain.encoder_reads() as i64)),
+            ])),
+            ("/board/rgb", Json::object([("red", duty(3)), ("green", duty(1)), ("blue", duty(0))])),
+        ]
     }
     fn display_version(&self) -> u64 { self.lcd.version() }
     fn display_frames(&self) -> u64 { self.lcd.lcd.frames }
