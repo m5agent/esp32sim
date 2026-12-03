@@ -201,11 +201,11 @@ impl BoardModel for PaperParallel {
             // row. It neither advances the scan nor restarts qualification.
             let row_latched = std::mem::take(&mut self.row_latched);
             self.panel.shift(bytes);
-            // The pinned PaperS3 waveform sends 240 source bytes plus 16
+            // The FastEPD waveform sends 240 source bytes plus 16
             // padding bytes. Require matching DMA rows separated by LE;
             // SPV timing and steady-state LE/DMA ordering alone are shared
             // with the legacy path and can be stretched by guest scheduling.
-            if !self.diy && bytes.len() == 256 {
+            if bytes.len() == 256 {
                 if row_latched { self.padded_rows = self.padded_rows.saturating_add(1); }
                 if self.padded_rows >= 4 {
                     self.panel.enable_pipelined_scan();
@@ -217,7 +217,7 @@ impl BoardModel for PaperParallel {
             // Compatibility assumption pending a hardware last-row trace:
             // the last DMA row remains driven at SPV, rail loss, or dwell.
             // A normal LE edge cancels the deadline.
-            if !self.diy && self.panel.has_pipeline_tail() {
+            if self.panel.has_pipeline_tail() {
                 self.panel_dwell = Some(self.cycle.saturating_add(CPU_HZ / 500));
             }
         }
@@ -288,35 +288,34 @@ impl BoardModel for PaperParallel {
         self.diy.then(|| !self.pmic.lock().unwrap().power_off_requested)
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
-        if !self.diy {
-            return [self.panel_dwell, self.panel_idle, self.panel_terminal, self.publication_deadline()]
-                .into_iter().flatten().min();
-        }
-        self.pmic.lock().unwrap().power_deadline()
+        let pmic = self.diy.then(|| self.pmic.lock().unwrap().power_deadline()).flatten();
+        [self.panel_dwell, self.panel_idle, self.panel_terminal, self.publication_deadline(), pmic]
+            .into_iter().flatten().min()
     }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         self.cycle = cycle;
         if self.diy {
             self.pmic.lock().unwrap().advance_power_timer(cycle);
             self.sync_panel_power();
-        } else {
-            if let Some(deadline) = self.panel_dwell.filter(|&deadline| cycle >= deadline) {
-                self.panel_dwell = None;
-                let discharge = self.panel.pipeline_discharge_id();
-                self.panel.finish_pipeline_scan();
-                self.notice_panel_discharge(discharge, deadline.saturating_sub(CPU_HZ / 500), true);
-            }
-            if self.panel_terminal.is_some_and(|deadline| cycle >= deadline) {
-                self.panel_terminal = None;
-                self.publish_panel_candidate(cycle);
-            }
-            self.publish_if_overdue(cycle);
-            if self.panel_idle.is_some_and(|deadline| cycle >= deadline) {
-                self.panel_idle = None;
-                let version = self.panel.version;
-                self.panel.settle_pipeline_refresh();
-                if self.panel.version != version { self.panel_last_publish = Some(cycle); }
-            }
+        }
+        if let Some(deadline) = self.panel_dwell.filter(|&deadline| cycle >= deadline) {
+            self.panel_dwell = None;
+            let discharge = self.panel.pipeline_discharge_id();
+            self.panel.finish_pipeline_scan();
+            self.notice_panel_discharge(discharge, deadline.saturating_sub(CPU_HZ / 500), true);
+        }
+        if self.panel_terminal.is_some_and(|deadline| cycle >= deadline) {
+            self.panel_terminal = None;
+            self.publish_panel_candidate(cycle);
+        }
+        self.publish_if_overdue(cycle);
+        if self.panel_idle.is_some_and(|deadline| cycle >= deadline) {
+            self.panel_idle = None;
+            let version = self.panel.version;
+            self.panel.settle_pipeline_refresh();
+            if self.panel.version != version { self.panel_last_publish = Some(cycle); }
+        }
+        if !self.diy {
             self.imu.cycle.store(cycle, std::sync::atomic::Ordering::Relaxed);
             self.rtc.borrow_mut().advance_to(cycle);
             self.sync_touch_irq();
@@ -401,21 +400,24 @@ mod tests {
 
     #[test]
     fn pipelined_last_row_reaches_the_frame_through_board_dwell() {
-        let mut board = PaperParallel::new(false);
-        let end = scan(&mut board, 10, 0, 0x55);
-        let dwell = board.next_deadline().expect("pipelined final row dwell");
-        board.advance_to(dwell);
-        assert_eq!(board.panel.latched_lines, 539);
-        assert_eq!(board.panel.scans, 1);
-        assert_eq!(board.panel.version, 0);
-        scan(&mut board, 10, dwell.max(end) + 1, 0);
-        board.advance_to(board.next_deadline().expect("neutral final row dwell"));
-        assert_eq!(board.panel.version, 0);
-        board.advance_to(board.next_deadline().expect("refresh idle deadline"));
-        assert_eq!(board.panel.latched_lines, 1078);
-        assert_eq!(board.panel.version, 1);
-        assert_eq!(board.panel.frame[0], 0xad55);
-        assert_eq!(board.panel.frame[1], 0xffff);
+        for diy in [false, true] {
+            let mut board = PaperParallel::new(diy);
+            if diy { board.pmic.lock().unwrap().driven_high = 4; }
+            let end = scan(&mut board, 10, 0, 0x55);
+            let dwell = board.next_deadline().expect("pipelined final row dwell");
+            board.advance_to(dwell);
+            assert_eq!(board.panel.latched_lines, 539);
+            assert_eq!(board.panel.scans, 1);
+            assert_eq!(board.panel.version, 0);
+            scan(&mut board, 10, dwell.max(end) + 1, 0);
+            board.advance_to(board.next_deadline().expect("neutral final row dwell"));
+            assert_eq!(board.panel.version, 0);
+            board.advance_to(board.next_deadline().expect("refresh idle deadline"));
+            assert_eq!(board.panel.latched_lines, 1078);
+            assert_eq!(board.panel.version, 1);
+            assert_eq!(board.panel.frame[0], 0xad55);
+            assert_eq!(board.panel.frame[1], 0xffff);
+        }
     }
     #[test]
     fn legacy_preamble_jitter_can_steal_delayed_final_le() {
