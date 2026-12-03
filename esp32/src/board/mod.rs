@@ -12,6 +12,7 @@ pub(crate) mod stickc;
 mod stickc_panel;
 mod m5stick;
 mod m5paper;
+mod timercam;
 pub mod ulanzi;
 pub mod cyd;
 
@@ -28,6 +29,7 @@ pub fn make_board(name: &str) -> Option<esp_soc::Board> {
         "none" | "bare" | "esp32dev" => Some(Box::new(esp_soc::NoBoard)),
         "ttgo-tdisplay" | "tdisplay" => Some(Box::new(TtgoTDisplay::new())),
         "ai-thinker-cam" | "esp32cam" => Some(Box::new(aithinker::AiThinkerCam::default())),
+        "m5stack-timercamera" => Some(Box::new(timercam::TimerCamera::default())),
         "m5stack-m5paper" => Some(Box::new(m5paper::M5Paper::new())),
         "m5stack-m5stick" => Some(Box::new(m5stick::M5Stick::new())),
         "cyd" | "esp32-2432s028" => Some(Box::new(cyd::Cyd::new())),
