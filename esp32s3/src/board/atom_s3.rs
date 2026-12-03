@@ -129,7 +129,9 @@ impl AtomS3 {
         });
         let lp = (r && panel.is_some()).then(|| Rc::new(RefCell::new(Lp5562::default())));
         let audio = (model == AtomBoard::Voice).then(Es8311::new);
-        let rgb = matches!(model, AtomBoard::Lite | AtomBoard::U).then(|| Ws2812Chain::new(1));
+        // AtomS3 schematic v1.0, U3: GPIO35 drives SK_DIN on the WS2812.
+        let rgb = matches!(model, AtomBoard::S3 | AtomBoard::S3Gc9107 | AtomBoard::Lite | AtomBoard::U)
+            .then(|| Ws2812Chain::new(1));
         let wire = (r || mpu.is_some()).then(|| {
             let mut wire = Wire::new(if r { (45, 0) } else { (38, 39) });
             if let Some(d) = &mpu { wire.devices.push((Mpu6886::ADDRESS, d.clone())); }
@@ -192,7 +194,7 @@ impl BoardModel for AtomS3 {
     fn released_inputs(&mut self) -> Vec<u8> { std::mem::take(&mut self.releases) }
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let mut levels = vec![(41, true)];
-        if self.rgb.is_some() { levels.extend([(16, true), (self.model.ir(), false)]); }
+        if matches!(self.model, AtomBoard::Lite | AtomBoard::U) { levels.extend([(16, true), (self.model.ir(), false)]); }
         levels.extend(self.drive.iter().enumerate().filter_map(|(pin, state)| state.map(|v| (pin as u8, v))));
         levels
     }
