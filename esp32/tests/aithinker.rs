@@ -368,6 +368,22 @@ fn c6_power_clock_and_sensor_stop_cancel_and_restart_vsync() {
     assert!(bus.board.next_deadline().is_some());
 }
 #[test]
+fn legacy_camera_href_routes_to_h_enable() {
+    let mut bus = running();
+    receiver(&mut bus);
+    bus.board.set_camera_picture(picture([255, 0, 0])).unwrap();
+
+    put(&mut bus, 0x3ff4_4130 + 4 * 190, 0);
+    put(&mut bus, 0x3ff4_4130 + 4 * 192, 0x80 | 23);
+    assert_eq!(*bus.camera_routed_frame().unwrap().2, [248, 0].repeat(16));
+
+    put(&mut bus, 0x3ff4_4130 + 4 * 192, 0xc0 | 23);
+    assert!(bus.camera_routed_frame().is_none());
+    put(&mut bus, 0x3ff4_4130 + 4 * 192, 0x80 | 5);
+    assert!(bus.camera_routed_frame().is_none());
+}
+
+#[test]
 fn c6_physical_routes_inversion_and_reconfiguration() {
     let mut bus = running(); receiver(&mut bus);
     bus.board.set_camera_picture(picture([255,0,0])).unwrap();
