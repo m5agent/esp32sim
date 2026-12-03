@@ -1,4 +1,4 @@
-//! K001-V27 and K010/K010-V11. Pin assignments and probe sequences follow
+//! K001-V27, K006-V26, K007-V26 and K010/K010-V11. Pin assignments and probe sequences follow
 //! M5GFX 28d47949 esp32_d0wdq6.inl, M5Unified 96576a14 and the M5Stack schematics.
 use std::{cell::RefCell, rc::Rc};
 use esp_periph::{i2c::I2cDevice, sdmmc::{SdCard, SpiSdCard}};
@@ -23,16 +23,27 @@ const LCD_ID: [u8; 3] = [0xe3, 0, 0]; // ILI9342C V102 §8.2.3, RDDID
 const LCD_ID4: [u8; 3] = [0, 0x93, 0x42]; // ILI9342C V102, RDID4
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoreKind { Basic, Core2, Core2Axp192, Tough }
+pub(crate) enum CoreKind { Basic, M5GoV26, FireV26, Core2, Core2Axp192, Tough }
 
 impl CoreKind {
-    fn basic(self) -> bool { self == Self::Basic }
+    fn basic(self) -> bool { matches!(self, Self::Basic | Self::M5GoV26 | Self::FireV26) }
+    fn go_base(self) -> bool { matches!(self, Self::M5GoV26 | Self::FireV26) }
+    // M5GO Bottom connects the ten SK6812 LEDs to GPIO15.
+    fn rgb_pin(self) -> Option<u8> {
+        match self {
+            Self::Basic => None,
+            Self::M5GoV26 | Self::FireV26 => Some(15),
+            _ => Some(25),
+        }
+    }
     fn cs(self) -> u8 { if self.basic() { 14 } else { 5 } }
     fn dc(self) -> u8 { if self.basic() { 27 } else { 15 } }
     fn miso(self) -> u8 { if self.basic() { 19 } else { 38 } }
     fn name(self) -> &'static str {
         match self {
             Self::Basic => "m5stack-basic-v27",
+            Self::M5GoV26 => "m5stack-m5go-v26",
+            Self::FireV26 => "m5stack-fire-v26",
             Self::Core2 => "m5stack-core2",
             Self::Core2Axp192 => "m5stack-core2-axp192",
             Self::Tough => "m5stack-tough",
@@ -136,15 +147,15 @@ pub(crate) struct Core {
 impl Core {
     pub(crate) fn new(kind: CoreKind) -> Self {
         let power = match kind {
-            CoreKind::Basic => Power::Basic(Rc::default()),
+            CoreKind::Basic | CoreKind::M5GoV26 | CoreKind::FireV26 => Power::Basic(Rc::default()),
             CoreKind::Core2 => Power::Axp2101(Rc::new(RefCell::new(Axp2101::new(CPU_HZ)))),
             CoreKind::Core2Axp192 | CoreKind::Tough => Power::Axp192(Rc::default()),
         };
         let rtc = (!kind.basic()).then(|| Rc::new(RefCell::new(Bm8563::new(CPU_HZ))));
-        let imu: Option<Shared<Mpu6886>> = (!kind.basic()).then(Rc::default);
+        let imu: Option<Shared<Mpu6886>> = (kind != CoreKind::Basic).then(Rc::default);
         let points = Ft5x06Points::default();
         let touch = match kind {
-            CoreKind::Basic => None,
+            CoreKind::Basic | CoreKind::M5GoV26 | CoreKind::FireV26 => None,
             CoreKind::Tough => Some(Rc::new(RefCell::new(Ft5x06::chsc6540(points.clone())))),
             _ => Some(Rc::new(RefCell::new(Ft5x06::ft6336u(points.clone())))),
         };
@@ -437,11 +448,11 @@ impl BoardModel for Core {
     }
 
     fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
-        if !self.kind.basic() && pin == 25 { self.rgb.from_bits(bits); }
+        if self.kind.rgb_pin() == Some(pin) { self.rgb.from_bits(bits); }
     }
 
     fn leds(&self) -> Option<(&[[u8; 3]], u64)> {
-        (!self.kind.basic()).then_some((&self.rgb.leds, self.rgb.updates))
+        self.kind.rgb_pin().map(|_| (self.rgb.leds.as_slice(), self.rgb.updates))
     }
 
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
@@ -509,10 +520,14 @@ impl BoardModel for Core {
     }
 
     fn service_state(&self) -> Vec<(&'static str, esp_soc::json::Json)> {
-        match &self.power {
+        let mut state = match &self.power {
             Power::Basic(chip) => vec![("ip5306", chip.borrow().service_state())],
             _ => Vec::new(),
+        };
+        if self.kind.go_base() {
+            if let Some(imu) = &self.imu { state.push(("imu", imu.borrow().service_state())); }
         }
+        state
     }
 
     fn report(&self) -> String {
@@ -522,7 +537,7 @@ impl BoardModel for Core {
                 self.name(), self.id_probe, p.frames, p.pixels_written, p.madctl, p.on, p.sleeping,
                 if self.kind.basic() { self.light } else { self.rails.light }, self.sd_transactions, touch_reads,
                 self.motor_changes, self.motor_min, self.motor_max, self.rgb.updates);
-        if !self.kind.basic() {
+        if self.kind.rgb_pin().is_some() {
             let [red, green, blue] = self.rgb.leds[0];
             let uniform = self.rgb.leds.iter().all(|pixel| *pixel == [red, green, blue]);
             report.push_str(&format!(" rgb_pixels={} rgb_first={red:02x}{green:02x}{blue:02x} rgb_uniform={uniform}", self.rgb.leds.len()));
