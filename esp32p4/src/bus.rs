@@ -458,7 +458,7 @@ impl SocBus {
         self.board_power = self.board.soc_powered();
         // Original Tab5 models the 4.00a HS identity measured on P4 in TinyUSB
         // 0.21.0~2 dwc2_info.py and required by ESP-IDF 858a988d usb_dwc_hal.c.
-        if matches!(self.board.name(), "m5stack-tab5" | "m5stack-tab5-st7123") && self.wafer.0 < 3 {
+        if matches!(self.board.name(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto") && self.wafer.0 < 3 {
             self.periph.usb_otg.cfg.gsnpsid = 0x4f54_400a;
         }
         for (bus, address, device) in self.board.i2c_devices() {
