@@ -191,15 +191,18 @@ fn secondary_release_cannot_escape_power_down() {
 }
 
 #[test]
-fn light_sleep_does_not_enter_deep_sleep() {
+fn light_sleep_holds_cores_and_resumes_without_reset() {
     let mut m = machine();
     m.bus.write32(RTC + 0x84, 0).unwrap();
     m.bus.write32(RTC + 0x18, 1 << 31).unwrap();
     let before = m.insns();
     m.run(128);
-    assert!(m.insns() > before);
+    assert_eq!(m.insns(), before);
     m.bus.gpio_set_input(0, false);
     assert!(!m.bus.sw_reset());
+    assert_eq!(m.bus.read32(RTC + 0x38).unwrap() & 0x7ff, 1);
+    m.run(128);
+    assert!(m.insns() > before);
 }
 
 struct UnitCost;
