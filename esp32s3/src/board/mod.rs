@@ -73,6 +73,7 @@ mod cores3_finger;
 mod cores3_fingerprint2;
 mod cores3_uart_examples;
 mod stackchan;
+mod chain_captain;
 pub mod waveshare_amoled18;
 pub mod waveshare_cam;
 pub mod waveshare_lcd4b;
@@ -109,6 +110,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "m5stack-cardputer-adv+lora868" => Some(Box::new(CardputerAdv::new().with_web_cap("lora868").ok()?)),
         "dial" | "m5stack-dial" => Some(Box::new(dial::Dial::new())),
         "stackchan" | "m5stack-stackchan" => Some(Box::new(Cores3::stackchan())),
+        "chain-captain" | "m5stack-chain-captain" => Some(Box::new(chain_captain::ChainCaptain::new())),
         "stamplc" | "m5stack-stamplc" => Some(Box::new(stamplc::StamPlc::new())),
         "cores3" | "m5stack-cores3" => Some(Box::new(Cores3::new())),
         "m5stack-cores3+cardkb" => Some(Box::new(Cores3::new().with_cardkb())),
