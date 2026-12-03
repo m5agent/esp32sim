@@ -18,6 +18,8 @@ pub use tdisplay::*;
 
 pub fn make_board(name: &str) -> Option<esp_soc::Board> {
     match name {
+        "m5stack-m5go-v26" => Some(Box::new(core::Core::new(core::CoreKind::M5GoV26))),
+        "m5stack-fire-v26" => Some(Box::new(core::Core::new(core::CoreKind::FireV26))),
         "m5stack-basic-v27" => Some(Box::new(core::Core::new(core::CoreKind::Basic))),
         "m5stack-core2" => Some(Box::new(core::Core::new(core::CoreKind::Core2))),
         "m5stack-tough" => Some(Box::new(core::Core::new(core::CoreKind::Tough))),
