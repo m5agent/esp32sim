@@ -66,3 +66,5 @@ pub use spi_bitbang::SpiBitBang;
 pub use ws2812::Ws2812Chain;
 
 pub mod lp5562;
+
+pub mod it8951;

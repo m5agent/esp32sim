@@ -81,6 +81,7 @@ pub struct SocBus {
     pub(crate) pins_active: bool,
     pub ble: esp_soc::ble::vhci::Ble,
     pub(crate) deep_sleep: bool,
+    pub(crate) light_sleep: bool,
     pub(crate) board_power: Option<bool>,
     // One allocation shared by CPU translation and the command adapter (no flat CPU window).
     pub(crate) psram: Vec<u8>,
@@ -110,7 +111,7 @@ impl SocBus {
             clock_half: 0,
             pins_active: false,
             ble: Default::default(),
-            deep_sleep: false,
+            deep_sleep: false, light_sleep: false,
             board_power: None,
             psram: Vec::new(),
         }
@@ -327,7 +328,7 @@ impl SocBus {
         // IDF v5.5.4 rtc_cntl_reg.h:247-252,1281-1287: SLEEP_EN and
         // DIG_PWC.DG_WRAP_PD_EN distinguish deep sleep from light sleep.
         if a == 0x3ff4_8018 && v & (1 << 31) != 0 {
-            self.enter_deep_sleep();
+            self.enter_rtc_sleep();
         }
         if self.pins_active {
             if let Some(port) = [0x3ff4_0000, 0x3ff5_0000, 0x3ff6_e000].iter().position(|&base| a == base) {
@@ -703,7 +704,7 @@ impl Bus for SocBus {
         if self.board_power == Some(false) { return u32::from(self.irq_dirty); }
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
-        if self.deep_sleep { self.timer_wake(); }
+        if self.deep_sleep || self.light_sleep { self.timer_wake(); }
         self.i2s_step(elapsed);
         self.flush_rmt();
         self.flush_gpio();
