@@ -416,10 +416,10 @@ fn spi2_and_gdma_writes_dirty_interrupts_only_when_their_sources_change() {
 
 /// Review (mmio blocker): timed SPI2 submission collects its descriptors through the bus, and a
 /// descriptor word can be a device register. Here the EOF descriptor sits in unmodelled register
-/// storage just below USB Serial/JTAG, so its next word pops the USB FIFO, presents the queued
-/// packet and raises RECV_PKT: interrupts must be dirty at submission, not at the wire deadline.
+/// storage just below USB Serial/JTAG, so its next word pops the USB FIFO.
+/// The next packet arrives on a clock tick independent of the SPI wire deadline.
 #[test]
-fn timed_spi2_descriptor_collection_dirties_interrupts() {
+fn timed_spi2_descriptor_read_schedules_usb_packet_interrupt() {
     const DATA: u32 = 0x3fc9_0200;
     const DESC: u32 = 0x6003_7ff8; // + 8 is the USB Serial/JTAG FIFO
     const LINE: u32 = 5;
@@ -445,9 +445,13 @@ fn timed_spi2_descriptor_collection_dirties_interrupts() {
     bus.irq_dirty = false;
     bus.write32(SPI2, 1 << 24).unwrap();
     assert!(bus.spi2_scheduled.is_some() && bus.periph.spi2.transfers == 0, "still on the wire");
-    assert_eq!(bus.periph.usb.rx.iter().copied().collect::<Vec<_>>(), [0x22], "the next word read the FIFO");
+    assert!(bus.periph.usb.rx.is_empty(), "descriptor collection drained the FIFO");
+    assert!(!bus.periph.usb.irq(), "the queued packet has not arrived yet");
+    bus.tick(1);
+    bus.flush_ticks(); // apply the next peripheral cycle before the wire deadline
+    assert_eq!(bus.periph.usb.rx.iter().copied().collect::<Vec<_>>(), [0x22]);
     assert!(bus.periph.usb.irq(), "the queued packet raised RECV_PKT");
-    assert!(bus.irq_dirty && bus.block_break(), "USB moved during submission: interrupts are dirty now");
+    assert!(bus.irq_dirty && bus.block_break(), "the next USB packet dirties the interrupt route");
     assert!(refresh(&mut bus));
     assert_ne!(bus.periph.cpu_lines_both().0 & (1 << LINE), 0);
 }
