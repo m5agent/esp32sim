@@ -63,6 +63,8 @@ impl ChainBus {
         Self { nodes, request: Vec::new() }
     }
 
+    pub fn reset_receiver(&mut self) { self.request.clear(); }
+
     pub fn inject(&mut self, index: u8, input: ChainInput) -> bool {
         let Some(node) = index.checked_sub(1).and_then(|offset| self.nodes.get_mut(usize::from(offset))) else { return false };
         if node.kind() != input.kind() { return false; }
