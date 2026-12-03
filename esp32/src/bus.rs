@@ -414,7 +414,8 @@ impl SocBus {
     /// Qualify a camera frame for I2S0's parallel receiver. No FIFO or DMA work
     /// occurs here. esp32-camera v2.1.4 ll_cam.c:350-395 and IDF v4.4.7
     /// gpio_sig_map.h define D0=140, WS/PCLK=28, H/V_SYNC=190/191,
-    /// H_ENABLE=192 (constant high). A fixed sensor's inverted data lines
+    /// H_ENABLE=192 (constant high). Older camera drivers route HREF to
+    /// H_ENABLE and leave H_SYNC disconnected. A fixed sensor's inverted data lines
     /// invert the actual bytes; inverted control polarities are unsupported.
     pub fn camera_routed_frame(&mut self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
         if !self.periph.i2s[0].clock_enabled { return None; }
@@ -422,11 +423,15 @@ impl SocBus {
         if !rx.started || rx.reset || !rx.slave || !rx.descriptor_enabled || !rx.fifo_mode_forced || ![1, 3].contains(&rx.fifo_mode) { return None; }
         let pins = self.board.camera_dvp_pins()?;
         let gpio = &self.periph.gpio;
-        for (signal, pin) in [(28, pins[8]), (190, pins[9]), (191, pins[10])] {
+        for (signal, pin) in [(28, pins[8]), (191, pins[10])] {
             if gpio.matrix_input_route(signal) != Some((pin, false)) { return None; }
         }
         let enable = gpio.gpio.func_in_sel[192];
-        if ![0x30, 0x38].contains(&(enable & 0x3f)) || gpio.signal_input(192) != Some(true) { return None; }
+        let href_on_sync = gpio.matrix_input_route(190) == Some((pins[9], false))
+            && [0x30, 0x38].contains(&(enable & 0x3f)) && gpio.signal_input(192) == Some(true);
+        let href_on_enable = gpio.matrix_input_route(190).is_none()
+            && gpio.matrix_input_route(192) == Some((pins[9], false));
+        if !href_on_sync && !href_on_enable { return None; }
         let mut invert = 0u8;
         for (bit, pin) in pins[..8].iter().enumerate() {
             let (actual, inverted) = gpio.matrix_input_route(140 + bit)?;

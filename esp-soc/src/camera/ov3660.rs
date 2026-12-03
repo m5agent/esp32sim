@@ -20,11 +20,22 @@ impl Ov3660 {
         match address { 0x300a => 0x36, 0x300b => 0x60, _ => self.regs.get(&address).copied().unwrap_or(0) }
     }
     fn word(&self, address: u16) -> u32 { u16::from_be_bytes([self.reg(address), self.reg(address + 1)]) as u32 }
-    fn size(&self) -> (u32, u32) { (self.word(0x3808), self.word(0x380a)) }
+    pub fn size(&self) -> (u32, u32) { (self.word(0x3808), self.word(0x380a)) }
     pub fn set_camera_picture(&mut self, p: Picture) -> Result<(), &'static str> { self.source.set_camera_picture(p) }
     pub fn set_camera_jpeg(&mut self, jpeg: Jpeg) -> Result<(), JpegError> { self.source.set_camera_jpeg(jpeg, self.size()) }
     pub fn set_test_pattern(&mut self, seed: Option<u32>) { self.source.set_test_pattern(seed); }
     pub fn camera_preview(&self, w: u32, h: u32) -> Option<Vec<u8>> { self.source.camera_preview(w, h) }
+    pub fn streaming(&self) -> bool {
+        let (width, height) = self.size();
+        self.reg(0x3008) & 0x40 == 0 && width != 0 && height != 0
+    }
+
+    pub fn reset(&mut self) {
+        self.regs.clear();
+        self.address = 0;
+        self.phase = 0;
+    }
+
     pub fn jpeg_enabled(&self) -> bool { self.reg(0x3821) & 0x20 != 0 }
 
     pub fn camera_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
