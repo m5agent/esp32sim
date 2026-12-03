@@ -534,6 +534,8 @@ impl<S: Soc> Machine<S> {
                     true
                 } else { false }
             }
+            ("plc-input", [_, _]) => self.bus.board_command(&op, &args),
+            ("microphone-load", []) => self.service_microphone_load(),
             ("usb-report", bytes) if matches!(bytes.len(), 3 | 8) => self.bus.board_command(&op, &args),
             ("pwrkey" | "battery" | "imu" | "als" | "key" | "key-edge" | "module-llm" |
              "contact" | "usb-hid" | "usb-unplug", _) => self.bus.board_command(&op, &args),

@@ -3,6 +3,19 @@ use super::*;
 use crate::json::Json;
 
 impl<S: Soc> Machine<S> {
+    pub(super) fn service_microphone_load(&mut self) -> bool {
+        let board = self.bus.board_ref();
+        if !matches!(board.name(), "m5stack-cardputer" | "m5stack-cardputer-adv") { return false; }
+        let Some(codec) = board.i2s_codecs() else { return false; };
+        // Only load the known fixture in the private session directory.
+        let Some(flash) = &self.host.service_flash_out else { return false; };
+        let path = flash.with_file_name("microphone-source.wav");
+        let Ok(bytes) = std::fs::read(path) else { return false; };
+        let Ok((rate, frames)) = esp_periph::i2s::parse_wav(&bytes) else { return false; };
+        self.bus.flush_ticks();
+        self.bus.i2s_input(codec.mic_port).is_some_and(|input| input.play(frames, rate).is_ok())
+    }
+
     pub(super) fn service_state_command(&mut self, w: &WebServer, field: &impl Fn(&str) -> Option<String>) -> bool {
         let Some(op) = field("op") else { return false };
         if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "state-snapshot" |
