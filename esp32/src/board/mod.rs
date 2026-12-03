@@ -20,6 +20,7 @@ pub fn make_board(name: &str) -> Option<esp_soc::Board> {
     match name {
         "m5stack-basic-v27" => Some(Box::new(core::Core::new(core::CoreKind::Basic))),
         "m5stack-core2" => Some(Box::new(core::Core::new(core::CoreKind::Core2))),
+        "m5stack-tough" => Some(Box::new(core::Core::new(core::CoreKind::Tough))),
         "m5stack-core2-axp192" => Some(Box::new(core::Core::new(core::CoreKind::Core2Axp192))),
         "none" | "bare" | "esp32dev" => Some(Box::new(esp_soc::NoBoard)),
         "ttgo-tdisplay" | "tdisplay" => Some(Box::new(TtgoTDisplay::new())),

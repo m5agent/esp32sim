@@ -25,7 +25,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, m5stack-cores3, m5stack-stamplc, m5stack-stackchan, m5stack-cardputer, m5stack-cardputer-adv, m5stack-dial, m5stack-sticks3, m5stack-paperdiy, m5stack-papers3, m5stack-papermono, m5stack-papercolor, none;");
     eprintln!("                        m5stack-atoms3[-lite|-gc9107], m5stack-atoms3u, m5stack-atoms3r[-gc9107|-cam|-m12], m5stack-atom-echos3r;");
     eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, m5stack-nanoc6[-enviii], arduino-nesso-n1, none; C61: m5stack-corematrix, none; P4: waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123, m5stack-tab5-dsi-only, none; S31: mosaico, none;");
-    eprintln!("                        classic: m5stack-basic-v27, m5stack-core2[-axp192], m5stack-atom-lite, m5stack-atom-matrix[-v11], m5stack-atomu, m5stack-atom-echo,");
+    eprintln!("                        classic: m5stack-basic-v27, m5stack-core2[-axp192], m5stack-tough, m5stack-atom-lite, m5stack-atom-matrix[-v11], m5stack-atomu, m5stack-atom-echo,");
     eprintln!("                        m5stack-stickc[-plus|-plus-se|-plus2], m5stack-m5stick, m5stack-stickt2, ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, esp32dev, none)");
     eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, Cardputer-ADV 8 / 0, C3, C6 and classic 4 / 0, Basic v2.7 16 / 0, Core2 16 / 8, StickC Plus2 8 / 2, P4 16 / 0, S31 2, mosaico 16 / 16)");
     eprintln!("  --max-seconds S       stop after S emulated seconds (always give one: the run returns)");
@@ -809,14 +809,14 @@ fn setup_c3(o: &Opts) -> esp32c3::Machine {
 }
 
 fn setup_esp32(o: &Opts) -> esp32::Machine {
-    let core2 = matches!(o.board.as_str(), "m5stack-core2" | "m5stack-core2-axp192");
+    let core2 = matches!(o.board.as_str(), "m5stack-core2" | "m5stack-core2-axp192" | "m5stack-tough");
     let plus2 = o.board == "m5stack-stickc-plus2";
     let flash_mb = o.flash_mb.unwrap_or(if core2 || o.board == "m5stack-basic-v27" { 16 } else if plus2 { 8 } else { 4 });
     let mut m = esp32::machine(o.mac.unwrap_or([0x24, 0x6f, 0x28, 0x00, 0x11, 0x22]), flash_mb << 20);
     m.bus.set_flash_size(flash_mb << 20);
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { &o.board };
-    m.bus.board = esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, m5stack-atom-lite, m5stack-atom-matrix, m5stack-atom-matrix-v11, m5stack-atomu, m5stack-atom-echo, m5stack-basic-v27, m5stack-core2, m5stack-core2-axp192, m5stack-stickc, m5stack-stickc-plus, m5stack-stickc-plus-se, m5stack-stickc-plus2, m5stack-m5stick, m5stack-stickt2)")));
+    m.bus.board = esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, m5stack-atom-lite, m5stack-atom-matrix, m5stack-atom-matrix-v11, m5stack-atomu, m5stack-atom-echo, m5stack-basic-v27, m5stack-core2, m5stack-core2-axp192, m5stack-tough, m5stack-stickc, m5stack-stickc-plus, m5stack-stickc-plus-se, m5stack-stickc-plus2, m5stack-m5stick, m5stack-stickt2)")));
     m.bus.attach_board_devices();
     if o.grove_tmp105 && !m.bus.attach_grove_tmp105() {
         usage_error("--grove tmp105: board does not expose a modeled Grove port");
