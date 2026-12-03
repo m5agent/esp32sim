@@ -43,6 +43,7 @@ pub mod radio_peer;
 pub mod rx8130;
 pub mod scscl;
 pub mod sh1107;
+pub mod ssd1306;
 pub mod soft_i2c;
 pub mod sht40;
 pub mod spi_bitbang;
