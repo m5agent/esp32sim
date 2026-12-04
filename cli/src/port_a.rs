@@ -941,6 +941,12 @@ mod tests {
     use super::parse_bus;
 
     #[test]
+    fn nfc_accepts_only_the_kind_and_uses_the_stock_address() {
+        assert_eq!(super::Unit::parse("nfc").unwrap().address, 0x50);
+        assert!(super::Unit::parse("nfc,unexpected").is_none());
+    }
+
+    #[test]
     fn rtc_and_meter_eeprom_share_address_only_when_channels_are_selected() {
         use super::{I2cDevice, Peer, Rc, RefCell};
         let fixtures = [
