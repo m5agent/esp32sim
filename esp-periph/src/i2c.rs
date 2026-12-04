@@ -88,6 +88,10 @@ impl I2c<$n> {
             None => self.devices.push((addr, dev)),
         }
     }
+    /// Append independently gated peers that can share an address on different mux channels.
+    pub fn attach_parallel(&mut self, addr: u8, dev: Box<dyn I2cDevice>) {
+        self.devices.push((addr, dev));
+    }
     pub fn has_pinned_devices(&self) -> bool { self.devices.iter().any(|(_, d)| d.pins().is_some()) }
     /// Current controller route, supplied by the SoC before starting a command list.
     pub fn set_pins(&mut self, pins: Option<(u8, u8)>) {

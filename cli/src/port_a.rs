@@ -1,9 +1,10 @@
-//! Native Port A I2C peers for Joystick2 (U024-V2), NCIR2 (U150), and 4Relay (U097).
+//! Native I2C Unit peers and Port A channel routing.
 use esp_periph::i2c::I2cDevice;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
-    let mut occupied = std::collections::HashSet::new();
+    let mut occupied: HashMap<_, u8> = HashMap::new();
+    let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
     let mut units = Vec::with_capacity(specs.len());
     for spec in specs {
         let mut fields = spec.splitn(3, ',');
@@ -13,17 +14,46 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>,
         if sda == scl {
             return Err("--i2c-unit SDA and SCL must differ");
         }
-        let unit = fields.next().and_then(Unit::parse).ok_or("invalid --i2c-unit fixture")?;
-        if !occupied.insert((sda, scl, unit.address)) {
+        let fixture = fields.next().ok_or("missing --i2c-unit fixture")?;
+        let (channel, fixture) = if let Some(child) = fixture.strip_prefix("channel=") {
+            let (channel, fixture) = child.split_once(',').ok_or("missing PaHub child fixture")?;
+            let channel: u8 = channel.parse().ok().filter(|channel| *channel < 6)
+                .ok_or("PaHub channel must be 0 through 5")?;
+            (Some(channel), fixture)
+        } else {
+            (None, fixture)
+        };
+        let pins = (sda, scl);
+        let mut unit = Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?;
+        let mask = channel.map_or(0xff, |channel| 1 << channel);
+        let entry = occupied.entry((pins, unit.address)).or_default();
+        if *entry & mask != 0 {
             return Err("duplicate --i2c-unit address on the same bus");
         }
-        units.push(((sda, scl), unit));
+        *entry |= mask;
+        if let MuxLink::Hub { control } = &unit.mux {
+            if channel.is_some() || muxes.insert(pins, control.clone()).is_some() {
+                return Err("only one root PaHub can be attached per bus");
+            }
+        }
+        if let Some(channel) = channel {
+            let control = muxes.get(&pins).ok_or("attach PaHub before its children")?;
+            unit.mux = MuxLink::Child { control: control.clone(), channel };
+        }
+        units.push((pins, unit));
     }
     Ok(units)
 }
 
+enum MuxLink {
+    None,
+    Hub { control: Rc<Cell<u8>> },
+    Child { control: Rc<Cell<u8>>, channel: u8 },
+}
+
 pub struct Unit {
     address: u8,
+    mux: MuxLink,
     byte_unit: bool,
     thermal_median: Option<f64>,
     thermal_offset: u16,
@@ -38,6 +68,16 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if kind == "pahub" {
+            let address = fields.next()?.parse::<u8>().ok().filter(|addr| (0x70..=0x77).contains(addr))?;
+            let mask = fields.next()?.parse::<u8>().ok()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
+                               byte_unit: false, thermal_median: None, thermal_offset: 0,
+                               dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        }
         if kind == "bmm350" {
             return Self::parse_bmm350(fields);
         }
@@ -74,7 +114,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -107,7 +147,7 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U231 BMM350 follows the Bosch I2C two-dummy-byte convention.
@@ -130,7 +170,7 @@ impl Unit {
             let base = 0x31 + channel * 3;
             registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
         }
-        Some(Self { address: 0x14, byte_unit: false, thermal_median: None, thermal_offset: 0,
+        Some(Self { address: 0x14, mux: MuxLink::None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                     dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -157,7 +197,7 @@ impl Unit {
             let raw = (value * 128.0).round() as i16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
-        Some(Self { address, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+        Some(Self { address, mux: MuxLink::None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
 
@@ -189,7 +229,11 @@ impl Unit {
         }
     }
 
-    pub fn attach<const N: usize>(self, pins: (u8, u8), controllers: &mut [esp_periph::i2c::I2c<N>])
+    pub fn attach<'a, const N: usize>(
+        self,
+        pins: (u8, u8),
+        controllers: impl IntoIterator<Item = &'a mut esp_periph::i2c::I2c<N>>,
+    )
     where
         esp_periph::i2c::I2c<N>: Attach,
     {
@@ -209,7 +253,11 @@ macro_rules! controller {
     ($slots:literal) => {
         impl Attach for esp_periph::i2c::I2c<$slots> {
             fn attach_unit(&mut self, addr: u8, peer: Peer) {
-                self.attach(addr, Box::new(peer));
+                if matches!(peer.shared.borrow().mux, MuxLink::Child { .. }) {
+                    self.attach_parallel(addr, Box::new(peer));
+                } else {
+                    self.attach(addr, Box::new(peer));
+                }
             }
         }
     };
@@ -229,6 +277,11 @@ impl I2cDevice for Peer {
 
     fn start(&mut self, read: bool) -> bool {
         let mut unit = self.shared.borrow_mut();
+        if let MuxLink::Child { channel, control } = &unit.mux {
+            if control.get() & (1 << channel) == 0 {
+                return false;
+            }
+        }
         unit.selecting = !read;
         unit.thermal_offset = 0;
         unit.dummy_remaining = unit.dummy_bytes;
@@ -237,6 +290,10 @@ impl I2cDevice for Peer {
 
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
+        if let MuxLink::Hub { control } = &unit.mux {
+            control.set(byte & 0x3f);
+            return true;
+        }
         if unit.selecting {
             unit.pointer = byte;
             unit.selecting = false;
@@ -282,6 +339,9 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        if let MuxLink::Hub { control } = &unit.mux {
+            return control.get();
+        }
         if unit.dummy_remaining != 0 {
             unit.dummy_remaining -= 1;
             return 0;
@@ -306,6 +366,20 @@ mod tests {
         assert_eq!(units[0].0, (2, 1));
         assert_eq!(units[0].1.address, 0x63);
         assert_eq!(units[1].1.address, 0x26);
+    }
+
+    #[test]
+    fn accepts_equal_addresses_on_separate_pahub_channels() {
+        let specs = [
+            "2,1,pahub,112,0".into(),
+            "2,1,channel=0,joystick2,100,200,false".into(),
+            "2,1,channel=1,joystick2,300,400,false".into(),
+        ];
+        assert!(parse_bus(&specs, 48).is_ok());
+        assert!(parse_bus(&specs[1..], 48).is_err());
+        let mut conflict = specs.to_vec();
+        conflict.push(specs[1].clone());
+        assert!(parse_bus(&conflict, 48).is_err());
     }
 
     #[test]
