@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/touch-input.js', import.meta.url), 'utf8');
-function panel() {
+function panel(options) {
   let clock = 0, nextTimer = 0;
   const timers = new Map(), messages = [];
   const canvas = Object.assign(new EventTarget(), {
@@ -18,9 +18,9 @@ function panel() {
     clearTimeout: id => timers.delete(id),
   };
   vm.runInNewContext(source, context);
-  context.window.installTouchInput(canvas, data => messages.push(JSON.parse(data)));
+  const reset = context.window.installTouchInput(canvas, data => messages.push(JSON.parse(data)), options);
   return {
-    messages,
+    messages, reset,
     event(type, x, y = 100, pointerId = 1) {
       canvas.dispatchEvent(Object.assign(new Event(type), {clientX: x + 10, clientY: y + 20, pointerId}));
     },
@@ -123,4 +123,26 @@ test('the touch handler sends panel coordinates for a rotated view', () => {
   canvas.dispatchEvent(Object.assign(new Event('pointerdown'), {clientX: 0, clientY: 0, pointerId: 1}));
   canvas.dispatchEvent(Object.assign(new Event('pointerup'), {clientX: 447, clientY: 367, pointerId: 1}));
   assert.deepEqual(messages, [{t: 'touch', x: 0, y: 447, down: 1}, {t: 'touch', x: 367, y: 0, down: 0}]);
+});
+
+test('five indexed contacts coalesce independently and teardown frees every slot', () => {
+  const p = panel({ intervalMs: 1, contactLimit: () => 5 });
+  const indexed = (slot, x, down = 1) => ({t: 'touch-contact', x, y: 100, down, slot});
+  for (let id = 1; id <= 6; id++) p.event('pointerdown', id * 10, 100, id);
+  assert.deepEqual(p.messages, [0, 1, 2, 3, 4].map(slot => indexed(slot, (slot + 1) * 10)));
+  p.advance(2);
+  p.event('pointermove', 21, 100, 2);
+  p.event('pointermove', 22, 100, 2);
+  p.event('pointermove', 31, 100, 3);
+  p.event('lostpointercapture', 23, 100, 2);
+  p.event('pointerdown', 60, 100, 6);
+  p.advance(5);
+  assert.deepEqual(p.messages.slice(5), [indexed(1, 22), indexed(1, 23, 0), indexed(1, 60)]);
+  p.advance(1);
+  assert.deepEqual(p.messages.at(-1), indexed(2, 31));
+  p.reset();
+  assert.deepEqual(p.messages.slice(-5).map(({slot, down}) => [slot, down]), [[0, 0], [2, 0], [3, 0], [4, 0], [1, 0]]);
+  p.advance(100);
+  p.event('pointerdown', 70, 100, 7);
+  assert.deepEqual(p.messages.at(-1), indexed(0, 70));
 });

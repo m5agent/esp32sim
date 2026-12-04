@@ -241,6 +241,11 @@ tools/corep4x/run.sh display /tmp/corep4x-display
 python3 tools/corep4x/check.py display /tmp/corep4x-display
 ```
 
+In the browser, Core P4X maps up to five panel pointers to CST3530 slots
+using the [web input protocol](web-ui.md). Moves are sampled independently
+at intervals of at least 8 ms, and the newest pending move is delivered
+before a pointer releases its slot.
+
 The `touch` and `multi-touch` cases replay presses, drag and releases.
 The `imu` case checks sensor detection, stationary acceleration and gyro
 readings, and the centered marker on the display.

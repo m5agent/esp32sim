@@ -426,6 +426,26 @@ mod tests {
     }
 
     #[test]
+    fn indexed_contact_command_validates_and_releases_slots() {
+        let mut board = CoreP4x::new();
+        let mut ioe = Port(board.ioe.clone());
+        write(&mut ioe, &[0x03, 0x80]);
+        write(&mut ioe, &[0x05, 0x80]);
+        for args in [["5", "20", "30", "1"], ["-1", "20", "30", "1"],
+                     ["4", "65536", "30", "1"], ["4", "20", "30", "true"]] {
+            assert!(!board.board_command(1, "contact", &args));
+        }
+        assert_eq!(board.touch.borrow().points, [None; 5]);
+        assert!(board.board_command(1, "contact", &["4", "20", "30", "1"]));
+        assert!(board.board_command(2, "contact", &["0", "10", "15", "1"]));
+        assert!(board.board_command(3, "contact", &["4", "20", "30", "0"]));
+        assert_eq!(board.touch.borrow().points, [Some((10, 15)), None, None, None, None]);
+        write(&mut ioe, &[0x03, 0]);
+        board.advance_to(4);
+        assert_eq!(board.touch.borrow().points, [None; 5]);
+    }
+
+    #[test]
     fn cst3530_reset_discards_split_report() {
         let mut board = CoreP4x::new();
         let mut ioe = Port(board.ioe.clone());
