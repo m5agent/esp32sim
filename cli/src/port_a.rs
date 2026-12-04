@@ -541,8 +541,13 @@ impl I2cDevice for Peer {
 
     fn requested_address(&self, byte: u8) -> Option<u8> {
         let unit = self.shared.borrow();
-        (!unit.selecting && unit.pointer == 0xff && (unit.servos8 && (0x25..=0x34).contains(&byte) || (unit.drive_ac.is_some() || unit.angle8 || unit.keyboard.is_some()) && (1..=0x77).contains(&byte)))
-            .then_some(byte)
+        if unit.selecting || unit.pointer != 0xff {
+            return None;
+        }
+        let writable = (unit.servos8 && (0x25..=0x34).contains(&byte))
+            || (unit.drive_ac.is_some() && (1..=0x7f).contains(&byte))
+            || ((unit.angle8 || unit.keyboard.is_some()) && (1..=0x77).contains(&byte));
+        writable.then_some(byte)
     }
 
     fn write(&mut self, byte: u8) -> bool {
