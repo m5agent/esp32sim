@@ -593,6 +593,11 @@ impl I2cDevice for Peer {
 
     fn start(&mut self, read: bool) -> bool {
         let mut unit = self.shared.borrow_mut();
+        if let MuxLink::Child { channel, control } = &unit.mux {
+            if control.get() & (1 << channel) == 0 {
+                return false;
+            }
+        }
         match &mut unit.control {
             Some(controls::Control::Rtc(rtc)) => return rtc.start(read),
             Some(controls::Control::QrCode(qr)) => {
@@ -604,11 +609,6 @@ impl I2cDevice for Peer {
         if read {
             if let Some(controls::Control::Ads1115(adc)) = &mut unit.control {
                 adc.begin_read();
-            }
-        }
-        if let MuxLink::Child { channel, control } = &unit.mux {
-            if control.get() & (1 << channel) == 0 {
-                return false;
             }
         }
         if let Some(id) = &mut unit.id {
