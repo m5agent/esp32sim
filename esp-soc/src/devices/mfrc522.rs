@@ -32,9 +32,15 @@ impl ClassicTag {
         for trailer in blocks.iter_mut().skip(3).step_by(4) {
             *trailer = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x80, 0x69, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         }
-        blocks[0][..4].copy_from_slice(&uid[..4]);
-        blocks[0][4] = Self::bcc(uid[..4].try_into().unwrap());
-        blocks[0][5..8].copy_from_slice(&[0x08, 0x04, 0x00]);
+        blocks[0][..uid.len()].copy_from_slice(uid);
+        let identity = if uid.len() == 4 {
+            blocks[0][4] = Self::bcc(uid.try_into().unwrap());
+            5
+        } else {
+            uid.len()
+        };
+        let atqa = 0x04 | (((uid.len() - 4) / 3) as u8) << 6;
+        blocks[0][identity..identity + 3].copy_from_slice(&[0x08, atqa, 0x00]);
         Self { uid: uid.to_vec(), blocks, ready: false, cascade: 0, selected: false, halted: false, sector: None, write: None }
     }
     fn bcc(uid: [u8; 4]) -> u8 { uid.into_iter().reduce(|a, b| a ^ b).unwrap_or(0) }
@@ -278,4 +284,25 @@ mod tests {
             assert!(crc_valid(&sak));
         }
     }
+    #[test]
+    fn cascade_selection_authenticates_with_driver_uid_prefix() {
+        for uid in [&[4, 1, 2, 3, 4, 5, 6][..], &[4, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]] {
+            let mut tag = ClassicTag::new(uid);
+            assert_eq!(&tag.blocks[0][..uid.len()], uid);
+            let levels = (uid.len() - 4) / 3 + 1;
+            assert_eq!(tag.exchange(&[0x26], 7).unwrap().0, [4 | (((levels - 1) as u8) << 6), 0]);
+            for (level, command) in [0x93, 0x95, 0x97].into_iter().take(levels).enumerate() {
+                let response = tag.exchange(&[command, 0x20], 0).unwrap().0;
+                let mut select = vec![command, 0x70];
+                select.extend(response);
+                select.extend(crc_a(&select));
+                assert_eq!(tag.exchange(&select, 0).unwrap().0[0], if level + 1 == levels { 8 } else { 4 });
+            }
+            let mut auth = vec![0x60, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+            auth.extend_from_slice(&uid[..4]);
+            assert!(tag.authenticate(&auth));
+            assert!(tag.allowed(4));
+        }
+    }
+
 }
