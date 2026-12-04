@@ -472,6 +472,16 @@ impl M5ioe1 {
         direction & !high_z & mask == mask
     }
 
+    /// Whether all selected output pins are high. The board supplies the
+    /// pull-up mask for pins released by an open-drain output.
+    pub fn outputs_high(&self, mask: u16, pull_up: u16) -> bool {
+        let r = &self.registers.regs;
+        let direction = u16::from_le_bytes([r[0x03], r[0x04]]);
+        let latch = u16::from_le_bytes([r[0x05], r[0x06]]);
+        let open_drain = u16::from_le_bytes([r[0x13], r[0x14]]);
+        direction & latch & (!open_drain | pull_up) & mask == mask
+    }
+
     /// One of the four independently gated PWM channels and the common frequency.
     pub fn pwm(&self, channel: usize) -> Option<(u16, u16)> {
         if channel >= 4 { return None; }
