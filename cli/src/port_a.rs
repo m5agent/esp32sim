@@ -172,21 +172,25 @@ impl Unit {
         let gyro = [number()?, number()?, number()?];
         let temperature = number()?;
         let pressure = number()?;
-        if fields.next().is_some() {
+        let address = fields.next().map(str::parse::<u8>).transpose().ok()?.unwrap_or(0x68);
+        if !matches!(address, 0x68 | 0x69) {
             return None;
         }
+        let magnetic = fields.collect::<Vec<_>>().join(",");
+
         let mut bmi = Bmi270::new(Default::default(), 1_000_000_000);
         bmi.set_sample(accel, gyro, None);
         bmi.set_temperature(temperature);
         let bmi = Rc::new(RefCell::new(bmi));
         let mut peers = Vec::with_capacity(4);
-        for address in [0x68, 0x69] {
-            peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None,
+        peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi), spl06: None,
                 byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
                 dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
-        }
         if kind != "dof6" {
-            peers.push(Self::parse_bmm350("0,0,0,25".split(','))?);
+            let fixture = if magnetic.is_empty() { "0,0,0,25" } else { &magnetic };
+            peers.push(Self::parse_bmm350(fixture.split(','))?);
+        } else if !magnetic.is_empty() {
+            return None;
         }
         if kind == "dof10" {
             peers.push(Self::make_spl06(pressure, temperature));
