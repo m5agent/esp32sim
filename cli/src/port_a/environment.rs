@@ -10,7 +10,13 @@ use esp_soc::devices::{
 type Peripheral = (u8, Box<dyn I2cDevice>);
 
 pub(super) fn parse(name: &str, mut fields: std::str::Split<'_, char>) -> Option<Vec<Peripheral>> {
-    let temperature = bounded(fields.next()?, -40.0, 85.0)?;
+    let maximum = match name {
+        "env" => 60.0,
+        "env-ii" | "env-iv" => 125.0,
+        "env-iii" => 120.0,
+        _ => 85.0,
+    };
+    let temperature = bounded(fields.next()?, -40.0, maximum)?;
     let humidity = if name == "bps" {
         0.0
     } else {
@@ -45,7 +51,7 @@ pub(super) fn parse(name: &str, mut fields: std::str::Split<'_, char>) -> Option
         peers.push((0x70, Box::new(model)));
     } else {
         let mut model = Bmp280::new();
-        assert!(model.set_temperature_c(temperature));
+        assert!(model.set_temperature_c(temperature.min(85.0)));
         assert!(model.set_pressure_pa(pressure));
         peers.push((0x76, Box::new(model)));
     }

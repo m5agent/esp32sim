@@ -31,16 +31,16 @@ pub(super) struct SmallDevice {
 }
 
 impl SmallDevice {
-    pub(super) fn parse(
+    pub(super) fn parse<'a>(
         name: &str,
-        mut fields: impl Iterator<Item = impl AsRef<str>>,
+        mut fields: impl Iterator<Item = &'a str>,
     ) -> Option<(u8, Self)> {
         let (address, kind) = match name {
             "adc" | "adc-v11" => {
                 let v11 = name == "adc-v11";
-                let value = fields.next()?.as_ref().parse::<f64>().ok()?;
+                let value = fields.next()?.parse::<f64>().ok()?;
                 let volts = if v11 { value / 1000.0 } else { value };
-                if !(0.0..=13.2).contains(&volts) {
+                if !(0.0..=12.0).contains(&volts) {
                     return None;
                 }
                 (
@@ -55,10 +55,9 @@ impl SmallDevice {
             "ultrasonic-i2c" => {
                 let distance = fields
                     .next()?
-                    .as_ref()
                     .parse::<f64>()
                     .ok()
-                    .filter(|v| (0.0..=10_000.0).contains(v))?;
+                    .filter(|v| (20.0..=4500.0).contains(v))?;
                 let [_, a, b, c] = ((distance * 1000.0).round() as u32).to_be_bytes();
                 (
                     0x57,
@@ -76,13 +75,8 @@ impl SmallDevice {
                 },
             ),
             "gesture" => {
-                let gesture = fields
-                    .next()?
-                    .as_ref()
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|v| *v <= 0x1ff)?;
-                let explicit = fields.next()?.as_ref().parse::<u16>().ok()?;
+                let gesture = fields.next()?.parse::<u16>().ok().filter(|v| *v <= 0x1ff)?;
+                let explicit = fields.next()?.parse::<u16>().ok()?;
                 let flags = if explicit == 0 { gesture } else { explicit };
                 (
                     0x73,

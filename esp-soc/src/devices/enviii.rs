@@ -90,7 +90,7 @@ impl Default for Qmp6988 {
 impl Qmp6988 {
     /// Invert the datasheet compensation using the same nominal OTP bytes.
     pub fn set_sample(&mut self, temperature: f64, pressure: f64) {
-        let mut low = -3_000_000i32;
+        let mut low = -4_500_000i32;
         let mut high = 3_000_000i32;
         let compensated = |dt: i32| {
             let dt = f64::from(dt);
