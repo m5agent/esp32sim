@@ -20,6 +20,8 @@ pub trait I2cDevice {
     fn pins(&self) -> Option<(u8, u8)> { None }
     /// Address phase: the master addressed this device for a read (`read`) or a write. Return ACK.
     fn start(&mut self, _read: bool) -> bool { true }
+    /// Address requested by the next data byte, if it would change the address.
+    fn requested_address(&self, _byte: u8) -> Option<u8> { None }
     /// One data byte from the master. Return ACK.
     fn write(&mut self, b: u8) -> bool;
     /// One data byte to the master.
@@ -335,6 +337,14 @@ impl I2c<$n> {
                     if self.log { eprintln!("[i2c]   write {b:#04x}"); }
                     let mut ack = false;
                     for &k in &self.cur {
+                        if let Some(target) = self.devices[k].1.requested_address(b) {
+                            let occupied = self.devices.iter().enumerate().any(|(index, (configured, device))| {
+                                index != k
+                                    && (device.pins().is_none() || device.pins() == self.pins)
+                                    && device.address(*configured) == target
+                            });
+                            if occupied { continue; }
+                        }
                         let (addr, device) = &mut self.devices[k];
                         ack |= device.write(b);
                         *addr = device.address(*addr);

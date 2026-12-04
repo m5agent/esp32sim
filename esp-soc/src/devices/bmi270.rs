@@ -161,11 +161,12 @@ impl Bmi270 {
         self.sample = Some((accel, gyro));
         if let Some(field) = mag { self.set_mag_field(field); }
     }
-    /// Override the field at the magnetometer on the auxiliary bus.
+    /// Set the temperature reported by the IMU.
     pub fn set_temperature(&mut self, celsius: f64) {
         self.temperature_raw = ((celsius - 23.0) * 512.0).round().clamp(-32_767.0, 32_767.0) as i16;
     }
 
+    /// Override the field at the magnetometer on the auxiliary bus.
     pub fn set_mag_field(&mut self, field: [f64; 3]) {
         if let Some(aux) = &mut self.aux { aux.mag.field = field; }
     }

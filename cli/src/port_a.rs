@@ -12,6 +12,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
     let mut occupied: HashMap<_, u8> = HashMap::new();
     let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
     let mut units = Vec::with_capacity(specs.len());
+    let mut channels = Vec::with_capacity(specs.len());
     for spec in specs {
         let mut fields = spec.splitn(3, ',');
         let mut pin = || fields.next()?.parse::<u8>().ok().filter(|pin| *pin <= max_pin);
@@ -35,7 +36,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
         } else {
             vec![Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?]
         };
-        for mut unit in peers {
+        for unit in peers {
             let mask = channel.map_or(0xff, |channel| 1 << channel);
             let entry = occupied.entry((pins, unit.address)).or_default();
             if *entry & mask != 0 {
@@ -47,11 +48,14 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
                     return Err("only one root PaHub can be attached per bus");
                 }
             }
-            if let Some(channel) = channel {
-                let control = muxes.get(&pins).ok_or("attach PaHub before its children")?;
-                unit.mux = MuxLink::Child { control: control.clone(), channel };
-            }
             units.push((pins, unit));
+            channels.push(channel);
+        }
+    }
+    for ((pins, unit), channel) in units.iter_mut().zip(channels) {
+        if let Some(channel) = channel {
+            let control = muxes.get(pins).ok_or("PaHub children require a root PaHub")?;
+            unit.mux = MuxLink::Child { control: control.clone(), channel };
         }
     }
     Ok(units)
@@ -320,6 +324,7 @@ impl Unit {
         let rotary = fields.next()?.parse::<u8>().ok().filter(|value| *value <= 15)?;
         let mut registers = [0; 256];
         registers[0xd0] = 50;
+        registers[0xd2] = 50;
         for channel in 0..12u8 { registers[0xe0 + usize::from(channel)] = 0x10 + channel; }
         for (base, len) in [(0x00, 8), (0x50, 8), (0x40, 16), (0x80, 64), (0x70, 8), (0xd0, 4), (0xe0, 12), (0x20, 8)] {
             let hex = fields.next()?;
@@ -350,21 +355,25 @@ impl Unit {
         let gyro = [number()?, number()?, number()?];
         let temperature = number()?;
         let pressure = number()?;
-        if fields.next().is_some() {
+        let address = fields.next().map(str::parse::<u8>).transpose().ok()?.unwrap_or(0x68);
+        if !matches!(address, 0x68 | 0x69) {
             return None;
         }
+        let magnetic = fields.collect::<Vec<_>>().join(",");
+
         let mut bmi = Bmi270::new(Default::default(), 1_000_000_000);
         bmi.set_sample(accel, gyro, None);
         bmi.set_temperature(temperature);
         let bmi = Rc::new(RefCell::new(bmi));
         let mut peers = Vec::with_capacity(4);
-        for address in [0x68, 0x69] {
-            peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
+        peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi), spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
                 byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0,
                 dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
-        }
         if kind != "dof6" {
-            peers.push(Self::parse_bmm350("0,0,0,25".split(','))?);
+            let fixture = if magnetic.is_empty() { "0,0,0,25" } else { &magnetic };
+            peers.push(Self::parse_bmm350(fixture.split(','))?);
+        } else if !magnetic.is_empty() {
+            return None;
         }
         if kind == "dof10" {
             peers.push(Self::make_spl06(pressure, temperature));
@@ -436,8 +445,8 @@ impl Unit {
         registers[1] = alarm;
         registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
         registers[0x0b] = refresh;
-        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential)] {
-            let raw = (value * 128.0).round() as i16;
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
+            let raw = (value * 128.0).round() as u16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
         Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, ncir: None, dummy_bytes: 0, dummy_remaining: 0,
@@ -461,10 +470,10 @@ impl Unit {
 
     fn write_byte_unit(&mut self, register: u8, byte: u8) {
         match register {
-            0x10..=0x18 => self.registers[0x10..=0x18].fill(byte),
+            0x10..=0x18 => self.registers[register as usize] = byte,
             0x19 | 0x20..=0x42 => self.registers[register as usize] = byte,
             0xf1 => self.registers[0xf1] = u8::from(byte != 0),
-            0xff if (1..=0x77).contains(&byte) => {
+            0xff if (0x08..=0x77).contains(&byte) => {
                 self.address = byte;
                 self.registers[0xff] = byte;
             }
@@ -554,6 +563,12 @@ impl I2cDevice for Peer {
         unit.thermal_offset = 0;
         unit.dummy_remaining = unit.dummy_bytes;
         true
+    }
+
+    fn requested_address(&self, byte: u8) -> Option<u8> {
+        let unit = self.shared.borrow();
+        (!unit.selecting && unit.pointer == 0xff && (unit.servos8 && (0x25..=0x34).contains(&byte) || (unit.drive_ac.is_some() || unit.angle8 || unit.keyboard.is_some()) && (1..=0x77).contains(&byte)))
+            .then_some(byte)
     }
 
     fn write(&mut self, byte: u8) -> bool {
@@ -709,10 +724,74 @@ mod tests {
             "2,1,channel=1,joystick2,300,400,false".into(),
         ];
         assert!(parse_bus(&specs, 48).is_ok());
+        let reordered = [specs[1].clone(), specs[2].clone(), specs[0].clone()];
+        assert!(parse_bus(&reordered, 48).is_ok());
         assert!(parse_bus(&specs[1..], 48).is_err());
         let mut conflict = specs.to_vec();
         conflict.push(specs[1].clone());
         assert!(parse_bus(&conflict, 48).is_err());
+    }
+
+    #[test]
+    fn controller_reads_each_peer_on_the_shared_bus() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (address, expected) in [(0x63, 0xd2), (0x26, 0x00)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [address << 1, 0, (address << 1) | 1] {
+                bus.write(0x1c, byte);
+            }
+            let commands = [
+                6 << 11,                    // START
+                (1 << 11) | (1 << 8) | 2,  // address and register
+                6 << 11,                    // repeated START
+                (1 << 11) | (1 << 8) | 1,  // read address
+                (3 << 11) | (1 << 10) | 1, // read one byte with NACK
+                2 << 11,                    // STOP
+            ];
+            for (slot, command) in commands.into_iter().enumerate() {
+                bus.write(0x58 + 4 * slot as u32, command);
+            }
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), INT_TRANS_COMPLETE);
+            assert_eq!(bus.read(0x1c), expected);
+        }
+    }
+
+    #[test]
+    fn controller_nacks_servos8_renumbering_to_an_occupied_address() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = [
+            "2,1,8servos2-i2c,0,,,,,,,,,3300,5000,12000,10,1".into(),
+            "2,1,4relay,0,0,false".into(),
+        ];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (target, expected) in [(0x26, INT_NACK), (0x27, INT_TRANS_COMPLETE)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [0x25 << 1, 0xff, target] {
+                bus.write(0x1c, byte);
+            }
+            bus.write(0x58, 6 << 11);
+            bus.write(0x5c, (1 << 11) | (1 << 8) | 3);
+            bus.write(0x60, 2 << 11);
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), expected);
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ impl Kind {
                 let rpm = fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite())?;
                 regs[0x10..0x12].copy_from_slice(&pwm.to_le_bytes());
                 set_speed(&mut regs, rpm);
+                regs[0x80] = fields.next().map(str::parse::<u8>).transpose().ok()?.unwrap_or(0);
                 (Self::Bldc, 0x65)
             }
             "ac-measure" => {
