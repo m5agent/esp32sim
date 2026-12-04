@@ -51,6 +51,22 @@ impl Nfc {
     }
 }
 
+pub fn external_nfc() -> Box<dyn I2cDevice> {
+    Box::new(NativePort(Port(Rc::new(RefCell::new(Nfc::default())))))
+}
+
+struct NativePort(Port);
+
+impl I2cDevice for NativePort {
+    fn synchronize_time(&mut self, nanos: u64) {
+        let cycle = (u128::from(nanos) * u128::from(CPU_HZ) / 1_000_000_000) as u64;
+        self.0.0.borrow_mut().advance(cycle);
+    }
+    fn start(&mut self, read: bool) -> bool { self.0.start(read) }
+    fn write(&mut self, byte: u8) -> bool { self.0.write(byte) }
+    fn read(&mut self) -> u8 { self.0.read() }
+}
+
 pub(super) struct Port(pub Rc<RefCell<Nfc>>);
 
 impl I2cDevice for Port {

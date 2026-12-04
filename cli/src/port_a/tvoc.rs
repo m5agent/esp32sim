@@ -79,7 +79,7 @@ impl Tvoc {
     }
 }
 
-fn crc(bytes: [u8; 2]) -> u8 {
+pub(super) fn crc(bytes: [u8; 2]) -> u8 {
     bytes.into_iter().fold(0xff, |crc, byte| {
         (0..8).fold(crc ^ byte, |crc, _| {
             (crc << 1) ^ if crc & 0x80 != 0 { 0x31 } else { 0 }

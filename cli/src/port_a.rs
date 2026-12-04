@@ -14,6 +14,9 @@ mod thermal;
 mod tvoc;
 mod rfid;
 mod io_registers;
+mod ranging;
+mod scd;
+mod tmos;
 mod analog_stream;
 mod small_i2c;
 mod cardkb;
@@ -260,6 +263,21 @@ impl Unit {
         if matches!(kind, "dac" | "dlight") {
             let (address, model) = analog_stream::AnalogStream::parse(kind, fields)?;
             return Some(Self::from_peripheral(address, Box::new(model)));
+        }
+        if matches!(kind, "tof" | "mini-tof-90" | "tof4m") {
+            return Some(Self::from_peripheral(0x29, Box::new(ranging::Ranging::parse(kind, fields)?)));
+        }
+        if matches!(kind, "co2" | "co2l") {
+            return Some(Self::from_peripheral(0x62, Box::new(scd::Scd::parse(kind, fields)?)));
+        }
+        if kind == "tmos-pir" {
+            return Some(Self::from_peripheral(0x5a, Box::new(tmos::Tmos::parse(fields)?)));
+        }
+        if kind == "nfc" && fields.next().is_none() {
+            return Some(Self::from_peripheral(0x50, esp32s3::board::external_nfc()));
+        }
+        if kind == "rfid2" {
+            return Some(Self::from_peripheral(0x28, Box::new(rfid::parse_v2(fields)?)));
         }
         if kind == "heart" {
             return Some(Self::from_peripheral(0x57, Box::new(heart::Heart::parse(fields)?)));

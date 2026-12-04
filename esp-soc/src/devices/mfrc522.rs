@@ -16,9 +16,10 @@ const FRAMING: usize = 13;
 const TX_CONTROL: usize = 0x14;
 
 struct ClassicTag {
-    uid: [u8; 4],
+    uid: Vec<u8>,
     blocks: [[u8; 16]; 64],
     ready: bool,
+    cascade: usize,
     selected: bool,
     halted: bool,
     sector: Option<u8>,
@@ -26,21 +27,21 @@ struct ClassicTag {
 }
 
 impl ClassicTag {
-    fn new(uid: [u8; 4]) -> Self {
+    fn new(uid: &[u8]) -> Self {
         let mut blocks = [[0; 16]; 64];
         for trailer in blocks.iter_mut().skip(3).step_by(4) {
             *trailer = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x80, 0x69, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         }
-        blocks[0][..4].copy_from_slice(&uid);
-        blocks[0][4] = Self::bcc(uid);
+        blocks[0][..4].copy_from_slice(&uid[..4]);
+        blocks[0][4] = Self::bcc(uid[..4].try_into().unwrap());
         blocks[0][5..8].copy_from_slice(&[0x08, 0x04, 0x00]);
-        Self { uid, blocks, ready: false, selected: false, halted: false, sector: None, write: None }
+        Self { uid: uid.to_vec(), blocks, ready: false, cascade: 0, selected: false, halted: false, sector: None, write: None }
     }
     fn bcc(uid: [u8; 4]) -> u8 { uid.into_iter().reduce(|a, b| a ^ b).unwrap_or(0) }
     fn authenticate(&mut self, frame: &[u8]) -> bool {
         self.sector = None;
         let [key_type @ (0x60 | 0x61), block, rest @ ..] = frame else { return false };
-        if !self.selected || *block >= 64 || rest.len() != 10 || rest[6..] != self.uid { return false; }
+        if !self.selected || *block >= 64 || rest.len() != 10 || rest[6..] != self.uid[self.uid.len()-4..] { return false; }
         let key_at = if *key_type == 0x60 { 0 } else { 10 };
         let trailer = &self.blocks[usize::from(*block | 3)];
         if rest[..6] != trailer[key_at..key_at + 6] { return false; }
@@ -49,6 +50,16 @@ impl ClassicTag {
     }
     fn allowed(&self, block: u8) -> bool {
         self.selected && block < 64 && self.sector == Some(block / 4)
+    }
+    fn cascade_word(&self, command: u8) -> Option<([u8; 4], bool)> {
+        if command != [0x93, 0x95, 0x97][self.cascade] { return None; }
+        let offset = self.cascade * 3;
+        let rest = &self.uid[offset..];
+        if let [a, b, c, d] = rest {
+            Some(([*a, *b, *c, *d], false))
+        } else {
+            Some(([0x88, rest[0], rest[1], rest[2]], true))
+        }
     }
     fn exchange(&mut self, frame: &[u8], partial_bits: u8) -> Option<(Vec<u8>, u8)> {
         if let Some(block) = self.write.take() {
@@ -61,17 +72,23 @@ impl ClassicTag {
         match frame {
             [0x26 | 0x52] if partial_bits == 7 && (!self.halted || frame[0] == 0x52) => {
                 self.ready = true; self.halted = false; self.selected = false; self.sector = None;
-                Some((vec![0x04, 0x00], 0))
+                self.cascade = 0;
+                let uid_size = ((self.uid.len() - 4) / 3) as u8;
+                Some((vec![0x04 | (uid_size << 6), 0x00], 0))
             }
-            [0x93, 0x20] if self.ready => {
-                let mut bytes = self.uid.to_vec();
-                bytes.push(Self::bcc(self.uid));
+            [command @ (0x93 | 0x95 | 0x97), 0x20] if self.ready => {
+                let (word, _) = self.cascade_word(*command)?;
+                let mut bytes = word.to_vec();
+                bytes.push(Self::bcc(word));
                 Some((bytes, 0))
             }
-            [0x93, 0x70, rest @ ..] if self.ready && rest.len() == 7
-                && rest[..4] == self.uid && rest[4] == Self::bcc(self.uid) && crc_valid(frame) => {
-                self.selected = true; self.ready = false;
-                Some(append_crc(vec![0x08]))
+            [command @ (0x93 | 0x95 | 0x97), 0x70, rest @ ..] if self.ready && rest.len() == 7 => {
+                let (word, more) = self.cascade_word(*command)?;
+                if rest[..4] != word || rest[4] != Self::bcc(word) || !crc_valid(frame) { return None; }
+                self.selected = !more;
+                self.ready = more;
+                if more { self.cascade += 1; }
+                Some(append_crc(vec![if more { 0x04 } else { 0x08 }]))
             }
             [0x30, block, _, _] if self.allowed(*block) && crc_valid(frame) => {
                 let mut data = self.blocks[usize::from(*block)];
@@ -125,9 +142,17 @@ impl Default for Mfrc522 {
 impl Mfrc522 {
     pub const ADDRESS: u8 = 0x28;
     pub fn present(&mut self, uid: Option<[u8; 4]>) {
-        self.tag = uid.map(ClassicTag::new);
+        self.tag = uid.as_ref().map(|uid| ClassicTag::new(uid));
         self.regs[STATUS2] &= !8;
     }
+    /// Present a tag with one, two, or three ISO14443-A cascade levels.
+    pub fn present_uid(&mut self, uid: &[u8]) -> bool {
+        if !matches!(uid.len(), 4 | 7 | 10) { return false; }
+        self.tag = Some(ClassicTag::new(uid));
+        self.regs[STATUS2] &= !8;
+        true
+    }
+
     /// Seed a data block on the attached test card.
     pub fn set_card_block(&mut self, block: u8, data: [u8; 16]) -> bool {
         if let Some(slot) = self.tag.as_mut().and_then(|tag| tag.blocks.get_mut(usize::from(block))) {
