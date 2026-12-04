@@ -20,13 +20,12 @@ pub enum AddressSegment {
 
 impl AddressSegment {
     /// Only peers on the same segment can answer the same address. Root peers
-    /// stay on the bus while any channel is open, so they also collide with a
-    /// child. The mux's own upstream address is not visible behind a channel,
-    /// so it never blocks a child address change.
+    /// and the mux controller sit on the upstream bus; every channel connects
+    /// to that bus while selected, so a child renumbering onto the hub's own
+    /// address collides with it. Different channels remain isolated.
     pub fn shares_bus(self, other: Self) -> bool {
         match (self, other) {
             (Self::Channel(a), Self::Channel(b)) => a == b,
-            (Self::Mux, Self::Channel(_)) | (Self::Channel(_), Self::Mux) => false,
             _ => true,
         }
     }
@@ -461,8 +460,8 @@ mod tests {
         assert!(Upstream.shares_bus(Channel(1)), "root peers stay on the bus while a channel is open");
         assert!(Channel(1).shares_bus(Channel(1)));
         assert!(!Channel(1).shares_bus(Channel(2)));
-        assert!(!Mux.shares_bus(Channel(3)), "the hub upstream address is not visible behind a channel");
-        assert!(!Channel(3).shares_bus(Mux));
+        assert!(Mux.shares_bus(Channel(3)), "the hub sits on the bus every selected channel connects to");
+        assert!(Channel(3).shares_bus(Mux));
         assert!(Mux.shares_bus(Upstream));
     }
 
