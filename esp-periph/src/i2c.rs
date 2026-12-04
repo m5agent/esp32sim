@@ -395,22 +395,7 @@ impl I2c<$n> {
             }
             3 if self.byte_index < n => {
                 let mut b = 0xff;
-                // A mux controller sits upstream: when a selected channel child
-                // shares its address, the child drives the data line and the
-                // controller must not AND its own control value into the byte.
-                let shadowed: Vec<usize> = self.cur.iter().copied().filter(|&k| {
-                    self.devices[k].1.address_segment() == AddressSegment::Mux
-                        && self.cur.iter().any(|&other| {
-                            other != k
-                                && self.devices[other].1.address_segment() != AddressSegment::Mux
-                                && self.devices[other].1.address(self.devices[other].0)
-                                    == self.devices[k].1.address(self.devices[k].0)
-                        })
-                }).collect();
-                for &k in &self.cur {
-                    if shadowed.contains(&k) { continue; }
-                    b &= self.devices[k].1.read();
-                }
+                for &k in &self.cur { b &= self.devices[k].1.read(); }
                 if self.log { eprintln!("[i2c]   read  {b:#04x}"); }
                 if self.rx.len() < 32 { self.rx.push_back(b); }
                 if $n == 16 && self.rx.len() as u32 >= (self.regs.read(0x18) & 31).max(1) {
