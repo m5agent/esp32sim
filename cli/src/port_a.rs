@@ -5,6 +5,10 @@ mod id;
 mod roller;
 mod controls;
 mod pbhub;
+mod ads1115;
+mod qrcode;
+mod analog;
+mod scales;
 
 use esp_periph::i2c::I2cDevice;
 use esp_soc::devices::bmi270::Bmi270;
@@ -35,7 +39,9 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
             (None, fixture)
         };
         let pins = (sda, scl);
-        let peers = if let Some((kind @ ("dof6" | "dof9" | "dof10"), fields)) = fixture.split_once(',') {
+        let peers = if let Some((kind @ ("ameter" | "vmeter"), fields)) = fixture.split_once(',') {
+            Unit::parse_meter(kind, fields).ok_or("invalid ADS1115 meter fixture")?
+        } else if let Some((kind @ ("dof6" | "dof9" | "dof10"), fields)) = fixture.split_once(',') {
             Unit::parse_dof(kind, fields).ok_or("invalid DoF fixture")?
         } else {
             vec![Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?]
@@ -172,13 +178,38 @@ pub struct Unit {
 }
 
 impl Unit {
+    fn parse_meter(kind: &str, value: &str) -> Option<Vec<Self>> {
+        let value: f64 = value.parse().ok()?;
+        let (address, eeprom, input_mv, config, limit) = if kind == "ameter" {
+            (0x48, 0x51, -value * 50.0, 0x8b80, 4.0)
+        } else {
+            (0x49, 0x53, -value * 15.918958, 0x8580, 36.0)
+        };
+        if !(-limit..=limit).contains(&value) {
+            return None;
+        }
+        let build = |address, model, registers| Self {
+            address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+            servos8: false, drive_ac: None, control: Some(model), angle8: false,
+            keyboard: None, byte_unit: false, thermal_median: None,
+            thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+            dummy_remaining: 0, registers, pointer: 0, selecting: false,
+        };
+        let mut regs = [0; 256];
+        regs[0xff] = address;
+        Some(vec![
+            build(address, controls::Control::Ads1115(ads1115::Ads1115::new(input_mv, config)), regs),
+            build(eeprom, controls::Control::ReadOnly, ads1115::calibration_eeprom()),
+        ])
+    }
+
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
         if matches!(kind, "8angle" | "cardkb2") {
             return Self::parse_input_unit(kind, fields);
         }
-        if matches!(kind, "roller485" | "roller485-lite" | "rollercan" | "rollercan-lite" | "step16" | "timerpwr" | "pbhub" | "pbhub-v11" | "8encoder" | "extencoder" | "8servos") {
+        if matches!(kind, "roller485" | "roller485-lite" | "rollercan" | "rollercan-lite" | "step16" | "timerpwr" | "pbhub" | "pbhub-v11" | "8encoder" | "extencoder" | "8servos" | "rtc" | "qrcode" | "hbridge" | "hbridge-v11" | "mq" | "ain4-20ma" | "accel" | "weight-i2c" | "scales" | "mini-scales") {
             let (model, address, registers) = controls::Control::parse(kind, fields)?;
             return Some(Self {
                 address, mux: MuxLink::None, bmi: None, spl06: None,
@@ -558,6 +589,14 @@ pub struct Peer {
 impl I2cDevice for Peer {
     fn address(&self, _configured: u8) -> u8 { self.shared.borrow().address }
 
+    fn synchronize_time(&mut self, nanos: u64) {
+        match &mut self.shared.borrow_mut().control {
+            Some(controls::Control::Rtc(rtc)) => rtc.advance_to(nanos),
+            Some(controls::Control::Ads1115(adc)) => adc.synchronize_time(nanos),
+            _ => {}
+        }
+    }
+
     fn pins(&self) -> Option<(u8, u8)> { Some(self.pins) }
 
     fn start(&mut self, read: bool) -> bool {
@@ -565,6 +604,19 @@ impl I2cDevice for Peer {
         if let MuxLink::Child { channel, control } = &unit.mux {
             if control.get() & (1 << channel) == 0 {
                 return false;
+            }
+        }
+        match &mut unit.control {
+            Some(controls::Control::Rtc(rtc)) => return rtc.start(read),
+            Some(controls::Control::QrCode(qr)) => {
+                let result = qr.start(read);
+                return result;
+            }
+            _ => {}
+        }
+        if read {
+            if let Some(controls::Control::Ads1115(adc)) = &mut unit.control {
+                adc.begin_read();
             }
         }
         if let Some(id) = &mut unit.id {
@@ -604,6 +656,9 @@ impl I2cDevice for Peer {
 
     fn requested_address(&self, byte: u8) -> Option<u8> {
         let unit = self.shared.borrow();
+        if let Some(controls::Control::QrCode(qr)) = &unit.control {
+            return qr.requested_address(byte);
+        }
         if unit.selecting || unit.pointer != 0xff {
             return None;
         }
@@ -616,6 +671,15 @@ impl I2cDevice for Peer {
 
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
+        match &mut unit.control {
+            Some(controls::Control::Rtc(rtc)) => return rtc.write(byte),
+            Some(controls::Control::QrCode(qr)) => {
+                let result = qr.write(byte);
+                unit.address = qr.address(0x21);
+                return result;
+            }
+            _ => {}
+        }
         if let Some(id) = &mut unit.id {
             return id.write(byte);
         }
@@ -733,6 +797,14 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        match &mut unit.control {
+            Some(controls::Control::Rtc(rtc)) => return rtc.read(),
+            Some(controls::Control::QrCode(qr)) => {
+                let result = qr.read();
+                return result;
+            }
+            _ => {}
+        }
         if let Some(id) = &mut unit.id {
             return id.read();
         }
@@ -771,6 +843,38 @@ impl I2cDevice for Peer {
 #[cfg(test)]
 mod tests {
     use super::parse_bus;
+
+    #[test]
+    fn rtc_and_meter_eeprom_share_address_only_when_channels_are_selected() {
+        use super::{I2cDevice, Peer, Rc, RefCell};
+        let fixtures = [
+            "2,1,pahub,112,0".to_owned(),
+            "2,1,channel=0,rtc,1704067200,true".to_owned(),
+            "2,1,channel=1,ameter,1.25".to_owned(),
+        ];
+        let peers = parse_bus(&fixtures, 48).unwrap();
+        let mut rtc = None;
+        let mut eeprom = None;
+        let mut hub = None;
+        for (pins, unit) in peers {
+            let address = unit.address;
+            let peer = Peer { pins, shared: Rc::new(RefCell::new(unit)) };
+            match address {
+                0x70 => hub = Some(peer),
+                0x51 if rtc.is_none() => rtc = Some(peer),
+                0x51 => eeprom = Some(peer),
+                _ => {}
+            }
+        }
+        let (mut hub, mut rtc, mut eeprom) = (hub.unwrap(), rtc.unwrap(), eeprom.unwrap());
+        assert!(hub.start(false));
+        assert!(hub.write(2));
+        assert!(!rtc.start_address(0x51, 0x51, true));
+        assert!(eeprom.start_address(0x51, 0x51, false));
+        assert!(eeprom.write(248));
+        assert!(eeprom.start_address(0x51, 0x51, true));
+        assert_eq!([eeprom.read(), eeprom.read(), eeprom.read()], [5, 3, 0xe8]);
+    }
 
     #[test]
     fn accepts_distinct_addresses_on_a_shared_bus() {
