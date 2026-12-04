@@ -36,6 +36,7 @@ mod cores3_pwm_units;
 mod cores3_port_b_units;
 mod cores3_thermal;
 mod cores3_nfc;
+pub use cores3_nfc::external_nfc;
 mod cores3_uhf_rfid;
 mod cores3_zigbee;
 mod cores3_qrcode;

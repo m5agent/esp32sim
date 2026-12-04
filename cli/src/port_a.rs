@@ -14,6 +14,9 @@ mod thermal;
 mod tvoc;
 mod rfid;
 mod io_registers;
+mod ranging;
+mod scd;
+mod tmos;
 mod analog_stream;
 mod small_i2c;
 mod cardkb;
@@ -268,6 +271,30 @@ impl Unit {
         if matches!(kind, "dac" | "dlight") {
             let (address, model) = analog_stream::AnalogStream::parse(kind, fields)?;
             return Some(Self::from_peripheral(address, Box::new(model)));
+        }
+        if matches!(kind, "tof" | "mini-tof-90" | "tof4m") {
+            return Some(Self::from_peripheral(0x29, Box::new(ranging::Ranging::parse(kind, fields)?)));
+        }
+        if matches!(kind, "co2" | "co2l") {
+            return Some(Self::from_peripheral(0x62, Box::new(scd::Scd::parse(kind, fields)?)));
+        }
+        if kind == "tmos-pir" {
+            return Some(Self::from_peripheral(0x5a, Box::new(tmos::Tmos::parse(fields)?)));
+        }
+        if kind == "nfc" {
+            let present = match fields.next() {
+                None => false,
+                Some("true") => true,
+                Some("false") => false,
+                Some(_) => return None,
+            };
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self::from_peripheral(0x50, esp32s3::board::external_nfc(present)));
+        }
+        if kind == "rfid2" {
+            return Some(Self::from_peripheral(0x28, Box::new(rfid::parse_v2(fields)?)));
         }
         if kind == "heart" {
             return Some(Self::from_peripheral(0x57, Box::new(heart::Heart::parse(fields)?)));
@@ -937,6 +964,42 @@ impl I2cDevice for Peer {
 #[cfg(test)]
 mod tests {
     use super::parse_bus;
+
+    #[test]
+    fn pahub_child_cannot_reuse_the_hub_upstream_address() {
+        let bus = [
+            "2,1,pahub,112,0".to_string(),
+            "2,1,channel=3,env-iii,27.25,63.4,99700".to_string(),
+        ];
+        assert!(super::parse_bus(&bus, 48).is_err());
+        let root = [
+            "2,1,pahub,112,0".to_string(),
+            "2,1,env-iii,27.25,63.4,99700".to_string(),
+        ];
+        assert!(super::parse_bus(&root, 48).is_err());
+        // Equal child addresses are isolated across channels, not on one.
+        let two_channels = [
+            "2,1,pahub,112,0".to_string(),
+            "2,1,channel=0,joystick2,128,128,false".to_string(),
+            "2,1,channel=1,joystick2,64,64,false".to_string(),
+        ];
+        assert!(super::parse_bus(&two_channels, 48).is_ok());
+        let same_channel = [
+            "2,1,pahub,112,0".to_string(),
+            "2,1,channel=2,joystick2,128,128,false".to_string(),
+            "2,1,channel=2,joystick2,64,64,false".to_string(),
+        ];
+        assert!(super::parse_bus(&same_channel, 48).is_err());
+    }
+
+    #[test]
+    fn nfc_accepts_an_optional_tag_and_uses_the_stock_address() {
+        assert_eq!(super::Unit::parse("nfc").unwrap().address, 0x50);
+        assert_eq!(super::Unit::parse("nfc,true").unwrap().address, 0x50);
+        assert_eq!(super::Unit::parse("nfc,false").unwrap().address, 0x50);
+        assert!(super::Unit::parse("nfc,unexpected").is_none());
+        assert!(super::Unit::parse("nfc,true,extra").is_none());
+    }
 
     #[test]
     fn rtc_and_meter_eeprom_share_address_only_when_channels_are_selected() {
