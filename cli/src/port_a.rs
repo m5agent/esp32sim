@@ -273,8 +273,17 @@ impl Unit {
         if kind == "tmos-pir" {
             return Some(Self::from_peripheral(0x5a, Box::new(tmos::Tmos::parse(fields)?)));
         }
-        if kind == "nfc" && fields.next().is_none() {
-            return Some(Self::from_peripheral(0x50, esp32s3::board::external_nfc()));
+        if kind == "nfc" {
+            let present = match fields.next() {
+                None => false,
+                Some("true") => true,
+                Some("false") => false,
+                Some(_) => return None,
+            };
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self::from_peripheral(0x50, esp32s3::board::external_nfc(present)));
         }
         if kind == "rfid2" {
             return Some(Self::from_peripheral(0x28, Box::new(rfid::parse_v2(fields)?)));
@@ -949,9 +958,12 @@ mod tests {
     use super::parse_bus;
 
     #[test]
-    fn nfc_accepts_only_the_kind_and_uses_the_stock_address() {
+    fn nfc_accepts_an_optional_tag_and_uses_the_stock_address() {
         assert_eq!(super::Unit::parse("nfc").unwrap().address, 0x50);
+        assert_eq!(super::Unit::parse("nfc,true").unwrap().address, 0x50);
+        assert_eq!(super::Unit::parse("nfc,false").unwrap().address, 0x50);
         assert!(super::Unit::parse("nfc,unexpected").is_none());
+        assert!(super::Unit::parse("nfc,true,extra").is_none());
     }
 
     #[test]
