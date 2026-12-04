@@ -1,5 +1,6 @@
 //! Native I2C Unit peers and Port A channel routing.
 mod drive_ac;
+mod legacy;
 
 use esp_periph::i2c::I2cDevice;
 use esp_soc::devices::bmi270::Bmi270;
@@ -144,6 +145,7 @@ pub struct Unit {
     byte_unit: bool,
     thermal_median: Option<f64>,
     thermal_offset: u16,
+    ncir: Option<legacy::Ncir>,
     dummy_bytes: u8,
     dummy_remaining: u8,
     registers: [u8; 256],
@@ -162,7 +164,7 @@ impl Unit {
             let (model, address, registers) = drive_ac::Kind::parse(kind, fields)?;
             return Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
                                servos8: false, drive_ac: Some(model), angle8: false, keyboard: None, byte_unit: false,
-                               thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                               thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0,
                                dummy_remaining: 0, registers, pointer: 0, selecting: false });
         }
         if matches!(kind, "ina226-1a" | "ina226-10a") {
@@ -174,7 +176,7 @@ impl Unit {
             let (shunt, calibration) = if kind == "ina226-1a" { (0.08, 0x0800) } else { (0.005, 0x0c80) };
             let ina226 = Ina226 { voltage, current, shunt, config: 0x4127, calibration, mask: 0, alert: 0, offset: 0, high: 0 };
             return Some(Self { address: 0x41, mux: MuxLink::None, bmi: None, spl06: None, ina226: Some(ina226),
-                       servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                       servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None,
                        dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "8servos2-i2c" {
@@ -187,7 +189,7 @@ impl Unit {
                 return None;
             }
             return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
-                               bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                               bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None,
                                dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "bmm350" {
@@ -198,6 +200,30 @@ impl Unit {
         }
         if matches!(kind, "bytebutton" | "byteswitch") {
             return Self::parse_byte_unit(kind, fields);
+        }
+        if matches!(kind, "joystick" | "joystick-v11" | "ncir") {
+            let mut registers = [0; 256];
+            let (address, ncir) = match kind {
+                "ncir" => (0x5a, Some(legacy::Ncir::parse(&mut fields)?)),
+                _ => {
+                    for cell in &mut registers[0x52..=0x54] {
+                        *cell = fields.next()?.parse().ok()?;
+                    }
+                    if registers[0x54] > 1 {
+                        return None;
+                    }
+                    (0x52, None)
+                }
+            };
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self {
+                address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                servos8: false, drive_ac: None, angle8: false, keyboard: None,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, ncir,
+                dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false,
+            });
         }
         let first = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
         let second = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
@@ -226,7 +252,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -259,7 +285,7 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: true, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     fn parse_input_unit(kind: &str, mut fields: std::str::Split<'_, char>) -> Option<Self> {
@@ -286,7 +312,7 @@ impl Unit {
         registers[0xff] = address;
         Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
                     servos8: false, drive_ac: None, angle8, keyboard, byte_unit: false, thermal_median: None,
-                    thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers,
+                    thermal_offset: 0, ncir: None, dummy_bytes: 0, dummy_remaining: 0, registers,
                     pointer: 0, selecting: false })
     }
 
@@ -313,7 +339,7 @@ impl Unit {
         let address = 0x25 + rotary;
         registers[0xff] = address;
         Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: true, drive_ac: None, angle8: false, keyboard: None,
-                    byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                    byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0,
                     dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -334,7 +360,7 @@ impl Unit {
         let mut peers = Vec::with_capacity(4);
         for address in [0x68, 0x69] {
             peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
-                byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0,
                 dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind != "dof6" {
@@ -362,7 +388,7 @@ impl Unit {
         registers[0x15] = (pressure << 4) as u8;
         Self {
             address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0), ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
-            byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+            byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, dummy_bytes: 0,
             dummy_remaining: 0, registers, pointer: 0, selecting: false,
         }
     }
@@ -387,7 +413,7 @@ impl Unit {
             let base = 0x31 + channel * 3;
             registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
         }
-        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None,
                     dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -414,7 +440,7 @@ impl Unit {
             let raw = (value * 128.0).round() as i16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, ncir: None, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
 
@@ -547,6 +573,9 @@ impl I2cDevice for Peer {
             unit.selecting = false;
             return true;
         }
+        if unit.ncir.is_some() {
+            return false;
+        }
         let register = unit.pointer;
         if let Some(ina) = &mut unit.ina226 {
             return ina.write(register, byte);
@@ -632,6 +661,11 @@ impl I2cDevice for Peer {
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
         let pointer = unit.pointer;
+        if let Some(ncir) = &unit.ncir {
+            let value = ncir.read(pointer, unit.thermal_offset);
+            unit.thermal_offset = unit.thermal_offset.saturating_add(1);
+            return value;
+        }
         if let Some(ina) = &mut unit.ina226 {
             return ina.read(pointer);
         }
