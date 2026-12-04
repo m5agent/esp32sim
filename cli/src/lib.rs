@@ -53,7 +53,9 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
     eprintln!("  --port-a-unit UNIT,A,B,PRESSED   attach a Joystick2, NCIR2 or 4Relay fixture on Core2 or CoreS3");
-    eprintln!("  --i2c-unit SDA,SCL,UNIT,A,B,PRESSED   attach a modeled I2C Unit (repeatable)");
+    eprintln!("  --i2c-unit SDA,SCL,[channel=N,]UNIT,FIELDS   attach a modeled I2C Unit (repeatable)");
+    eprintln!("    PaHub root: SDA,SCL,pahub,ADDRESS,MASK; children use channel=0 through channel=5");
+    eprintln!("    Unit fixture fields are listed in docs/cli.md");
     eprintln!("  --grove tmp105       attach the 0x48 test sensor on Atom Echo or Basic v2.7");
     eprintln!("  --sd IMG, --sd-rw IMG an SD card, copy-on-write / write-through;");
     eprintln!("                        --sd-prg-us N, --sd-serial HEX for its programming time and serial");
