@@ -2,6 +2,26 @@
 use esp_periph::i2c::I2cDevice;
 use std::{cell::RefCell, rc::Rc};
 
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
+    let mut occupied = std::collections::HashSet::new();
+    let mut units = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut fields = spec.splitn(3, ',');
+        let mut pin = || fields.next()?.parse::<u8>().ok().filter(|pin| *pin <= max_pin);
+        let sda = pin().ok_or("invalid --i2c-unit SDA pin")?;
+        let scl = pin().ok_or("invalid --i2c-unit SCL pin")?;
+        if sda == scl {
+            return Err("--i2c-unit SDA and SCL must differ");
+        }
+        let unit = fields.next().and_then(Unit::parse).ok_or("invalid --i2c-unit fixture")?;
+        if !occupied.insert((sda, scl, unit.address)) {
+            return Err("duplicate --i2c-unit address on the same bus");
+        }
+        units.push(((sda, scl), unit));
+    }
+    Ok(units)
+}
+
 pub struct Unit {
     address: u8,
     registers: [u8; 256],
@@ -111,5 +131,28 @@ impl I2cDevice for Peer {
         let value = unit.registers[unit.pointer as usize];
         unit.pointer = unit.pointer.wrapping_add(1);
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bus;
+
+    #[test]
+    fn accepts_distinct_addresses_on_a_shared_bus() {
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let units = parse_bus(&specs, 48).expect("distinct addresses");
+        assert_eq!(units[0].0, (2, 1));
+        assert_eq!(units[0].1.address, 0x63);
+        assert_eq!(units[1].1.address, 0x26);
+    }
+
+    #[test]
+    fn rejects_duplicate_addresses_and_invalid_pins() {
+        let fixture = String::from("2,1,4relay,0,0,false");
+        assert!(parse_bus(&[fixture.clone(), fixture], 48).is_err());
+        for spec in ["2,2,4relay,0,0,false", "49,1,4relay,0,0,false"] {
+            assert!(parse_bus(&[spec.into()], 48).is_err());
+        }
     }
 }
