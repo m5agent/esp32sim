@@ -249,16 +249,21 @@ single-touch drag. Use a separate output directory for each capture.
 
 The ESP-IDF v6.1 UserDemo uses rev ≥ 3 DMA2D RX2 for LVGL PPA fills.
 The model routes its completion through the rev3 interrupt-matrix map
-register on each core. The board profile supplies the factory USB_PHY_SEL eFuse value of 1.
-The demo skips the USB PHY programming prompt and continues to its startup
-UI after the Ethernet MAC initialization timeout.
+register on each core. Both cores report the asserted source at bit 5 of
+status word 4 even when its route is zero. The board profile supplies the
+factory USB_PHY_SEL eFuse value of 1. The demo skips the USB PHY programming
+prompt and continues to Startup after the Ethernet MAC initialization timeout.
+
+Replay the factory UI with the archive's merged image:
 
 ```sh
-"$ESP32SIM_P4" --board m5stack-corep4x --boot rom \
-  --rom "$ESP32SIM_ROM_DIR/esp32p4_rev300_rom.elf" --flash-image "$USER_DEMO_BIN" \
-  --console both --script tools/corep4x/user-demo.txt --max-seconds 10 \
-  --tft-png /tmp/corep4x-user-demo.png
+USER_DEMO_BIN="$USER_DEMO_BIN" tools/corep4x/run.sh user-demo /tmp/corep4x-user-demo
 ```
+
+The replay captures idle Startup and sends a left swipe through the CST3530
+after the Ethernet error. It compares decoded framebuffers and checks the
+Function toolbar and SD-card icon. The UserDemo Startup gesture handler at
+revision `2bd4c443` maps left to Function and right to Info.
 
 
 ## SD card

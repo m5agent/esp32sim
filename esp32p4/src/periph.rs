@@ -94,6 +94,7 @@ pub struct IntMatrix {
     pub map: [[u32; src::COUNT]; 2], pub status: [u32; 4],
     dma2d_rx2_map: Option<[u32; 2]>,
     dma2d_rx2_configured: bool,
+    status4: u32,
     ram: RegRam,
 }
 impl Default for IntMatrix { fn default() -> Self { Self::new() } }
@@ -101,7 +102,7 @@ impl IntMatrix {
     pub fn new() -> Self {
         let mut ram = RegRam::new();
         for core in 0..2 { ram.write(core * 0x800 + 0x210, 1); ram.write(core * 0x800 + 0x3fc, 0x0200_3020); }   // REG_CLK_EN, DATE
-        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], dma2d_rx2_map: None, dma2d_rx2_configured: false, ram }
+        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], dma2d_rx2_map: None, dma2d_rx2_configured: false, status4: 0, ram }
     }
 }
 impl Device for IntMatrix {
@@ -110,6 +111,7 @@ impl Device for IntMatrix {
         match o {
             0x000..=0x1fc => self.map[core][(o / 4) as usize],
             0x200..=0x20c => self.status[((o - 0x200) / 4) as usize],
+            0x220 if self.dma2d_rx2_map.is_some() => self.status4,
             0x214 if self.dma2d_rx2_map.is_some() => self.dma2d_rx2_map.unwrap()[core],
             _ => self.ram.read(off),
         }
@@ -119,6 +121,7 @@ impl Device for IntMatrix {
         match o {
             0x000..=0x1fc => self.map[core][(o / 4) as usize] = v & 0x3f,
             0x200..=0x20c => {}
+            0x220 if self.dma2d_rx2_map.is_some() => {}
             0x214 if self.dma2d_rx2_map.is_some() => {
                 self.dma2d_rx2_map.as_mut().unwrap()[core] = v & 0x3f;
                 self.dma2d_rx2_configured = true;
@@ -746,6 +749,10 @@ impl DeviceSet for Peripherals {
     fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         // INTR_STATUS_0..3 read the source state.
         if block == 0x500d6 && !write && (0x200..=0x20c).contains(&(off & 0x7ff)) { self.intmtx.status = self.source_status(); }
+        // IDF v6.1 register/hw_ver3/soc/interrupt_core{0,1}_reg.h: source 133 is STATUS_REG_4 bit 5.
+        if block == 0x500d6 && !write && off & 0x7ff == 0x220 && self.intmtx.dma2d_rx2_map.is_some() {
+            self.intmtx.status4 = (((self.dma2d.irq_bits() >> 2) & 1) as u32) << 5;
+        }
         if (block == 0x50110 && off == 0x1a4 || block == 0x50126 && off == 0x4) && !write { self.rng.now = self.clock.cycles() as u32; }
         // IDF v5.4.2 hp_sys_clkrst_reg.h and gpio_sig_map.h: controller dividers
         // in CTRL10/11, independently selected pads through GPIO matrix 68..71.

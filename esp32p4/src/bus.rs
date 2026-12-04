@@ -905,6 +905,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rev3_dma2d_rx2_status_is_independent_of_routing_and_resets() {
+        // IDF v6.1 hw_ver3 dma2d_reg.h and interrupt_core{0,1}_reg.h.
+        const TX0: u32 = 0x5008_8000;
+        const RX2: u32 = TX0 + 0x700;
+        const MATRIX: u32 = 0x500d_6000;
+        const RX2_STATUS: u32 = 1 << 5;
+        let mut bus = SocBus::new(0x1000, [0; 6], (3, 0));
+        let assert_rx2 = |bus: &mut SocBus| {
+            // Start M2M with a null TX descriptor to assert RX2's descriptor-error IRQ.
+            for (addr, value) in [(RX2, 1), (RX2 + 8, 1 << 3), (RX2 + 0x1c, 1 << 22),
+                                  (TX0 + 0x38, 4), (TX0 + 0x1c, 1 << 21)] {
+                bus.periph.write32(addr, value);
+            }
+            bus.run_dma2d();
+        };
+        let check_status = |bus: &mut SocBus, expected| {
+            for core in [0, 0x800] {
+                assert_eq!(bus.periph.read32(MATRIX + core + 0x220), expected);
+            }
+        };
+        check_status(&mut bus, 0);
+        assert_rx2(&mut bus);
+        check_status(&mut bus, RX2_STATUS);
+        for core in [0, 0x800] {
+            bus.periph.write32(MATRIX + core + 0x214, 19);
+            bus.periph.refresh_lines();
+            check_status(&mut bus, RX2_STATUS);
+            bus.periph.write32(MATRIX + core + 0x214, 0);
+            bus.periph.refresh_lines();
+            check_status(&mut bus, RX2_STATUS);
+        }
+        bus.periph.write32(RX2 + 0x10, 1 << 3);
+        check_status(&mut bus, 0);
+        assert_rx2(&mut bus);
+        check_status(&mut bus, RX2_STATUS);
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        check_status(&mut bus, 0);
+    }
+
+    #[test]
     fn p4_aes_dma_waits_for_both_links_and_writes_ciphertext() {
         const AES: u32 = 0x5009_0000;
         const IN: u32 = 0x5008_a000;

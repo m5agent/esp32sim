@@ -30,10 +30,25 @@ def pixel(pixels, x, y):
 
 
 def main():
-    parser_usage = "usage: check.py display|imu|touch|multi-touch CAPTURE_DIR"
-    if len(sys.argv) != 3 or sys.argv[1] not in {"display", "imu", "touch", "multi-touch"}:
+    parser_usage = "usage: check.py display|imu|touch|multi-touch|user-demo CAPTURE_DIR"
+    if len(sys.argv) != 3 or sys.argv[1] not in {"display", "imu", "touch", "multi-touch", "user-demo"}:
         raise SystemExit(parser_usage)
     case, directory = sys.argv[1], Path(sys.argv[2])
+    if case == "user-demo":
+        for capture in ("idle", "function"):
+            console = (directory / f"{capture}.log").read_text(errors="replace")
+            model = (directory / f"{capture}.model").read_text(errors="replace")
+            assert "Ethernet initialization failed: ESP_FAIL" in console
+            assert "stop: Halted" in model
+            assert re.search(r"DSI scans=[1-9]\d* panel_ready=true visible=true", model)
+            assert not re.search(r"Guru Meditation|assert failed|abort\(\) was called", console)
+        idle, function = (frame(directory / f"{capture}.png") for capture in ("idle", "function"))
+        assert function != idle, "left swipe did not leave Startup"
+        # Detect the Function toolbar and SD-card icon in the unmodified factory UI.
+        assert pixel(function, 10, 50) == (230, 222, 230)
+        assert pixel(function, 300, 105) == (98, 93, 98)
+        print("user-demo PASS (Startup to Function)")
+        return
     console = (directory / "console.log").read_text(errors="replace")
     model = (directory / "model.log").read_text(errors="replace")
     assert "save to NVS : board:31" in console, "Core P4X board detection missing"
