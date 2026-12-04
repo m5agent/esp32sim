@@ -133,11 +133,13 @@ struct Glass {
     register: u8,
     on: bool,
     inverse: bool,
+    buttons: u8,
+    buzzer: [u8; 8],
 }
 
 impl Default for Glass {
     fn default() -> Self {
-        Self { picture: [0; 1024], gram: [0; 1024], visible: [0; 1024], register: 0, on: true, inverse: false }
+        Self { picture: [0; 1024], gram: [0; 1024], visible: [0; 1024], register: 0, on: true, inverse: false, buttons: 0, buzzer: [0; 8] }
     }
 }
 
@@ -171,7 +173,9 @@ impl Glass {
 
     fn read(&self) -> u8 {
         match self.register {
-            0xfe | 0xd0 | 0xd1 => 1, // firmware revision and released keys
+            0xfe => 1,
+            0xd0 => u8::from(self.buttons & 1 == 0),
+            0xd1 => u8::from(self.buttons & 2 == 0),
             _ => 0,
         }
     }
@@ -205,6 +209,31 @@ impl OledUnit {
         Self { kind, panel, commands: 0, data_bytes: 0, read_bytes: 0 }
     }
 
+    pub(super) fn set_glass_inputs(&mut self, buttons: u8, buzzer: [u8; 8]) {
+        if let Panel::Glass(panel) = &mut self.panel {
+            panel.buttons = buttons;
+            panel.buzzer = buzzer;
+        }
+    }
+
+    pub(super) fn set_oled_inputs(&mut self, contrast: u8, on: bool, inverted: bool, line: u8) {
+        let power = 0xae | u8::from(on);
+        let inverse = 0xa6 | u8::from(inverted);
+        match &mut self.panel {
+            Panel::Ssd(panel) => {
+                for command in [0x81, contrast, power, inverse, 0x40 | (line & 63)] {
+                    panel.command(command);
+                }
+            }
+            Panel::Sh(panel) => {
+                for command in [0x81, contrast, power, inverse, 0xdc, line] {
+                    panel.write(false, command);
+                }
+            }
+            Panel::Glass(_) => {}
+        }
+    }
+
     pub(super) fn state(&self) -> Json {
         let (width, height) = self.kind.dimensions();
         let mut frame = Vec::with_capacity(width * height / 8);
@@ -234,6 +263,10 @@ impl OledUnit {
             ("data-bytes", Json::counter(self.data_bytes)),
             ("read-bytes", Json::counter(self.read_bytes)),
             ("frame", Json::register_bytes(frame)),
+            ("buzzer", Json::register_bytes(match &self.panel {
+                Panel::Glass(panel) => panel.buzzer.to_vec(),
+                _ => Vec::new(),
+            })),
         ])
     }
 }

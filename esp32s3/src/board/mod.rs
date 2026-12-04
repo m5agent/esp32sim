@@ -12,6 +12,8 @@
 //! - `NoBoard` — a bare module: nothing on the pins (any ESP32-S3 firmware, console only)
 pub use esp_soc::board::{Board, BoardEdge, BoardModel, NoBoard, VirtualCycle};
 
+mod external_display;
+pub use external_display::external_display;
 mod atom_s3;
 mod atom_s3_panel;
 mod atom_s3_camera;

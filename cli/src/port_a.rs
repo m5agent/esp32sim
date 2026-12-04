@@ -13,6 +13,8 @@ mod motion;
 mod thermal;
 mod tvoc;
 mod rfid;
+mod io_registers;
+mod analog_stream;
 mod small_i2c;
 mod cardkb;
 mod env_pro;
@@ -254,6 +256,18 @@ impl Unit {
         }
         if kind == "rfid" {
             return Some(Self::from_peripheral(0x28, Box::new(rfid::parse(fields)?)));
+        }
+        if matches!(kind, "glass" | "glass2" | "lcd" | "mini-oled" | "oled") {
+            let (address, model) = esp32s3::board::external_display(kind, fields)?;
+            return Some(Self::from_peripheral(address, model));
+        }
+        if matches!(kind, "color" | "extio" | "extio2" | "servo8-hat" | "dcssr") {
+            let (address, model) = io_registers::IoRegisters::parse(kind, fields)?;
+            return Some(Self::from_peripheral(address, Box::new(model)));
+        }
+        if matches!(kind, "dac" | "dlight") {
+            let (address, model) = analog_stream::AnalogStream::parse(kind, fields)?;
+            return Some(Self::from_peripheral(address, Box::new(model)));
         }
         if kind == "heart" {
             return Some(Self::from_peripheral(0x57, Box::new(heart::Heart::parse(fields)?)));
