@@ -57,7 +57,17 @@ impl I2cDevice for Lsm6ds3trc {
             return self.registers.write(0x04);
         }
         self.pointer = Some(pointer.wrapping_add(1));
-        self.registers.write(byte)
+        let ack = self.registers.write(byte);
+        if matches!(pointer, 0x10 | 0x11) {
+            // LSM6DS3TR-C datasheet: CTRL1_XL/CTRL2_G ODR, STATUS_REG XLDA/GDA
+            // and OUTZ_H_XL. A stationary sensor continuously supplies the same sample.
+            let r = &mut self.registers.regs;
+            let accel_on = r[0x10] >> 4 != 0;
+            let gyro_on = r[0x11] >> 4 != 0;
+            r[0x1e] = u8::from(accel_on) | (u8::from(gyro_on) << 1);
+            r[0x2d] = if accel_on { [0x40, 0x08, 0x20, 0x10][(r[0x10] >> 2 & 3) as usize] } else { 0 };
+        }
+        ack
     }
     fn read(&mut self) -> u8 { self.registers.read() }
 }

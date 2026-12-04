@@ -456,6 +456,12 @@ impl SocBus {
     /// The board's I2C devices on I2C1 (bus 0 of `BoardModel::i2c_devices`).
     pub fn attach_board_devices(&mut self) {
         self.board_power = self.board.soc_powered();
+        if self.board.name() == "m5stack-corep4x" {
+            // Factory USB_PHY_SEL: IDF v6.1 esp32p4/esp_efuse_table_v3.0.csv,
+            // BLK0 bit 57, exposed by hw_ver3/soc/efuse_reg.h at 0x30 bit 25.
+            let repeat_data0 = self.periph.efuse.read(0x30);
+            self.periph.efuse.write(0x30, repeat_data0 | (1 << 25));
+        }
         // Original Tab5 models the 4.00a HS identity measured on P4 in TinyUSB
         // 0.21.0~2 dwc2_info.py and required by ESP-IDF 858a988d usb_dwc_hal.c.
         if matches!(self.board.name(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto") && self.wafer.0 < 3 {

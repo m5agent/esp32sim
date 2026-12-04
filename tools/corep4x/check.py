@@ -1,4 +1,4 @@
-"""Check the display and touch captures from run.sh against the docs sketches."""
+"""Check the display, IMU and touch captures from run.sh against the docs sketches."""
 
 import re
 import struct
@@ -30,8 +30,8 @@ def pixel(pixels, x, y):
 
 
 def main():
-    parser_usage = "usage: check.py display|touch|multi-touch CAPTURE_DIR"
-    if len(sys.argv) != 3 or sys.argv[1] not in {"display", "touch", "multi-touch"}:
+    parser_usage = "usage: check.py display|imu|touch|multi-touch CAPTURE_DIR"
+    if len(sys.argv) != 3 or sys.argv[1] not in {"display", "imu", "touch", "multi-touch"}:
         raise SystemExit(parser_usage)
     case, directory = sys.argv[1], Path(sys.argv[2])
     console = (directory / "console.log").read_text(errors="replace")
@@ -47,6 +47,10 @@ def main():
         expected = [(255, 0, 0), (255, 255, 0), (0, 255, 0),
                     (0, 255, 255), (0, 0, 255), (255, 0, 255)]
         assert [pixel(pixels, 60 + 66 * n, 438) for n in range(6)] == expected
+    elif case == "imu":
+        assert "IMU enabled: yes" in console
+        assert re.search(r"A: -?0\.000 -?0\.000 -1\.000 \| G: -?0\.000 -?0\.000 -?0\.000", console)
+        assert pixel(pixels, 240, 231) == (0, 255, 0), "stationary sample marker missing"
     elif case == "touch":
         assert "Touch clicked at 160, 230" in console, "tap not acknowledged"
         assert pixel(pixels, 275, 245) == (123, 125, 123), "drag release marker missing"

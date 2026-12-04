@@ -93,6 +93,7 @@ pub use esp_periph::clic::{ClicCore, CLIC_IDS, CLIC_EXT_OFFSET};
 pub struct IntMatrix {
     pub map: [[u32; src::COUNT]; 2], pub status: [u32; 4],
     dma2d_rx2_map: Option<[u32; 2]>,
+    dma2d_rx2_configured: bool,
     ram: RegRam,
 }
 impl Default for IntMatrix { fn default() -> Self { Self::new() } }
@@ -100,7 +101,7 @@ impl IntMatrix {
     pub fn new() -> Self {
         let mut ram = RegRam::new();
         for core in 0..2 { ram.write(core * 0x800 + 0x210, 1); ram.write(core * 0x800 + 0x3fc, 0x0200_3020); }   // REG_CLK_EN, DATE
-        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], dma2d_rx2_map: None, ram }
+        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], dma2d_rx2_map: None, dma2d_rx2_configured: false, ram }
     }
 }
 impl Device for IntMatrix {
@@ -118,7 +119,10 @@ impl Device for IntMatrix {
         match o {
             0x000..=0x1fc => self.map[core][(o / 4) as usize] = v & 0x3f,
             0x200..=0x20c => {}
-            0x214 if self.dma2d_rx2_map.is_some() => self.dma2d_rx2_map.as_mut().unwrap()[core] = v & 0x3f,
+            0x214 if self.dma2d_rx2_map.is_some() => {
+                self.dma2d_rx2_map.as_mut().unwrap()[core] = v & 0x3f;
+                self.dma2d_rx2_configured = true;
+            }
             _ => self.ram.write(off, v),
         }
         WriteEffect::INTMAP
@@ -949,11 +953,20 @@ impl Peripherals {
     /// Present the asserted sources to each core's CLIC through its matrix. Returns true if any
     /// source changed.
     pub fn refresh_lines(&mut self) -> bool {
+        if self.intmtx.dma2d_rx2_configured { return self.refresh_routed_lines::<true>(); }
+        self.refresh_routed_lines::<false>()
+    }
+
+    #[inline]
+    fn refresh_routed_lines<const RX2: bool>(&mut self) -> bool {
         let st = self.source_status();
-        let rx2 = self.intmtx.dma2d_rx2_map.filter(|_| self.dma2d.irq_bits() & (1 << 2) != 0);
-        let changed = st != self.last_status || rx2.is_some() != self.dma2d_rx2_pending;
+        let rx2 = if RX2 { self.intmtx.dma2d_rx2_map.filter(|_| self.dma2d.irq_bits() & (1 << 2) != 0) } else { None };
+        let mut changed = st != self.last_status;
         self.last_status = st;
-        self.dma2d_rx2_pending = rx2.is_some();
+        if RX2 {
+            changed |= rx2.is_some() != self.dma2d_rx2_pending;
+            self.dma2d_rx2_pending = rx2.is_some();
+        }
         for core in 0..2 {
             let mut input = 0u64;
             for (w, &word) in st.iter().enumerate() {

@@ -242,13 +242,16 @@ python3 tools/corep4x/check.py display /tmp/corep4x-display
 ```
 
 The `touch` and `multi-touch` cases replay presses, drag and releases.
+The `imu` case checks sensor detection, stationary acceleration and gyro
+readings, and the centered marker on the display.
 `COREP4X_SECONDS` selects an earlier capture, for example `3.30` for the
 single-touch drag. Use a separate output directory for each capture.
 
 The ESP-IDF v6.1 UserDemo uses rev ≥ 3 DMA2D RX2 for LVGL PPA fills.
 The model routes its completion through the rev3 interrupt-matrix map
-register on each core. The demo reaches its startup UI, with the USB PHY
-eFuse programming dialog dismissible through touch after the write fails.
+register on each core. The board profile supplies the factory USB_PHY_SEL eFuse value of 1.
+The demo skips the USB PHY programming prompt and continues to its startup
+UI after the Ethernet MAC initialization timeout.
 
 ```sh
 "$ESP32SIM_P4" --board m5stack-corep4x --boot rom \
