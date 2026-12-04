@@ -105,6 +105,7 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--web PORT [--web-dir DIR]` | browser UI (implies real time). With `--wifi` the page gets a Network panel: the station's Ethernet frames live (time, ↑ sent / ↓ received, a dissection summary from [dpkt-js](https://www.npmjs.com/package/dpkt-js) 0.1.0, vendored under web/vendor/dpkt-js and loaded when the panel is first opened or a row clicked; until then, length and hex), a filter, pause, clear, the dissection tree of a clicked frame and a pcap download of the frames the page received. They arrive as binary WebSocket messages `[5][dir: 0 sent, 1 received][emulated µs, u64 LE][frame]`, only while a page is connected; at most 512 frames or 1 MiB wait between pushes, the rest are dropped |
 | `--grove tmp105` | attach the legacy QEMU TMP105 at I2C address 0x48 on Atom Echo or Basic v2.7 |
 | `--port-a-unit UNIT,A,B,PRESSED` | attach one `joystick2`, `ncir2`, or `4relay` peer to Core2 or CoreS3 Port A. A and B are axis positions, temperatures in hundredths of a degree Celsius, or zero for 4Relay. PRESSED is `true` or `false` (use `false` for 4Relay). |
+| `--i2c-unit SDA,SCL,[channel=N,]UNIT,FIELDS` | attach a modeled unit to the given GPIO pins. Repeat for each root or downstream unit. |
 | `--cam-image F`, `--cam-fps N` | camera source for boards with a camera |
 | `--service-fd FD` | Unix Device Service integration. Uses an inherited stream socket and enables real-time execution. Cannot be used with `--web`. |
 | `--cap NAME` | Cardputer-ADV radio accessory, one of `lora1262`, `lora868` or `cc1101` |
@@ -648,3 +649,31 @@ Use `tools/check-s3b-docs.py BOARD OUTDIR` to check saved captures.
 
 The private native Device Service socket is described in the
 [control protocol](control-protocol.md).
+
+
+### Pin-routed I2C Unit fixtures
+
+Use decimal GPIO pins and addresses. Boolean fields take `true` or `false`.
+
+| Unit | Comma-separated fields |
+| --- | --- |
+| `joystick2`, `ncir2`, `4relay` | The same fields as `--port-a-unit`. |
+| `pahub` | Address (112–119), initial channel mask. |
+| `bytebutton`, `byteswitch` | State bitmap, brightness, mode, IRQ enable, optional RGB data as 54 hex characters (empty for default). |
+| `thermal2` | Median, average, differential (°C), button pressed, alarm status, refresh rate. |
+| `bmm350` | Magnetic X, Y, Z, temperature (°C). |
+| `dof6`, `dof9`, `dof10` | Acceleration X/Y/Z in g, gyroscope X/Y/Z in degrees/s, temperature in °C, pressure in Pa, and optional IMU address (104 or 105, default 104). DoF9 and DoF10 also accept magnetic X/Y/Z in µT and magnetometer temperature in °C after the address. |
+| `8servos2-i2c` | Rotary setting, eight hex blocks described below, reference/Grove/DC voltage in mV, current in mA, firmware version. |
+| `ina226-1a`, `ina226-10a` | Bus voltage in V, current in A. |
+| `bldc-driver` | Mode, direction, pole pairs, PWM, RPM, optional status byte. |
+| `ac-measure` | Voltage, current, active power, apparent power, power factor, energy in kWh, data-ready flag. |
+| `8angle` | Eight ADC12 readings, eight ADC8 readings, switch pressed. |
+| `cardkb2` | Legacy key byte. |
+
+Servos8 hex blocks follow this order: channel modes, servo angles, ADC values,
+RGB, PWM, timer frequencies, UID, input levels. Keep an empty field for each
+block that should use its default.
+
+For a PaHub child, prefix the unit name with `channel=N,` where N is
+0 through 5. Use the same pins as the root. Root and child arguments can
+appear in either order.

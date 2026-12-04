@@ -1,9 +1,159 @@
-//! Native Port A I2C peers for Joystick2 (U024-V2), NCIR2 (U150), and 4Relay (U097).
+//! Native I2C Unit peers and Port A channel routing.
+mod drive_ac;
+mod legacy;
+mod id;
+
 use esp_periph::i2c::I2cDevice;
-use std::{cell::RefCell, rc::Rc};
+use esp_soc::devices::bmi270::Bmi270;
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
+
+type WiredUnit = ((u8, u8), Unit);
+
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
+    let mut occupied: HashMap<_, u8> = HashMap::new();
+    let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
+    let mut units = Vec::with_capacity(specs.len());
+    let mut channels = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut fields = spec.splitn(3, ',');
+        let mut pin = || fields.next()?.parse::<u8>().ok().filter(|pin| *pin <= max_pin);
+        let sda = pin().ok_or("invalid --i2c-unit SDA pin")?;
+        let scl = pin().ok_or("invalid --i2c-unit SCL pin")?;
+        if sda == scl {
+            return Err("--i2c-unit SDA and SCL must differ");
+        }
+        let fixture = fields.next().ok_or("missing --i2c-unit fixture")?;
+        let (channel, fixture) = if let Some(child) = fixture.strip_prefix("channel=") {
+            let (channel, fixture) = child.split_once(',').ok_or("missing PaHub child fixture")?;
+            let channel: u8 = channel.parse().ok().filter(|channel| *channel < 6)
+                .ok_or("PaHub channel must be 0 through 5")?;
+            (Some(channel), fixture)
+        } else {
+            (None, fixture)
+        };
+        let pins = (sda, scl);
+        let peers = if let Some((kind @ ("dof6" | "dof9" | "dof10"), fields)) = fixture.split_once(',') {
+            Unit::parse_dof(kind, fields).ok_or("invalid DoF fixture")?
+        } else {
+            vec![Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?]
+        };
+        for unit in peers {
+            let mask = channel.map_or(0xff, |channel| 1 << channel);
+            let entry = occupied.entry((pins, unit.address)).or_default();
+            if *entry & mask != 0 {
+                return Err("duplicate --i2c-unit address on the same bus");
+            }
+            *entry |= mask;
+            if let MuxLink::Hub { control } = &unit.mux {
+                if channel.is_some() || muxes.insert(pins, control.clone()).is_some() {
+                    return Err("only one root PaHub can be attached per bus");
+                }
+            }
+            units.push((pins, unit));
+            channels.push(channel);
+        }
+    }
+    for ((pins, unit), channel) in units.iter_mut().zip(channels) {
+        if let Some(channel) = channel {
+            let control = muxes.get(pins).ok_or("PaHub children require a root PaHub")?;
+            unit.mux = MuxLink::Child { control: control.clone(), channel };
+        }
+    }
+    Ok(units)
+}
+
+enum MuxLink {
+    None,
+    Hub { control: Rc<Cell<u8>> },
+    Child { control: Rc<Cell<u8>>, channel: u8 },
+}
+
+struct Ina226 {
+    voltage: f64,
+    current: f64,
+    shunt: f64,
+    config: u16,
+    calibration: u16,
+    mask: u16,
+    alert: u16,
+    offset: u8,
+    high: u8,
+}
+
+impl Ina226 {
+    fn read(&mut self, register: u8) -> u8 {
+        let lsb = 0.00512 / (f64::from(self.calibration) * self.shunt);
+        let signed = |value: f64| value.round() as i16 as u16;
+        let word = match register {
+            0 => self.config,
+            1 => signed(self.current * self.shunt / 2.5e-6),
+            2 => (self.voltage / 0.00125).round().clamp(0.0, 32767.0) as u16,
+            3 => signed(self.voltage * self.current / (25.0 * lsb)),
+            4 => signed(self.current / lsb),
+            5 => self.calibration,
+            6 => self.mask,
+            7 => self.alert,
+            0xfe => 0x5449,
+            0xff => 0x2260,
+            _ => 0,
+        };
+        let val = word.to_be_bytes().get(usize::from(self.offset)).copied().unwrap_or(0);
+        self.offset = self.offset.saturating_add(1);
+        val
+    }
+
+    fn write(&mut self, register: u8, byte: u8) -> bool {
+        if !matches!(register, 0 | 5..=7) {
+            return false;
+        }
+        match self.offset {
+            0 => self.high = byte,
+            1 => {
+                let word = u16::from_be_bytes([self.high, byte]);
+                match register {
+                    0 if word & 0x8000 != 0 => {
+                        self.config = 0x4127;
+                        self.calibration = 0;
+                        self.mask = 0;
+                        self.alert = 0;
+                    }
+                    0 => self.config = word,
+                    5 => self.calibration = word,
+                    6 => self.mask = word,
+                    7 => self.alert = word,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        self.offset += 1;
+        true
+    }
+}
+
+struct Keyboard {
+    next_key: Option<u8>,
+    first_poll: bool,
+    register_selected: bool,
+}
 
 pub struct Unit {
     address: u8,
+    mux: MuxLink,
+    bmi: Option<Rc<RefCell<Bmi270>>>,
+    spl06: Option<f64>,
+    ina226: Option<Ina226>,
+    servos8: bool,
+    drive_ac: Option<drive_ac::Kind>,
+    angle8: bool,
+    keyboard: Option<Keyboard>,
+    byte_unit: bool,
+    thermal_median: Option<f64>,
+    thermal_offset: u16,
+    ncir: Option<legacy::Ncir>,
+    id: Option<id::Id>,
+    dummy_bytes: u8,
+    dummy_remaining: u8,
     registers: [u8; 256],
     pointer: u8,
     selecting: bool,
@@ -13,6 +163,83 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if matches!(kind, "8angle" | "cardkb2") {
+            return Self::parse_input_unit(kind, fields);
+        }
+        if matches!(kind, "bldc-driver" | "ac-measure") {
+            let (model, address, registers) = drive_ac::Kind::parse(kind, fields)?;
+            return Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                               servos8: false, drive_ac: Some(model), angle8: false, keyboard: None, byte_unit: false,
+                               thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+                               dummy_remaining: 0, registers, pointer: 0, selecting: false });
+        }
+        if matches!(kind, "ina226-1a" | "ina226-10a") {
+            let voltage = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
+            let current = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
+            if fields.next().is_some() {
+                return None;
+            }
+            let (shunt, calibration) = if kind == "ina226-1a" { (0.08, 0x0800) } else { (0.005, 0x0c80) };
+            let ina226 = Ina226 { voltage, current, shunt, config: 0x4127, calibration, mask: 0, alert: 0, offset: 0, high: 0 };
+            return Some(Self { address: 0x41, mux: MuxLink::None, bmi: None, spl06: None, ina226: Some(ina226),
+                       servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None,
+                       dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        }
+        if kind == "8servos2-i2c" {
+            return Self::parse_servos8(fields);
+        }
+        if kind == "pahub" {
+            let address = fields.next()?.parse::<u8>().ok().filter(|addr| (0x70..=0x77).contains(addr))?;
+            let mask = fields.next()?.parse::<u8>().ok()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
+                               bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None,
+                               dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        }
+        if kind == "bmm350" {
+            return Self::parse_bmm350(fields);
+        }
+        if kind == "thermal2" {
+            return Self::parse_thermal2(fields);
+        }
+        if matches!(kind, "bytebutton" | "byteswitch") {
+            return Self::parse_byte_unit(kind, fields);
+        }
+        if kind == "unit-id" && fields.next().is_none() {
+            return Some(Self {
+                address: 0x35, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                servos8: false, drive_ac: None, angle8: false, keyboard: None,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None,
+                id: Some(id::Id::default()), dummy_bytes: 0, dummy_remaining: 0,
+                registers: [0; 256], pointer: 0, selecting: false,
+            });
+        }
+        if matches!(kind, "joystick" | "joystick-v11" | "ncir") {
+            let mut registers = [0; 256];
+            let (address, ncir) = match kind {
+                "ncir" => (0x5a, Some(legacy::Ncir::parse(&mut fields)?)),
+                _ => {
+                    for cell in &mut registers[0x52..=0x54] {
+                        *cell = fields.next()?.parse().ok()?;
+                    }
+                    if registers[0x54] > 1 {
+                        return None;
+                    }
+                    (0x52, None)
+                }
+            };
+            if fields.next().is_some() {
+                return None;
+            }
+            return Some(Self {
+                address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                servos8: false, drive_ac: None, angle8: false, keyboard: None,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, ncir, id: None,
+                dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false,
+            });
+        }
         let first = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
         let second = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
         let released = u8::from(!fields.next()?.parse::<bool>().ok()?);
@@ -40,10 +267,236 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
-    pub fn attach<const N: usize>(self, pins: (u8, u8), controllers: &mut [esp_periph::i2c::I2c<N>])
+    // U191/U192 share the UIFlow2 bytebutton.py register interface.
+    fn parse_byte_unit(kind: &str, mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let bitmap = fields.next()?.parse::<u8>().ok()?;
+        let brightness = fields.next()?.parse::<u8>().ok()?;
+        let mode = fields.next()?.parse::<u8>().ok().filter(|mode| *mode <= 1)?;
+        let irq = u8::from(fields.next()?.parse::<bool>().ok()?);
+        let rgb = fields.next()?;
+        if fields.next().is_some() || (!rgb.is_empty() && (rgb.len() != 54 || !rgb.is_ascii())) {
+            return None;
+        }
+        let address = if kind == "bytebutton" { 0x47 } else { 0x46 };
+        let mut registers = [0; 256];
+        registers[0] = bitmap;
+        for channel in 0..8 {
+            registers[0x60 + channel] = (bitmap >> channel) & 1;
+        }
+        registers[0x10..=0x18].fill(brightness);
+        registers[0x19] = mode;
+        for channel in 0..9 {
+            let base = 0x20 + channel / 4 * 0x10 + channel % 4 * 4;
+            for component in 0..3 {
+                let offset = (channel * 3 + component) * 2;
+                if !rgb.is_empty() {
+                    registers[base + 2 - component] = u8::from_str_radix(&rgb[offset..offset + 2], 16).ok()?;
+                }
+            }
+        }
+        registers[0xf1] = irq;
+        registers[0xfe] = 1;
+        registers[0xff] = address;
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: true, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    fn parse_input_unit(kind: &str, mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let mut registers = [0; 256];
+        let (address, angle8, keyboard) = if kind == "8angle" {
+            for channel in 0..8 {
+                let value = fields.next()?.parse::<u16>().ok().filter(|value| *value <= 4095)?;
+                registers[channel * 2..channel * 2 + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            for register in &mut registers[0x10..0x18] {
+                *register = fields.next()?.parse().ok()?;
+            }
+            registers[0x20] = u8::from(fields.next()?.parse::<bool>().ok()?);
+            (0x43, true, None)
+        } else {
+            let key = fields.next()?.parse().ok()?;
+            registers[0xf1] = 1;
+            (0x5f, false, Some(Keyboard { next_key: Some(key), first_poll: true, register_selected: false }))
+        };
+        if fields.next().is_some() {
+            return None;
+        }
+        registers[0xfe] = 1;
+        registers[0xff] = address;
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                    servos8: false, drive_ac: None, angle8, keyboard, byte_unit: false, thermal_median: None,
+                    thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0, registers,
+                    pointer: 0, selecting: false })
+    }
+
+    fn parse_servos8(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let rotary = fields.next()?.parse::<u8>().ok().filter(|value| *value <= 15)?;
+        let mut registers = [0; 256];
+        registers[0xd0] = 50;
+        registers[0xd2] = 50;
+        for channel in 0..12u8 { registers[0xe0 + usize::from(channel)] = 0x10 + channel; }
+        for (base, len) in [(0x00, 8), (0x50, 8), (0x40, 16), (0x80, 64), (0x70, 8), (0xd0, 4), (0xe0, 12), (0x20, 8)] {
+            let hex = fields.next()?;
+            if !hex.is_empty() {
+                if hex.len() != len * 2 || !hex.is_ascii() { return None; }
+                for index in 0..len {
+                    registers[base + index] = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+                }
+            }
+        }
+        for base in [0xf0, 0xf2, 0xf4, 0xf6] {
+            let value = fields.next()?.parse::<u16>().ok()?;
+            registers[base..base + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        registers[0xfe] = fields.next()?.parse::<u8>().ok()?;
+        if fields.next().is_some() { return None; }
+        let address = 0x25 + rotary;
+        registers[0xff] = address;
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: true, drive_ac: None, angle8: false, keyboard: None,
+                    byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+                    dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    fn parse_dof(kind: &str, spec: &str) -> Option<Vec<Self>> {
+        let mut fields = spec.split(',');
+        let mut number = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let accel = [number()?, number()?, number()?];
+        let gyro = [number()?, number()?, number()?];
+        let temperature = number()?;
+        let pressure = number()?;
+        let address = fields.next().map(str::parse::<u8>).transpose().ok()?.unwrap_or(0x68);
+        if !matches!(address, 0x68 | 0x69) {
+            return None;
+        }
+        let magnetic = fields.collect::<Vec<_>>().join(",");
+
+        let mut bmi = Bmi270::new(Default::default(), 1_000_000_000);
+        bmi.set_sample(accel, gyro, None);
+        bmi.set_temperature(temperature);
+        let bmi = Rc::new(RefCell::new(bmi));
+        let mut peers = Vec::with_capacity(4);
+        peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi), spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+                dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        if kind != "dof6" {
+            let fixture = if magnetic.is_empty() { "0,0,0,25" } else { &magnetic };
+            peers.push(Self::parse_bmm350(fixture.split(','))?);
+        } else if !magnetic.is_empty() {
+            return None;
+        }
+        if kind == "dof10" {
+            peers.push(Self::make_spl06(pressure, temperature));
+        }
+        Some(peers)
+    }
+
+    // The v2.5.5 driver expects SPL06 coefficient packing at 0x76. A constant
+    // pressure coefficient and a unit temperature slope provide stable fixture samples.
+    fn make_spl06(pressure: f64, temperature: f64) -> Self {
+        let mut registers = [0; 256];
+        registers[0x0d] = 0x10;
+        registers[0x08] = 0xc0;
+        let temp = (temperature * 2.0).round() as i32;
+        registers[0x10] = (temp >> 4) as u8;
+        registers[0x11] = (temp << 4) as u8;
+        registers[0x12] = 1;
+        let pressure = pressure.round() as i32;
+        registers[0x13] = (pressure >> 12) as u8;
+        registers[0x14] = (pressure >> 4) as u8;
+        registers[0x15] = (pressure << 4) as u8;
+        Self {
+            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0), ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None,
+            byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+            dummy_remaining: 0, registers, pointer: 0, selecting: false,
+        }
+    }
+
+    // U231 BMM350 follows the Bosch I2C two-dummy-byte convention.
+    fn parse_bmm350(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let mut number = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let x = number()?;
+        let y = number()?;
+        let z = number()?;
+        let temperature = number()?;
+        if fields.next().is_some() {
+            return None;
+        }
+
+        let mut registers = [0; 256];
+        registers[0] = 0x33;
+        registers[0x55] = 1; // OTP command done; calibration memory contains zero words.
+        for (channel, value) in [x / 0.007069979, y / 0.007069979, z / 0.007174964,
+                                  (temperature + 25.49) / 0.000981282].into_iter().enumerate() {
+            let raw = value.round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+            let base = 0x31 + channel * 3;
+            registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
+        }
+        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None,
+                    dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    // U149 Thermal2's MCU register window and packed samples (QEMU patch 0142).
+    fn parse_thermal2(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let mut temperature = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let median = temperature()?;
+        let average = temperature()?;
+        let differential = temperature()?;
+        let button = u8::from(fields.next()?.parse::<bool>().ok()?);
+        let alarm = fields.next()?.parse::<u8>().ok()?;
+        let refresh = fields.next()?.parse::<u8>().ok().filter(|rate| *rate <= 7)?;
+        if fields.next().is_some() {
+            return None;
+        }
+
+        let address = 0x32;
+        let mut registers = [0; 256];
+        registers[0] = button;
+        registers[1] = alarm;
+        registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
+        registers[0x0b] = refresh;
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
+            let raw = (value * 128.0).round() as u16;
+            registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
+        }
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0,
+                    registers, pointer: 0, selecting: false })
+    }
+
+    fn read_thermal2(&mut self, median: f64) -> u8 {
+        let register = u16::from(self.pointer).saturating_add(self.thermal_offset);
+        self.thermal_offset = self.thermal_offset.saturating_add(1);
+        match register {
+            0x00..=0x7f => self.registers[register as usize],
+            0x80..=0x37f => {
+                let offset = register - 0x80;
+                let temperature = median + f64::from(offset / 2 % 32) * 0.25;
+                let raw = ((temperature + 64.0) * 128.0).round() as u16;
+                raw.to_le_bytes()[usize::from(offset % 2)]
+            }
+            _ => 0xff,
+        }
+    }
+
+    fn write_byte_unit(&mut self, register: u8, byte: u8) {
+        match register {
+            0x10..=0x18 => self.registers[register as usize] = byte,
+            0x19 | 0x20..=0x42 => self.registers[register as usize] = byte,
+            0xf1 => self.registers[0xf1] = u8::from(byte != 0),
+            0xff if (0x08..=0x77).contains(&byte) => {
+                self.address = byte;
+                self.registers[0xff] = byte;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn attach<'a, const N: usize>(
+        self,
+        pins: (u8, u8),
+        controllers: impl IntoIterator<Item = &'a mut esp_periph::i2c::I2c<N>>,
+    )
     where
         esp_periph::i2c::I2c<N>: Attach,
     {
@@ -63,7 +516,11 @@ macro_rules! controller {
     ($slots:literal) => {
         impl Attach for esp_periph::i2c::I2c<$slots> {
             fn attach_unit(&mut self, addr: u8, peer: Peer) {
-                self.attach(addr, Box::new(peer));
+                if matches!(peer.shared.borrow().mux, MuxLink::Child { .. }) {
+                    self.attach_parallel(addr, Box::new(peer));
+                } else {
+                    self.attach(addr, Box::new(peer));
+                }
             }
         }
     };
@@ -77,21 +534,154 @@ pub struct Peer {
 }
 
 impl I2cDevice for Peer {
+    fn address(&self, _configured: u8) -> u8 { self.shared.borrow().address }
+
     fn pins(&self) -> Option<(u8, u8)> { Some(self.pins) }
 
     fn start(&mut self, read: bool) -> bool {
-        self.shared.borrow_mut().selecting = !read;
+        let mut unit = self.shared.borrow_mut();
+        if let MuxLink::Child { channel, control } = &unit.mux {
+            if control.get() & (1 << channel) == 0 {
+                return false;
+            }
+        }
+        if let Some(id) = &mut unit.id {
+            id.start(read);
+            return true;
+        }
+        if let Some(ina) = &mut unit.ina226 {
+            ina.offset = 0;
+        }
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().start(read);
+        }
+        if let Some(offset) = unit.spl06 {
+            const SCALE: [f64; 8] = [524288.0, 1572864.0, 3670016.0, 7864320.0, 253952.0, 516096.0, 1040384.0, 2088960.0];
+            let raw = (offset * SCALE[usize::from(unit.registers[7] & 7)]).round() as i32;
+            unit.registers[3..6].copy_from_slice(&raw.to_be_bytes()[1..]);
+        }
+        if read {
+            if let Some(keyboard) = &mut unit.keyboard {
+                let direct = !keyboard.register_selected;
+                keyboard.register_selected = false;
+                if direct {
+                    // The stock legacy driver polls zero while draining startup input.
+                    // Schedule the fixture key for the following poll.
+                    let value = if keyboard.first_poll { 0 } else { keyboard.next_key.take().unwrap_or(0) };
+                    keyboard.first_poll = false;
+                    unit.pointer = 0;
+                    unit.registers[0] = value;
+                }
+            }
+        }
+        unit.selecting = !read;
+        unit.thermal_offset = 0;
+        unit.dummy_remaining = unit.dummy_bytes;
         true
+    }
+
+    fn requested_address(&self, byte: u8) -> Option<u8> {
+        let unit = self.shared.borrow();
+        if unit.selecting || unit.pointer != 0xff {
+            return None;
+        }
+        let writable = (unit.servos8 && (0x25..=0x34).contains(&byte))
+            || (unit.drive_ac.is_some() && (1..=0x7f).contains(&byte))
+            || ((unit.angle8 || unit.keyboard.is_some()) && (1..=0x77).contains(&byte));
+        writable.then_some(byte)
     }
 
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
+        if let Some(id) = &mut unit.id {
+            return id.write(byte);
+        }
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().write(byte);
+        }
+        if let MuxLink::Hub { control } = &unit.mux {
+            control.set(byte & 0x3f);
+            return true;
+        }
         if unit.selecting {
             unit.pointer = byte;
+            if let Some(keyboard) = &mut unit.keyboard {
+                keyboard.register_selected = true;
+            }
             unit.selecting = false;
             return true;
         }
+        if unit.ncir.is_some() {
+            return false;
+        }
         let register = unit.pointer;
+        if let Some(ina) = &mut unit.ina226 {
+            return ina.write(register, byte);
+        }
+        if unit.angle8 || unit.keyboard.is_some() {
+            match register {
+                0x30..=0x53 if unit.angle8 => unit.registers[register as usize] = byte,
+                0xf0 if unit.keyboard.is_some() => {}
+                0xff if (1..=0x77).contains(&byte) => {
+                    unit.address = byte;
+                    unit.registers[0xff] = byte;
+                }
+                _ => return false,
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if let Some(model) = unit.drive_ac {
+            let ack = model.write(&mut unit.registers, register, byte);
+            if ack {
+                unit.address = unit.registers[0xff];
+                unit.pointer = register.wrapping_add(1);
+            }
+            return ack;
+        }
+        if unit.servos8 {
+            if register < 0xd4 {
+                unit.registers[register as usize] = byte;
+            } else if register == 0xff && (0x25..=0x34).contains(&byte) {
+                unit.address = byte;
+                unit.registers[0xff] = byte;
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if unit.spl06.is_some() {
+            match register {
+                0x06 | 0x07 | 0x09 => unit.registers[register as usize] = byte,
+                0x08 => unit.registers[0x08] = 0xf0 | (byte & 7),
+                0x0c if byte == 0x89 => unit.registers[0x06..0x0a].copy_from_slice(&[0, 0, 0xc0, 0]),
+                _ => {}
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if unit.dummy_bytes != 0 {
+            if matches!(register, 0x04..=0x06 | 0x50 | 0x7e) {
+                unit.registers[register as usize] = byte;
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if unit.thermal_median.is_some() {
+            match register {
+                0x00 | 0x6e => unit.registers[register as usize] &= !byte,
+                0x0a..=0x0c | 0x10..=0x17 | 0x20..=0x27 | 0x30..=0x37 => {
+                    unit.registers[register as usize] = byte;
+                }
+                _ => {}
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if unit.byte_unit {
+            unit.write_byte_unit(register, byte);
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
         let writable = match unit.address {
             0x26 => matches!(register, 0x10 | 0x11),
             0x63 => matches!(register, 0x30..=0x32),
@@ -108,8 +698,134 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        if let Some(id) = &mut unit.id {
+            return id.read();
+        }
+        let pointer = unit.pointer;
+        if let Some(ncir) = &unit.ncir {
+            let value = ncir.read(pointer, unit.thermal_offset);
+            unit.thermal_offset = unit.thermal_offset.saturating_add(1);
+            return value;
+        }
+        if let Some(ina) = &mut unit.ina226 {
+            return ina.read(pointer);
+        }
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().read();
+        }
+        if let MuxLink::Hub { control } = &unit.mux {
+            return control.get();
+        }
+        if unit.dummy_remaining != 0 {
+            unit.dummy_remaining -= 1;
+            return 0;
+        }
+        if let Some(median) = unit.thermal_median {
+            return unit.read_thermal2(median);
+        }
         let value = unit.registers[unit.pointer as usize];
         unit.pointer = unit.pointer.wrapping_add(1);
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bus;
+
+    #[test]
+    fn accepts_distinct_addresses_on_a_shared_bus() {
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let units = parse_bus(&specs, 48).expect("distinct addresses");
+        assert_eq!(units[0].0, (2, 1));
+        assert_eq!(units[0].1.address, 0x63);
+        assert_eq!(units[1].1.address, 0x26);
+    }
+
+    #[test]
+    fn accepts_equal_addresses_on_separate_pahub_channels() {
+        let specs = [
+            "2,1,pahub,112,0".into(),
+            "2,1,channel=0,joystick2,100,200,false".into(),
+            "2,1,channel=1,joystick2,300,400,false".into(),
+        ];
+        assert!(parse_bus(&specs, 48).is_ok());
+        let reordered = [specs[1].clone(), specs[2].clone(), specs[0].clone()];
+        assert!(parse_bus(&reordered, 48).is_ok());
+        assert!(parse_bus(&specs[1..], 48).is_err());
+        let mut conflict = specs.to_vec();
+        conflict.push(specs[1].clone());
+        assert!(parse_bus(&conflict, 48).is_err());
+    }
+
+    #[test]
+    fn controller_reads_each_peer_on_the_shared_bus() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (address, expected) in [(0x63, 0xd2), (0x26, 0x00)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [address << 1, 0, (address << 1) | 1] {
+                bus.write(0x1c, byte);
+            }
+            let commands = [
+                6 << 11,                    // START
+                (1 << 11) | (1 << 8) | 2,  // address and register
+                6 << 11,                    // repeated START
+                (1 << 11) | (1 << 8) | 1,  // read address
+                (3 << 11) | (1 << 10) | 1, // read one byte with NACK
+                2 << 11,                    // STOP
+            ];
+            for (slot, command) in commands.into_iter().enumerate() {
+                bus.write(0x58 + 4 * slot as u32, command);
+            }
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), INT_TRANS_COMPLETE);
+            assert_eq!(bus.read(0x1c), expected);
+        }
+    }
+
+    #[test]
+    fn controller_nacks_servos8_renumbering_to_an_occupied_address() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = [
+            "2,1,8servos2-i2c,0,,,,,,,,,3300,5000,12000,10,1".into(),
+            "2,1,4relay,0,0,false".into(),
+        ];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (target, expected) in [(0x26, INT_NACK), (0x27, INT_TRANS_COMPLETE)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [0x25 << 1, 0xff, target] {
+                bus.write(0x1c, byte);
+            }
+            bus.write(0x58, 6 << 11);
+            bus.write(0x5c, (1 << 11) | (1 << 8) | 3);
+            bus.write(0x60, 2 << 11);
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_addresses_and_invalid_pins() {
+        let fixture = String::from("2,1,4relay,0,0,false");
+        assert!(parse_bus(&[fixture.clone(), fixture], 48).is_err());
+        for spec in ["2,2,4relay,0,0,false", "49,1,4relay,0,0,false"] {
+            assert!(parse_bus(&[spec.into()], 48).is_err());
+        }
     }
 }
