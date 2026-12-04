@@ -2,7 +2,9 @@
 use esp_periph::i2c::I2cDevice;
 use std::{cell::RefCell, rc::Rc};
 
-pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
+type WiredUnit = ((u8, u8), Unit);
+
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
     let mut occupied = std::collections::HashSet::new();
     let mut units = Vec::with_capacity(specs.len());
     for spec in specs {
