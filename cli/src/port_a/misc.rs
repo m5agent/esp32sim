@@ -185,7 +185,7 @@ impl I2cDevice for Device {
                         self.regs[0x10..0x14].fill(0);
                         self.regs[0x50..0x54].fill(0);
                     }
-                    0xfb => self.regs[index] = u8::from(byte != 0),
+                    0xfc => self.regs[index] = u8::from(byte != 0),
                     _ => return false,
                 },
                 Kind::Relay => match register {

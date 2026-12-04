@@ -158,7 +158,12 @@ impl I2cDevice for AnalogStream {
                     *period = 0;
                 }
                 1 => *powered = true,
-                7 if *powered => *raw = 0,
+                7 => {
+                    *raw = 0;
+                    *timing = 69;
+                    *period = 0;
+                    *mode = 0;
+                }
                 0x40..=0x47 => *timing = (*timing & 31) | ((value & 7) << 5),
                 0x60..=0x7f => *timing = (*timing & 0xe0) | (value & 31),
                 0x10 | 0x11 | 0x13 | 0x20 | 0x21 | 0x23 if (31..=254).contains(timing) => {

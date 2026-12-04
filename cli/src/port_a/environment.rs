@@ -51,8 +51,9 @@ pub(super) fn parse(name: &str, mut fields: std::str::Split<'_, char>) -> Option
         peers.push((0x70, Box::new(model)));
     } else {
         let mut model = Bmp280::new();
-        assert!(model.set_temperature_c(temperature.min(85.0)));
-        assert!(model.set_pressure_pa(pressure));
+        if !model.set_temperature_c(temperature.min(85.0)) || !model.set_pressure_pa(pressure) {
+            return None;
+        }
         peers.push((0x76, Box::new(model)));
     }
     Some(peers)
