@@ -158,12 +158,15 @@ impl I2cDevice for AnalogStream {
                     *period = 0;
                 }
                 1 => *powered = true,
-                7 => {
+                // BH1750FVI datasheet: the data register cannot be reset in
+                // power-down mode, so the command is acknowledged but ignored.
+                7 if *powered => {
                     *raw = 0;
                     *timing = 69;
                     *period = 0;
                     *mode = 0;
                 }
+                7 => {}
                 0x40..=0x47 => *timing = (*timing & 31) | ((value & 7) << 5),
                 0x60..=0x7f => *timing = (*timing & 0xe0) | (value & 31),
                 0x10 | 0x11 | 0x13 | 0x20 | 0x21 | 0x23 if (31..=254).contains(timing) => {
@@ -205,6 +208,29 @@ impl I2cDevice for AnalogStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_reset_is_ignored_in_power_down() {
+        let (_, mut light) = AnalogStream::parse("dlight", "200".split(',')).unwrap();
+        assert!(light.write(0x10));
+        light.synchronize_time(180_000_000);
+        light.start(true);
+        assert_eq!([light.read(), light.read()], 240u16.to_be_bytes());
+        // Power down, then reset: the BH1750FVI keeps the data register.
+        light.start(false);
+        assert!(light.write(0x00));
+        light.start(false);
+        assert!(light.write(0x07));
+        light.start(true);
+        assert_eq!([light.read(), light.read()], 240u16.to_be_bytes());
+        // In measurement mode the same command clears it.
+        light.start(false);
+        assert!(light.write(0x10));
+        light.start(false);
+        assert!(light.write(0x07));
+        light.start(true);
+        assert_eq!([light.read(), light.read()], [0, 0]);
+    }
 
     #[test]
     fn dac_fast_write_and_light_conversion() {
