@@ -892,6 +892,38 @@ mod tests {
     use super::parse_bus;
 
     #[test]
+    fn rtc_and_meter_eeprom_share_address_only_when_channels_are_selected() {
+        use super::{I2cDevice, Peer, Rc, RefCell};
+        let fixtures = [
+            "2,1,pahub,112,0".to_owned(),
+            "2,1,channel=0,rtc,1704067200,true".to_owned(),
+            "2,1,channel=1,ameter,1.25".to_owned(),
+        ];
+        let peers = parse_bus(&fixtures, 48).unwrap();
+        let mut rtc = None;
+        let mut eeprom = None;
+        let mut hub = None;
+        for (pins, unit) in peers {
+            let address = unit.address;
+            let peer = Peer { pins, shared: Rc::new(RefCell::new(unit)) };
+            match address {
+                0x70 => hub = Some(peer),
+                0x51 if rtc.is_none() => rtc = Some(peer),
+                0x51 => eeprom = Some(peer),
+                _ => {}
+            }
+        }
+        let (mut hub, mut rtc, mut eeprom) = (hub.unwrap(), rtc.unwrap(), eeprom.unwrap());
+        assert!(hub.start(false));
+        assert!(hub.write(2));
+        assert!(!rtc.start_address(0x51, 0x51, true));
+        assert!(eeprom.start_address(0x51, 0x51, false));
+        assert!(eeprom.write(248));
+        assert!(eeprom.start_address(0x51, 0x51, true));
+        assert_eq!([eeprom.read(), eeprom.read(), eeprom.read()], [5, 3, 0xe8]);
+    }
+
+    #[test]
     fn accepts_distinct_addresses_on_a_shared_bus() {
         let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
         let units = parse_bus(&specs, 48).expect("distinct addresses");
