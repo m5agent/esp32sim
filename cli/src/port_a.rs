@@ -2,6 +2,28 @@
 use esp_periph::i2c::I2cDevice;
 use std::{cell::RefCell, rc::Rc};
 
+type WiredUnit = ((u8, u8), Unit);
+
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
+    let mut occupied = std::collections::HashSet::new();
+    let mut units = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut fields = spec.splitn(3, ',');
+        let mut pin = || fields.next()?.parse::<u8>().ok().filter(|pin| *pin <= max_pin);
+        let sda = pin().ok_or("invalid --i2c-unit SDA pin")?;
+        let scl = pin().ok_or("invalid --i2c-unit SCL pin")?;
+        if sda == scl {
+            return Err("--i2c-unit SDA and SCL must differ");
+        }
+        let unit = fields.next().and_then(Unit::parse).ok_or("invalid --i2c-unit fixture")?;
+        if !occupied.insert((sda, scl, unit.address)) {
+            return Err("duplicate --i2c-unit address on the same bus");
+        }
+        units.push(((sda, scl), unit));
+    }
+    Ok(units)
+}
+
 pub struct Unit {
     address: u8,
     registers: [u8; 256],
@@ -111,5 +133,62 @@ impl I2cDevice for Peer {
         let value = unit.registers[unit.pointer as usize];
         unit.pointer = unit.pointer.wrapping_add(1);
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bus;
+
+    #[test]
+    fn accepts_distinct_addresses_on_a_shared_bus() {
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let units = parse_bus(&specs, 48).expect("distinct addresses");
+        assert_eq!(units[0].0, (2, 1));
+        assert_eq!(units[0].1.address, 0x63);
+        assert_eq!(units[1].1.address, 0x26);
+    }
+
+    #[test]
+    fn controller_reads_each_peer_on_the_shared_bus() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (address, expected) in [(0x63, 0xd2), (0x26, 0x00)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [address << 1, 0, (address << 1) | 1] {
+                bus.write(0x1c, byte);
+            }
+            let commands = [
+                6 << 11,                    // START
+                (1 << 11) | (1 << 8) | 2,  // address and register
+                6 << 11,                    // repeated START
+                (1 << 11) | (1 << 8) | 1,  // read address
+                (3 << 11) | (1 << 10) | 1, // read one byte with NACK
+                2 << 11,                    // STOP
+            ];
+            for (slot, command) in commands.into_iter().enumerate() {
+                bus.write(0x58 + 4 * slot as u32, command);
+            }
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), INT_TRANS_COMPLETE);
+            assert_eq!(bus.read(0x1c), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_addresses_and_invalid_pins() {
+        let fixture = String::from("2,1,4relay,0,0,false");
+        assert!(parse_bus(&[fixture.clone(), fixture], 48).is_err());
+        for spec in ["2,2,4relay,0,0,false", "49,1,4relay,0,0,false"] {
+            assert!(parse_bus(&[spec.into()], 48).is_err());
+        }
     }
 }
