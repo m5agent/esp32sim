@@ -27,23 +27,46 @@ struct ClassicTag {
 }
 
 impl ClassicTag {
+    /// First block of a MIFARE Classic card. An ISO14443-3 double- or
+    /// triple-size UID stores every cascade BCC between its UID fragments, so
+    /// the SAK and ATQA move past the fragments (datasheet block 0 layout).
     fn new(uid: &[u8]) -> Self {
         let mut blocks = [[0; 16]; 64];
         for trailer in blocks.iter_mut().skip(3).step_by(4) {
             *trailer = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x80, 0x69, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         }
-        blocks[0][..uid.len()].copy_from_slice(uid);
-        let identity = if uid.len() == 4 {
-            blocks[0][4] = Self::bcc(uid.try_into().unwrap());
-            5
-        } else {
-            uid.len()
+        let block0 = &mut blocks[0];
+        let (sak, atqa) = match uid.len() {
+            4 => {
+                block0[..4].copy_from_slice(uid);
+                block0[4] = Self::bcc(uid.try_into().unwrap());
+                (5, 6)
+            }
+            7 => {
+                block0[..3].copy_from_slice(&uid[..3]);
+                block0[3] = Self::cascade_bcc(&uid[..3]);
+                block0[4..8].copy_from_slice(&uid[3..7]);
+                block0[8] = Self::cascade_bcc(&uid[3..7]);
+                (9, 10)
+            }
+            10 => {
+                block0[..3].copy_from_slice(&uid[..3]);
+                block0[3] = Self::cascade_bcc(&uid[..3]);
+                block0[4..7].copy_from_slice(&uid[3..6]);
+                block0[7] = Self::cascade_bcc(&uid[3..6]);
+                block0[8..12].copy_from_slice(&uid[6..10]);
+                block0[12] = Self::cascade_bcc(&uid[6..10]);
+                (13, 14)
+            }
+            _ => (5, 6),
         };
-        let atqa = 0x04 | (((uid.len() - 4) / 3) as u8) << 6;
-        blocks[0][identity..identity + 3].copy_from_slice(&[0x08, atqa, 0x00]);
+        block0[sak..sak + 3].copy_from_slice(&[0x08, 0x04 | (((uid.len() - 4) / 3) as u8) << 6, 0x00]);
         Self { uid: uid.to_vec(), blocks, ready: false, cascade: 0, selected: false, halted: false, sector: None, write: None }
     }
     fn bcc(uid: [u8; 4]) -> u8 { uid.into_iter().reduce(|a, b| a ^ b).unwrap_or(0) }
+    fn cascade_bcc(fragment: &[u8]) -> u8 {
+        fragment.iter().fold(0x88, |acc, byte| acc ^ byte)
+    }
     fn authenticate(&mut self, frame: &[u8]) -> bool {
         self.sector = None;
         let [key_type @ (0x60 | 0x61), block, rest @ ..] = frame else { return false };
@@ -286,9 +309,43 @@ mod tests {
     }
     #[test]
     fn cascade_selection_authenticates_with_driver_uid_prefix() {
-        for uid in [&[4, 1, 2, 3, 4, 5, 6][..], &[4, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]] {
+        let cascade_bcc = |fragment: &[u8]| fragment.iter().fold(0x88u8, |acc, byte| acc ^ byte);
+        let plain_bcc = |fragment: &[u8]| fragment.iter().fold(0u8, |acc, byte| acc ^ byte);
+        for uid in [
+            &[4, 1, 2, 3][..],
+            &[4, 1, 2, 3, 4, 5, 6][..],
+            &[4, 1, 2, 3, 4, 5, 6, 7, 8, 9][..],
+        ] {
             let mut tag = ClassicTag::new(uid);
-            assert_eq!(&tag.blocks[0][..uid.len()], uid);
+            // Standard block 0: UID fragments with a cascade BCC after each,
+            // then SAK and ATQA. The stock driver authenticates with uid[:4].
+            let mut block0 = [0u8; 16];
+            let (sak, atqa) = match uid.len() {
+                4 => {
+                    block0[..4].copy_from_slice(uid);
+                    block0[4] = plain_bcc(uid);
+                    (5, 6)
+                }
+                7 => {
+                    block0[..3].copy_from_slice(&uid[..3]);
+                    block0[3] = cascade_bcc(&uid[..3]);
+                    block0[4..8].copy_from_slice(&uid[3..]);
+                    block0[8] = cascade_bcc(&uid[3..]);
+                    (9, 10)
+                }
+                _ => {
+                    block0[..3].copy_from_slice(&uid[..3]);
+                    block0[3] = cascade_bcc(&uid[..3]);
+                    block0[4..7].copy_from_slice(&uid[3..6]);
+                    block0[7] = cascade_bcc(&uid[3..6]);
+                    block0[8..12].copy_from_slice(&uid[6..]);
+                    block0[12] = cascade_bcc(&uid[6..]);
+                    (13, 14)
+                }
+            };
+            block0[sak] = 0x08;
+            block0[atqa] = 0x04 | (((uid.len() - 4) / 3) as u8) << 6;
+            assert_eq!(tag.blocks[0], block0, "{uid:?}");
             let levels = (uid.len() - 4) / 3 + 1;
             assert_eq!(tag.exchange(&[0x26], 7).unwrap().0, [4 | (((levels - 1) as u8) << 6), 0]);
             for (level, command) in [0x93, 0x95, 0x97].into_iter().take(levels).enumerate() {
