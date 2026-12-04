@@ -27,6 +27,10 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
 pub struct Unit {
     address: u8,
     byte_unit: bool,
+    thermal_median: Option<f64>,
+    thermal_offset: u16,
+    dummy_bytes: u8,
+    dummy_remaining: u8,
     registers: [u8; 256],
     pointer: u8,
     selecting: bool,
@@ -36,6 +40,12 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if kind == "bmm350" {
+            return Self::parse_bmm350(fields);
+        }
+        if kind == "thermal2" {
+            return Self::parse_thermal2(fields);
+        }
         if matches!(kind, "bytebutton" | "byteswitch") {
             return Self::parse_byte_unit(kind, fields);
         }
@@ -66,7 +76,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, byte_unit: false, registers, pointer: 0, selecting: false })
+        Some(Self { address, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -99,7 +109,73 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, byte_unit: true, registers, pointer: 0, selecting: false })
+        Some(Self { address, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    // U231 BMM350 follows the Bosch I2C two-dummy-byte convention.
+    fn parse_bmm350(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let mut number = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let x = number()?;
+        let y = number()?;
+        let z = number()?;
+        let temperature = number()?;
+        if fields.next().is_some() {
+            return None;
+        }
+
+        let mut registers = [0; 256];
+        registers[0] = 0x33;
+        registers[0x55] = 1; // OTP command done; calibration memory contains zero words.
+        for (channel, value) in [x / 0.007069979, y / 0.007069979, z / 0.007174964,
+                                  (temperature + 25.49) / 0.000981282].into_iter().enumerate() {
+            let raw = value.round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+            let base = 0x31 + channel * 3;
+            registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
+        }
+        Some(Self { address: 0x14, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                    dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    // U149 Thermal2's MCU register window and packed samples (QEMU patch 0142).
+    fn parse_thermal2(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let mut temperature = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let median = temperature()?;
+        let average = temperature()?;
+        let differential = temperature()?;
+        let button = u8::from(fields.next()?.parse::<bool>().ok()?);
+        let alarm = fields.next()?.parse::<u8>().ok()?;
+        let refresh = fields.next()?.parse::<u8>().ok().filter(|rate| *rate <= 7)?;
+        if fields.next().is_some() {
+            return None;
+        }
+
+        let address = 0x32;
+        let mut registers = [0; 256];
+        registers[0] = button;
+        registers[1] = alarm;
+        registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
+        registers[0x0b] = refresh;
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
+            let raw = (value * 128.0).round() as u16;
+            registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
+        }
+        Some(Self { address, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+                    registers, pointer: 0, selecting: false })
+    }
+
+    fn read_thermal2(&mut self, median: f64) -> u8 {
+        let register = u16::from(self.pointer).saturating_add(self.thermal_offset);
+        self.thermal_offset = self.thermal_offset.saturating_add(1);
+        match register {
+            0x00..=0x7f => self.registers[register as usize],
+            0x80..=0x37f => {
+                let offset = register - 0x80;
+                let temperature = median + f64::from(offset / 2 % 32) * 0.25;
+                let raw = ((temperature + 64.0) * 128.0).round() as u16;
+                raw.to_le_bytes()[usize::from(offset % 2)]
+            }
+            _ => 0xff,
+        }
     }
 
     fn write_byte_unit(&mut self, register: u8, byte: u8) {
@@ -154,7 +230,10 @@ impl I2cDevice for Peer {
     fn pins(&self) -> Option<(u8, u8)> { Some(self.pins) }
 
     fn start(&mut self, read: bool) -> bool {
-        self.shared.borrow_mut().selecting = !read;
+        let mut unit = self.shared.borrow_mut();
+        unit.selecting = !read;
+        unit.thermal_offset = 0;
+        unit.dummy_remaining = unit.dummy_bytes;
         true
     }
 
@@ -166,6 +245,24 @@ impl I2cDevice for Peer {
             return true;
         }
         let register = unit.pointer;
+        if unit.dummy_bytes != 0 {
+            if matches!(register, 0x04..=0x06 | 0x50 | 0x7e) {
+                unit.registers[register as usize] = byte;
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
+        if unit.thermal_median.is_some() {
+            match register {
+                0x00 | 0x6e => unit.registers[register as usize] &= !byte,
+                0x0a..=0x0c | 0x10..=0x17 | 0x20..=0x27 | 0x30..=0x37 => {
+                    unit.registers[register as usize] = byte;
+                }
+                _ => {}
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
         if unit.byte_unit {
             unit.write_byte_unit(register, byte);
             unit.pointer = register.wrapping_add(1);
@@ -187,6 +284,13 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        if unit.dummy_remaining != 0 {
+            unit.dummy_remaining -= 1;
+            return 0;
+        }
+        if let Some(median) = unit.thermal_median {
+            return unit.read_thermal2(median);
+        }
         let value = unit.registers[unit.pointer as usize];
         unit.pointer = unit.pointer.wrapping_add(1);
         value
