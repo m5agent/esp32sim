@@ -29,6 +29,8 @@ pub mod src {
     // IDF v5.4.1/v5.5.4 soc/interrupts.h: DMA2D RX0/1 and TX0/1/2 on rev < 3.
     pub const PPA: usize = 96;
     pub const DMA2D_IN_CH0: usize = 104;
+    // IDF v6.1 soc/interrupts.h: rev >= 3 DMA2D RX2 uses the map at 0x214.
+    pub const DMA2D_IN_CH2: usize = 133;
     pub const DMA2D_OUT_CH0: usize = 106;
     // IDF v5.4.2 and v5.5.4 ESP32-P4 soc/interrupts.h.
     pub const I2C0: usize = 44;
@@ -88,13 +90,17 @@ pub use esp_periph::clic::{ClicCore, CLIC_IDS, CLIC_EXT_OFFSET};
 /// holding the CLIC ID it raises, then INTR_STATUS_0..3 at 0x200 (read-only, filled from the
 /// source state in `pre_access`), CLOCK_GATE at 0x210 and DATE at 0x3FC.
 /// IDF v5.5.3 register/hw_ver1/soc/interrupt_core0_reg.h:1550-1616.
-pub struct IntMatrix { pub map: [[u32; src::COUNT]; 2], pub status: [u32; 4], ram: RegRam }
+pub struct IntMatrix {
+    pub map: [[u32; src::COUNT]; 2], pub status: [u32; 4],
+    dma2d_rx2_map: Option<[u32; 2]>,
+    ram: RegRam,
+}
 impl Default for IntMatrix { fn default() -> Self { Self::new() } }
 impl IntMatrix {
     pub fn new() -> Self {
         let mut ram = RegRam::new();
         for core in 0..2 { ram.write(core * 0x800 + 0x210, 1); ram.write(core * 0x800 + 0x3fc, 0x0200_3020); }   // REG_CLK_EN, DATE
-        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], ram }
+        IntMatrix { map: [[0; src::COUNT]; 2], status: [0; 4], dma2d_rx2_map: None, ram }
     }
 }
 impl Device for IntMatrix {
@@ -103,6 +109,7 @@ impl Device for IntMatrix {
         match o {
             0x000..=0x1fc => self.map[core][(o / 4) as usize],
             0x200..=0x20c => self.status[((o - 0x200) / 4) as usize],
+            0x214 if self.dma2d_rx2_map.is_some() => self.dma2d_rx2_map.unwrap()[core],
             _ => self.ram.read(off),
         }
     }
@@ -111,6 +118,7 @@ impl Device for IntMatrix {
         match o {
             0x000..=0x1fc => self.map[core][(o / 4) as usize] = v & 0x3f,
             0x200..=0x20c => {}
+            0x214 if self.dma2d_rx2_map.is_some() => self.dma2d_rx2_map.as_mut().unwrap()[core] = v & 0x3f,
             _ => self.ram.write(off, v),
         }
         WriteEffect::INTMAP
@@ -664,6 +672,7 @@ pub struct Peripherals {
     /// chip reset, and the SD bus's time (its card's busy period, a co-processor's clock) does not
     pub cycle_base: u64,
     last_status: [u32; 4],
+    dma2d_rx2_pending: bool,
 }
 
 // Every peripheral, its 4 KB block (address >> 12) and its interrupt sources.
@@ -776,11 +785,11 @@ impl Peripherals {
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
-            aes: Aes::new(), sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+            aes: Aes::new(), sha: Sha::new(), intmtx: IntMatrix { dma2d_rx2_map: (wafer.0 >= 3).then_some([0; 2]), ..IntMatrix::new() }, clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
             dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: Default::default(), adc: Default::default(),
             spi2: GpSpi::new(), i2c0: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
-            misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+            misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4], dma2d_rx2_pending: false,
         }
     }
 
@@ -941,8 +950,10 @@ impl Peripherals {
     /// source changed.
     pub fn refresh_lines(&mut self) -> bool {
         let st = self.source_status();
-        let changed = st != self.last_status;
+        let rx2 = self.intmtx.dma2d_rx2_map.filter(|_| self.dma2d.irq_bits() & (1 << 2) != 0);
+        let changed = st != self.last_status || rx2.is_some() != self.dma2d_rx2_pending;
         self.last_status = st;
+        self.dma2d_rx2_pending = rx2.is_some();
         for core in 0..2 {
             let mut input = 0u64;
             for (w, &word) in st.iter().enumerate() {
@@ -954,13 +965,22 @@ impl Peripherals {
                     if id < CLIC_IDS { input |= 1 << id; }
                 }
             }
+            if let Some(map) = rx2 {
+                let id = map[core] as usize;
+                if id < CLIC_IDS { input |= 1 << id; }
+            }
             self.clic.core[core].set_input(input);
         }
         changed
     }
 
     /// Sources routed to a core's CLIC ID.
-    pub fn sources_of(&self, core: usize, id: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.intmtx.map[core & 1][s] == id).collect() }
+    pub fn sources_of(&self, core: usize, id: u32) -> Vec<usize> {
+        let core = core & 1;
+        let rx2 = self.intmtx.dma2d_rx2_map.filter(|map| map[core] == id);
+        (0..src::COUNT).filter(|&s| self.intmtx.map[core][s] == id)
+            .chain(rx2.map(|_| src::DMA2D_IN_CH2)).collect()
+    }
 }
 
 #[cfg(test)]

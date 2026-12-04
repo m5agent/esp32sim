@@ -1180,6 +1180,35 @@ mod tests {
         assert_eq!(b.periph.source_status()[3] & mask, 0);
     }
 
+    #[test]
+    fn rev3_dma2d_rx2_completion_reaches_the_configured_clic() {
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        let rx = 0x5008_8700;
+        let ppa = 0x5008_7000;
+        let desc = 0x4ff0_1000;
+        let dst = 0x4ff0_2000;
+        let cpu_id = 25;
+        b.write32(0x500d_6214, cpu_id).unwrap();
+        b.write32(0x2080_1000 + 4 * cpu_id, 1 << 8 | 1 << 29).unwrap();
+        for (index, word) in [0xe000_8001, 0x3001_0002, 0x4001, dst, 0].into_iter().enumerate() {
+            b.write32(desc + index as u32 * 4, word).unwrap();
+        }
+        for (off, value) in [(0x08, 2), (0x3c, 2), (0x20, desc), (0x1c, 1 << 22)] {
+            b.write32(rx + off, value).unwrap();
+        }
+        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xf800), (0x34, 13)] {
+            b.write32(ppa + off, value).unwrap();
+        }
+        b.periph.refresh_lines();
+        assert_eq!(b.read32(0x500d_6214).unwrap(), cpu_id);
+        assert_eq!(b.read32(dst + 8).unwrap(), 0xf800_0000);
+        assert_eq!(b.periph.clic.core[0].candidate(), Some((25, 0x3f)));
+        assert_eq!(b.periph.sources_of(0, cpu_id), [crate::periph::src::DMA2D_IN_CH2]);
+        b.write32(rx + 0x10, 2).unwrap();
+        b.periph.refresh_lines();
+        assert_eq!(b.periph.clic.core[0].candidate(), None);
+    }
+
     /// A chip reset keeps the USB cable and its VBUS; the host sees the reset core's pull-up go.
     #[test]
     fn a_chip_reset_keeps_the_usb_cable() {

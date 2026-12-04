@@ -206,6 +206,58 @@ about 11% longer in emulated time than on silicon (not measured).
 | CPU clock IDF sets | 360 MHz | 400 MHz (modelled at 360 MHz) |
 | efuses here | v1.0 | v3.1 |
 
+## M5Stack Core P4X
+
+`--board m5stack-corep4x` selects the ESP32-P4 rev ≥ 3 model with the ECO5 ROM,
+16 MiB of flash and 32 MiB of PSRAM by default. The WASM constructor accepts
+the same board name. The display timing comes from the guest's DSI host
+configuration, including the 24 MHz DPI setup used by M5GFX for the ST7102.
+The DSI scanout scheduler uses its 60 Hz model cadence. The capture is in
+the installed display orientation.
+
+| Board component | Model |
+| --- | --- |
+| ST7102 panel | Virtual channel 0 DCS sleep/display commands and power-mode readback, 480 × 480 RGB565 or RGB888 scanout through DSI and DW-DMA |
+| M5IOE1 | PYG8 touch reset, PYG10 LCD power, PYG11 LCD reset, channel 0 PWM on PYG9 for the backlight |
+| CST3530 | I²C address 0x58, latched reports for up to five contacts, active-low GPIO 1 IRQ, report acknowledgement and reset |
+| M5PM1 | Shared register model at 0x6e, with PM1 GPIO 2 wired to ESP32-P4 GPIO 0 |
+| RX8130CE | Shared RTC register model at 0x32 |
+| LSM6DS3TR-C | WHO_AM_I and basic register storage at 0x6a |
+| ES8311 and ES7210 | I²C register models at 0x18 and 0x40 |
+
+The shared internal bus routes GPIO 11 (SDA) and GPIO 9 (SCL) to the software
+I²C probe and to either hardware I²C controller when the guest selects those
+pins. See the [official UserDemo pin map](https://github.com/m5stack/M5CoreP4X-UserDemo/blob/2bd4c4435ccb2d9deebe5783bf3b4fb3aed80923/components/m5_corep4_component/m5_corep4_pinmap.h)
+and [board documentation](https://docs.m5stack.com/en/core/CoreP4X).
+
+The native regression runner uses the unmodified Arduino documentation
+sketches in the [firmware archive](https://github.com/m5agent/m5stack-firmware-archive).
+Set `ESP32SIM_P4` to the built CLI, `ESP32SIM_ROM_DIR` to the ROM directory
+and `FIRMWARE_DIR` to the archive's `devices/corep4x/arduino-docs`. For a new
+output directory, run:
+
+```sh
+tools/corep4x/run.sh display /tmp/corep4x-display
+python3 tools/corep4x/check.py display /tmp/corep4x-display
+```
+
+The `touch` and `multi-touch` cases replay presses, drag and releases.
+`COREP4X_SECONDS` selects an earlier capture, for example `3.30` for the
+single-touch drag. Use a separate output directory for each capture.
+
+The ESP-IDF v6.1 UserDemo uses rev ≥ 3 DMA2D RX2 for LVGL PPA fills.
+The model routes its completion through the rev3 interrupt-matrix map
+register on each core. The demo reaches its startup UI, with the USB PHY
+eFuse programming dialog dismissible through touch after the write fails.
+
+```sh
+"$ESP32SIM_P4" --board m5stack-corep4x --boot rom \
+  --rom "$ESP32SIM_ROM_DIR/esp32p4_rev300_rom.elf" --flash-image "$USER_DEMO_BIN" \
+  --console both --script tools/corep4x/user-demo.txt --max-seconds 10 \
+  --tft-png /tmp/corep4x-user-demo.png
+```
+
+
 ## SD card
 
 `--sd IMAGE` puts a card holding the image in the reference board's SD socket; `--sd-rw IMAGE`
@@ -1077,7 +1129,7 @@ Beyond that, the ROMs and IDF's own sources are what this page is checked agains
 | --- | --- |
 | CPU | two RV32IMAFC cores (`Cpu::new_esp32p4`, `misa` 0x40001125): F with the lazy FPU traps, EXT_ILL, Zicntr, CLIC mode, `mhartid`; on rev ≥ 3 the specification's CLIC CSRs (`Cpu::new_esp32p4_rev3`); core 1 held in reset until HP_SYS_CLKRST releases it. Hardware loops (Xesploop) are modelled. Rev 0/1 supports the Xesppie subset described below |
 | Memory | 128 KB mask ROM at 0x4FC00000 (reset vector), 768 KB L2MEM at 0x4FF00000 and its uncached alias at 0x8FF00000, 8 KB TCM at 0x30100000, LP ROM (empty) and 32 KB LP RAM; flash (0x40000000) and PSRAM (0x48000000) windows behind two 1024-entry MMUs of 64 KB pages, reached through SPI_MEM_C / SPI_MEM_S item registers, with their uncached aliases |
-| Interrupts | both interrupt matrices (128 sources, rev < 3) and both CLIC register blocks, delivered through the cores' CLIC mode |
+| Interrupts | both interrupt matrices (128 sources on rev < 3, plus DMA2D RX2 routing on rev ≥ 3) and both CLIC register blocks, delivered through the cores' CLIC mode |
 | Peripherals | UART0/1, USB-Serial/JTAG, systimer (16 MHz from XTAL), TIMG0/1, SHA, efuse (v1.0 or v3.1, block v0.3, security efuses zero), the flash controller (SPI0 cache side, SPI1 commands, a GigaDevice part answering RDID), the PSRAM controller with an AP Memory x16 PSRAM, the cache controller, HP_SYSTEM (cross-core interrupts, stall status), HP_SYS_CLKRST (divider update, PLL calibration done, core 1 clock and reset), LP_SYSTEM / LP_CLKRST / LP_TIMER (reset cause, software reset, core 1 boot address, RTC counter, the SDMMC reset), the analog I2C master (regi2c read-back), ASSIST_DEBUG's saved PC, the RNG (LP_SYSTEM's RNG_DATA, and LP_TRNG's that rev ≥ 3 builds read), GPIO with the P4's register layout, PCNT (four units on the GPIO matrix's inputs), MCPWM0/1 (clocked from HP_SYS_CLKRST; `--pwm PIN`), the SDMMC host with its IDMAC and an SD card in the board's socket (`--sd`), the high-speed USB-OTG core as a device with buffer DMA and a host on its port (`--usb-host`), an SDIO function on slot 1 with its interrupt on DAT1 (`--coproc`: an ESP32-C6 running ESP-Hosted's slave, "The co-processor"), and for `--board waveshare-p4-lcd35` ([boards.md](boards.md)): GPSPI2 (the shared model) with transmit DMA through the AXI-GDMA, I2C1 (its clock from HP_SYS_CLKRST), I2S1 transmitting through the AHB-GDMA at 44.1 kHz, LEDC (duty updates and gamma fades; `--pwm PIN`), and GPIO's pins 49–56 and its interrupt status words; everything else is register RAM, listed by `--log-periph` |
 | Time base | 360 MHz, the rev < 3 application clock, on both revisions; one instruction is one cycle |
 
@@ -1100,6 +1152,11 @@ for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressi
 for instruction semantics.
 
 ## Not there yet
+
+- **Core P4X**: Ethernet EMAC/IP101GRI, the optional ESP32-C6 radio sidecar,
+  USB host, CSI camera, JPEG, SPI microSD, audio PCM and IMU motion are outside
+  the board model. USB PHY eFuse programming and CST3530 firmware updates
+  are not modelled.
 
 - **Rev ≥ 3 beyond hello_world and ESP-Hosted**: its register-layout differences and 400 MHz
   ("Revisions").
