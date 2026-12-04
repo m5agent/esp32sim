@@ -2,9 +2,16 @@
 use esp_periph::i2c::I2cDevice;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
+<<<<<<< HEAD
 pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
     let mut occupied: HashMap<_, u8> = HashMap::new();
     let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
+=======
+type WiredUnit = ((u8, u8), Unit);
+
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
+    let mut occupied = std::collections::HashSet::new();
+>>>>>>> t3/native-unit-thermal2
     let mut units = Vec::with_capacity(specs.len());
     for spec in specs {
         let mut fields = spec.splitn(3, ',');
@@ -193,8 +200,8 @@ impl Unit {
         registers[1] = alarm;
         registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
         registers[0x0b] = refresh;
-        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential)] {
-            let raw = (value * 128.0).round() as i16;
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
+            let raw = (value * 128.0).round() as u16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
         Some(Self { address, mux: MuxLink::None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
@@ -218,10 +225,10 @@ impl Unit {
 
     fn write_byte_unit(&mut self, register: u8, byte: u8) {
         match register {
-            0x10..=0x18 => self.registers[0x10..=0x18].fill(byte),
+            0x10..=0x18 => self.registers[register as usize] = byte,
             0x19 | 0x20..=0x42 => self.registers[register as usize] = byte,
             0xf1 => self.registers[0xf1] = u8::from(byte != 0),
-            0xff if (1..=0x77).contains(&byte) => {
+            0xff if (0x08..=0x77).contains(&byte) => {
                 self.address = byte;
                 self.registers[0xff] = byte;
             }
@@ -369,6 +376,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn accepts_equal_addresses_on_separate_pahub_channels() {
         let specs = [
             "2,1,pahub,112,0".into(),
@@ -380,6 +388,39 @@ mod tests {
         let mut conflict = specs.to_vec();
         conflict.push(specs[1].clone());
         assert!(parse_bus(&conflict, 48).is_err());
+=======
+    fn controller_reads_each_peer_on_the_shared_bus() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = ["2,1,joystick2,1234,2345,true".into(), "2,1,4relay,0,0,false".into()];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (address, expected) in [(0x63, 0xd2), (0x26, 0x00)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [address << 1, 0, (address << 1) | 1] {
+                bus.write(0x1c, byte);
+            }
+            let commands = [
+                6 << 11,                    // START
+                (1 << 11) | (1 << 8) | 2,  // address and register
+                6 << 11,                    // repeated START
+                (1 << 11) | (1 << 8) | 1,  // read address
+                (3 << 11) | (1 << 10) | 1, // read one byte with NACK
+                2 << 11,                    // STOP
+            ];
+            for (slot, command) in commands.into_iter().enumerate() {
+                bus.write(0x58 + 4 * slot as u32, command);
+            }
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), INT_TRANS_COMPLETE);
+            assert_eq!(bus.read(0x1c), expected);
+        }
+>>>>>>> t3/native-unit-thermal2
     }
 
     #[test]
