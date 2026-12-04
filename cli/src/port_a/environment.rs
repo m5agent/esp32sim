@@ -14,10 +14,11 @@ pub(super) fn parse(name: &str, mut fields: std::str::Split<'_, char>) -> Option
         "env" => 60.0,
         "env-ii" | "env-iv" => 125.0,
         "env-iii" => 120.0,
+        "mini-bps-v11" => 80.0,
         _ => 85.0,
     };
     let temperature = bounded(fields.next()?, -40.0, maximum)?;
-    let humidity = if name == "bps" {
+    let humidity = if matches!(name, "bps" | "mini-bps-v11") {
         0.0
     } else {
         bounded(fields.next()?, 0.0, 100.0)?
@@ -42,10 +43,10 @@ pub(super) fn parse(name: &str, mut fields: std::str::Split<'_, char>) -> Option
             let sensor = Sht40::new(sample, clock.clone(), 1_000_000, Default::default());
             peers.push((0x44, Box::new(TimedSht40 { clock, sensor })));
         }
-        "bps" => {}
+        "bps" | "mini-bps-v11" => {}
         _ => return None,
     }
-    if name == "env-iii" {
+    if matches!(name, "env-iii" | "mini-bps-v11") {
         let mut model = Qmp6988::default();
         model.set_sample(temperature, pressure);
         peers.push((0x70, Box::new(model)));
@@ -151,6 +152,7 @@ mod tests {
             ("env-iii", "25,60,100000", vec![0x44, 0x70]),
             ("env-iv", "25,60,100000", vec![0x44, 0x76]),
             ("bps", "25,100000", vec![0x76]),
+            ("mini-bps-v11", "25,100000", vec![0x70]),
         ];
         for (name, fixture, addresses) in samples {
             assert_eq!(

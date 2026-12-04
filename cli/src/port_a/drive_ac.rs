@@ -4,6 +4,9 @@
 pub enum Kind {
     Bldc,
     AcMeasure,
+    EncoderMotor(u8),
+    DigiClock,
+    KMeter,
 }
 
 impl Kind {
@@ -54,6 +57,25 @@ impl Kind {
                 regs[0xfc] = u8::from(fields.next()?.parse::<bool>().ok()?);
                 (Self::AcMeasure, 0x42)
             }
+            "encoder-motor-driver" | "encoder4-motor-driver" => {
+                let (channels, address) = if name == "encoder-motor-driver" { (1, 0x2f) } else { (4, 0x24) };
+                super::late_units::motor_defaults(&mut regs, channels);
+                (Self::EncoderMotor(channels), address)
+            }
+            "digi-clock" => (Self::DigiClock, 0x30),
+            "kmeter" => {
+                for (index, min, max, scale) in [(0, -270.0, 1372.0, 16.0), (2, -40.0, 125.0, 256.0)] {
+                    let value = fields.next()?.parse::<f64>().ok()?;
+                    if !(min..=max).contains(&value) {
+                        return None;
+                    }
+                    let word = (value * scale / if index == 0 { 4.0 } else { 16.0 }).round() as i16;
+                    let encoded = word << if index == 0 { 2 } else { 4 };
+                    regs[index..index + 2].copy_from_slice(&encoded.to_be_bytes());
+                }
+                regs[4..9].copy_from_slice(&[0x31, 0x85, 1, 0, 0x66]);
+                (Self::KMeter, 0x66)
+            }
             _ => return None,
         };
         if fields.next().is_some() {
@@ -62,6 +84,15 @@ impl Kind {
         regs[0xfe] = 1;
         regs[0xff] = address;
         Some((kind, address, regs))
+    }
+
+    pub fn requested_address(self, regs: &[u8; 256], pointer: u8, byte: u8) -> Option<u8> {
+        match self {
+            Self::KMeter if pointer == 9 && byte == !regs[9] && (8..=0x77).contains(&regs[9]) => Some(regs[9]),
+            Self::EncoderMotor(_) if pointer == 0xff && (8..=0x77).contains(&byte) => Some(byte),
+            Self::Bldc | Self::AcMeasure if pointer == 0xff && (1..=0x7f).contains(&byte) => Some(byte),
+            _ => None,
+        }
     }
 
     pub fn write(self, regs: &mut [u8; 256], register: u8, byte: u8) -> bool {
@@ -92,6 +123,7 @@ impl Kind {
                 0xff if (1..=0x7f).contains(&byte) => regs[0xff] = byte,
                 _ => return false,
             },
+            _ => return super::late_units::write(self, regs, register, byte),
         }
         true
     }

@@ -1,5 +1,6 @@
 //! Native I2C Unit peers and Port A channel routing.
 mod drive_ac;
+mod late_units;
 mod legacy;
 mod id;
 mod roller;
@@ -56,7 +57,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
         let pins = (sda, scl);
         let peers = if let Some((kind @ ("ameter" | "vmeter"), fields)) = fixture.split_once(',') {
             Unit::parse_meter(kind, fields).ok_or("invalid ADS1115 meter fixture")?
-        } else if let Some((kind @ ("env" | "env-ii" | "env-iii" | "env-iv" | "bps"), fields)) = fixture.split_once(',') {
+        } else if let Some((kind @ ("env" | "env-ii" | "env-iii" | "env-iv" | "bps" | "mini-bps-v11"), fields)) = fixture.split_once(',') {
             environment::parse(kind, fields.split(',')).ok_or("invalid environment sensor fixture")?
                 .into_iter().map(|(address, model)| Unit::from_peripheral(address, model)).collect()
         } else if let Some(fields) = fixture.strip_prefix("mini-imu-pro,") {
@@ -315,7 +316,7 @@ impl Unit {
                 dummy_remaining: 0, registers, pointer: 0, selecting: false,
             });
         }
-        if matches!(kind, "bldc-driver" | "ac-measure") {
+        if matches!(kind, "bldc-driver" | "ac-measure" | "encoder-motor-driver" | "encoder4-motor-driver" | "digi-clock" | "kmeter") {
             let (model, address, registers) = drive_ac::Kind::parse(kind, fields)?;
             return Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
                                servos8: false, drive_ac: Some(model), control: None, angle8: false, keyboard: None, byte_unit: false,
@@ -767,12 +768,16 @@ impl I2cDevice for Peer {
             Some(controls::Control::Peripheral(model)) => return model.requested_address(byte),
             _ => {}
         }
+        if let Some(model) = unit.drive_ac {
+            return (!unit.selecting)
+                .then(|| model.requested_address(&unit.registers, unit.pointer, byte))
+                .flatten();
+        }
         if unit.selecting || unit.pointer != 0xff {
             return None;
         }
         let writable = (unit.servos8 && (0x25..=0x34).contains(&byte))
             || unit.control.as_ref().is_some_and(|model| model.requested_address(byte))
-            || (unit.drive_ac.is_some() && (1..=0x7f).contains(&byte))
             || ((unit.angle8 || unit.keyboard.is_some()) && (1..=0x77).contains(&byte));
         writable.then_some(byte)
     }
@@ -1109,6 +1114,31 @@ mod tests {
         for (target, expected) in [(0x26, INT_NACK), (0x27, INT_TRANS_COMPLETE)] {
             bus.write(0x24, u32::MAX);
             for byte in [0x25 << 1, 0xff, target] {
+                bus.write(0x1c, byte);
+            }
+            bus.write(0x58, 6 << 11);
+            bus.write(0x5c, (1 << 11) | (1 << 8) | 3);
+            bus.write(0x60, 2 << 11);
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), expected);
+        }
+    }
+
+    #[test]
+    fn controller_nacks_encoder_motor_renumbering_to_an_occupied_address() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = ["2,1,encoder-motor-driver".into(), "2,1,digi-clock".into()];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (target, expected) in [(0x30, INT_NACK), (0x2e, INT_TRANS_COMPLETE)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [0x2f << 1, 0xff, target] {
                 bus.write(0x1c, byte);
             }
             bus.write(0x58, 6 << 11);
