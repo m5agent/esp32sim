@@ -37,7 +37,7 @@ impl Analog {
                     regs[adc8] = (raw >> 4) as u8;
                     put16(&mut regs, adc12, raw);
                 }
-                // The hardware protocol uses a low register value for a valid sample.
+                // The driver treats a nonzero status register as a valid sample.
                 regs[0x40] = u8::from(valid);
                 for (reg, value) in [(0x70, ohms), (0x80, reference), (0x82, sensor), (0x84, ntc)] {
                     put16(&mut regs, reg, value.round() as u16);
