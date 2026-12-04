@@ -662,6 +662,17 @@ Use decimal GPIO pins and addresses. Boolean fields take `true` or `false`.
 | `bytebutton`, `byteswitch` | State bitmap, brightness, mode, IRQ enable, optional RGB data as 54 hex characters (empty for default). |
 | `thermal2` | Median, average, differential (°C), button pressed, alarm status, refresh rate. |
 | `bmm350` | Magnetic X, Y, Z, temperature (°C). |
+| `dof6`, `dof9`, `dof10` | Acceleration X/Y/Z in g, gyroscope X/Y/Z in degrees/s, temperature in °C, pressure in Pa, and optional IMU address (104 or 105, default 104). DoF9 and DoF10 also accept magnetic X/Y/Z in µT and magnetometer temperature in °C after the address. |
+| `8servos2-i2c` | Rotary setting, eight hex blocks described below, reference/Grove/DC voltage in mV, current in mA, firmware version. |
+| `ina226-1a`, `ina226-10a` | Bus voltage in V, current in A. |
+| `bldc-driver` | Mode, direction, pole pairs, PWM, RPM, optional status byte. |
+| `ac-measure` | Voltage, current, active power, apparent power, power factor, energy in kWh, data-ready flag. |
+| `8angle` | Eight ADC12 readings, eight ADC8 readings, switch pressed. |
+| `cardkb2` | Legacy key byte. |
+
+Servos8 hex blocks follow this order: channel modes, servo angles, ADC values,
+RGB, PWM, timer frequencies, UID, input levels. Keep an empty field for each
+block that should use its default.
 
 For a PaHub child, prefix the unit name with `channel=N,` where N is
 0 through 5. Use the same pins as the root. Root and child arguments can
