@@ -155,7 +155,7 @@ impl Unit {
         registers[1] = alarm;
         registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
         registers[0x0b] = refresh;
-        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential)] {
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
             let raw = (value * 128.0).round() as i16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
