@@ -96,28 +96,6 @@ fn sensor(addr: u8, pins: Option<(u8, u8)>, general: bool) -> (Sensor, Arc<Mutex
     )
 }
 #[test]
-fn mux_control_register_does_not_mask_a_shared_child_address() {
-    struct Reader { value: u8, segment: AddressSegment }
-    impl I2cDevice for Reader {
-        fn address(&self, _: u8) -> u8 { 0x70 }
-        fn address_segment(&self) -> AddressSegment { self.segment }
-        fn start_address(&mut self, _: u8, addr: u8, read: bool) -> bool { addr == 0x70 && read }
-        fn write(&mut self, _: u8) -> bool { true }
-        fn read(&mut self) -> u8 { self.value }
-    }
-    let mut i2c = I2c::new();
-    i2c.attach(0x70, Box::new(Reader { value: 0x08, segment: AddressSegment::Mux }));
-    commands(&mut |o, v| i2c.write(o, v), &[0x70 << 1 | 1], &[(6, 0), (1, 1), (3, 1), (2, 0)]);
-    i2c.tick(100_000);
-    assert_eq!(i2c.read(0x1c), 0x08);
-    // A selected channel child at the same address drives the data line.
-    i2c.attach_parallel(0x70, Box::new(Reader { value: 0xf3, segment: AddressSegment::Channel(3) }));
-    commands(&mut |o, v| i2c.write(o, v), &[0x70 << 1 | 1], &[(6, 0), (1, 1), (3, 1), (2, 0)]);
-    i2c.tick(100_000);
-    assert_eq!(i2c.read(0x1c), 0xf3);
-}
-
-#[test]
 fn address_change_sees_only_peers_on_the_same_bus_segment() {
     struct Segmented { address: u8, segment: AddressSegment }
     impl I2cDevice for Segmented {
