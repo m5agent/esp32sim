@@ -64,7 +64,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
             let mask = channel.map_or(0xff, |channel| 1 << channel);
             let entry = occupied.entry((pins, unit.address)).or_default();
             if *entry & mask != 0 {
-                if channel.is_some() && *entry & 0xff != 0 {
+                if channel.is_some() && *entry != 0 {
                     return Err("PaHub child address conflicts with the hub upstream address; change the hub DIP address");
                 }
                 return Err("duplicate --i2c-unit address on the same bus");
