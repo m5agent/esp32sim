@@ -53,7 +53,9 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
     eprintln!("  --port-a-unit UNIT,A,B,PRESSED   attach a Joystick2, NCIR2 or 4Relay fixture on Core2 or CoreS3");
-    eprintln!("  --i2c-unit SDA,SCL,UNIT,A,B,PRESSED   attach a modeled I2C Unit (repeatable)");
+    eprintln!("  --i2c-unit SDA,SCL,[channel=N,]UNIT,FIELDS   attach a modeled I2C Unit (repeatable)");
+    eprintln!("    PaHub root: SDA,SCL,pahub,ADDRESS,MASK; children use channel=0 through channel=5");
+    eprintln!("    Unit fixture fields are listed in docs/cli.md");
     eprintln!("  --grove tmp105       attach the 0x48 test sensor on Atom Echo or Basic v2.7");
     eprintln!("  --sd IMG, --sd-rw IMG an SD card, copy-on-write / write-through;");
     eprintln!("                        --sd-prg-us N, --sd-serial HEX for its programming time and serial");
@@ -347,9 +349,9 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         }
         i += 1;
     }
-    if !o.i2c_units.is_empty() && (!matches!(o.chip.as_str(), "esp32" | "lx6" | "s3" | "esp32s3")
+    if !o.i2c_units.is_empty() && (!matches!(o.chip.as_str(), "esp32" | "lx6" | "s3" | "esp32s3" | "c6" | "esp32c6" | "p4" | "esp32p4")
         || o.port_a_unit.is_some() || o.grove_tmp105) {
-        usage_error("--i2c-unit requires ESP32 or ESP32-S3 and cannot be combined with legacy Unit options");
+        usage_error("--i2c-unit requires ESP32, ESP32-S3, ESP32-C6 or ESP32-P4 and cannot be combined with legacy Unit options");
     }
     if o.port_a_unit.is_some() && !matches!((o.chip.as_str(), o.board.as_str()),
         ("esp32" | "lx6", "m5stack-core2" | "m5stack-core2-axp192") |
@@ -897,6 +899,9 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
     };
     set_imu_motion(m.bus.board.as_mut(), o);
     m.bus.attach_board_devices();
+    for (pins, unit) in port_a::parse_bus(&o.i2c_units, 30).unwrap_or_else(|error| usage_error(error)) {
+        unit.attach(pins, std::iter::once(&mut m.bus.periph.i2c));
+    }
     if !o.wifi.is_empty() {
         let net_log = m.bus.debug.has("net");
         attach_wifi(&mut m.bus, o, net_log);
@@ -939,6 +944,9 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
     match esp32p4::board::make_board(board) { Some(b) => m.bus.board = b, None => usage_error(&format!("--board {board}: none, waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123 or m5stack-tab5-dsi-only on the P4")) }
     m.bus.attach_board_devices();
+    for (pins, unit) in port_a::parse_bus(&o.i2c_units, 54).unwrap_or_else(|error| usage_error(error)) {
+        unit.attach(pins, [&mut m.bus.periph.i2c0, &mut m.bus.periph.i2c1]);
+    }
     if o.service_stereo { m.bus.periph.i2s1.stereo_pcm = Some(Vec::new()); }
     for (flag, on) in [("--wifi", !o.wifi.is_empty() && o.coproc.is_none()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the P4{}", flag, if flag == "--wifi" { " (it goes to a co-processor: --coproc)" } else { "" }); std::process::exit(2); }
