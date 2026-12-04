@@ -147,7 +147,7 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
         .map_or((p4_name, false), |name| (name, true));
     let p4_board = esp32p4::board::make_board(p4_name).filter(|_| !matches!(p4_name, "none" | "bare"));
     let tab5 = matches!(p4_name, "m5stack-tab5" | "m5stack-tab5-st7123");
-    if tab5 && psram_bytes == 0 { psram_bytes = 32 << 20; }
+    if (tab5 || p4_name == "m5stack-corep4x") && psram_bytes == 0 { psram_bytes = 32 << 20; }
     let p4_rev3 = force_rev3 || (p4_board.is_some() && !tab5) || matches!(p4_name, "esp32p4-rev3" | "p4-rev3");
     let p4 = p4_rev3 || tab5 || matches!(p4_name, "esp32p4" | "p4");
     // The ESP32-S31: `esp32s31` is the bare module, `mosaico` the ESP-Mosaico (the CLI's names).
