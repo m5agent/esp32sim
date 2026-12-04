@@ -488,7 +488,7 @@ impl I2cDevice for Peer {
 
     fn requested_address(&self, byte: u8) -> Option<u8> {
         let unit = self.shared.borrow();
-        (!unit.selecting && unit.pointer == 0xff && unit.servos8 && (0x25..=0x34).contains(&byte))
+        (!unit.selecting && unit.pointer == 0xff && (unit.servos8 && (0x25..=0x34).contains(&byte) || unit.drive_ac.is_some() && (1..=0x77).contains(&byte)))
             .then_some(byte)
     }
 
