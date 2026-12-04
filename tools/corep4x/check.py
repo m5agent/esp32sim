@@ -35,7 +35,7 @@ def main():
         raise SystemExit(parser_usage)
     case, directory = sys.argv[1], Path(sys.argv[2])
     if case == "user-demo":
-        for capture in ("idle", "function", "drag-300ms", "drag-1000ms", "tap", "return"):
+        for capture in ("idle", "function", "drag-300ms", "drag-1000ms", "tap", "return-mid", "return"):
             console = (directory / f"{capture}.log").read_text(errors="replace")
             model = (directory / f"{capture}.model").read_text(errors="replace")
             assert "Ethernet initialization failed: ESP_FAIL" in console
@@ -43,7 +43,7 @@ def main():
             assert re.search(r"DSI scans=[1-9]\d* panel_ready=true visible=true", model)
             assert not re.search(r"Guru Meditation|assert failed|abort\(\) was called", console)
         idle = frame(directory / "idle.png")
-        for capture in ("function", "drag-300ms", "drag-1000ms"):
+        for capture in ("function", "drag-300ms", "drag-1000ms", "return-mid"):
             function = frame(directory / f"{capture}.png")
             assert function != idle, f"{capture} did not leave Startup"
             # Detect the Function toolbar and SD-card icon in the factory UI.

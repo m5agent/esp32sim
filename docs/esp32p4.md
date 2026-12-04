@@ -273,7 +273,9 @@ M5GFX uses the same transaction sequence in `Touch_CSTxxx.inl`.
 reports. The model pulses GPIO 1 on press or release and lets an active reader
 consume the latest position on each report request. A pending move still
 pulses if the guest has gone 30 ms without reading. The 100 µs pulse and 30 ms
-interval are model timings. The acknowledgement applies to the latched report.
+interval are model timings. The P4 scheduler services both deadlines while both
+harts are in WFI. The acknowledgement applies to the latched report. Asserting
+PYG8 reset discards the latched report and its split-read cursor.
 
 UserDemo starts touch processing on a falling edge and LVGL 9.5 resumes its
 20 ms read timer while pressed. Extra interrupts between those timer reads can

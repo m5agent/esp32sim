@@ -196,6 +196,7 @@ pub struct SocBus {
     /// wafer version the efuses report, kept across a reset
     pub wafer: (u32, u32),
     pub board: esp_soc::Board,
+    pub(crate) board_deadlines: bool,
     pub(crate) board_power: Option<bool>,
     pub(crate) cold_reboot: bool,
     pub cycles: u64,
@@ -227,7 +228,7 @@ impl SocBus {
             flash: vec![0xff; flash_size], psram: Vec::new(),
             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
-            periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_power: None, cold_reboot: false,
+            periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_deadlines: false, board_power: None, cold_reboot: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
         }
     }
@@ -456,7 +457,8 @@ impl SocBus {
     /// The board's I2C devices on I2C1 (bus 0 of `BoardModel::i2c_devices`).
     pub fn attach_board_devices(&mut self) {
         self.board_power = self.board.soc_powered();
-        if self.board.name() == "m5stack-corep4x" {
+        self.board_deadlines = self.board.name() == "m5stack-corep4x";
+        if self.board_deadlines {
             // Factory USB_PHY_SEL: IDF v6.1 esp32p4/esp_efuse_table_v3.0.csv,
             // BLK0 bit 57, exposed by hw_ver3/soc/efuse_reg.h at 0x30 bit 25.
             let repeat_data0 = self.periph.efuse.read(0x30);

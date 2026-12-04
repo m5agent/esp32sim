@@ -99,6 +99,16 @@ struct Cst3530 {
     report_sequence: u64,
     report: [u8; 50],
 }
+impl Cst3530 {
+    fn reset(&mut self) {
+        *self.input.borrow_mut() = TouchInput::default();
+        self.command = 0;
+        self.command_bytes = 0;
+        self.offset = 0;
+        self.report_sequence = 0;
+        self.report.fill(0);
+    }
+}
 impl I2cDevice for Cst3530 {
     fn start(&mut self, read: bool) -> bool {
         if !self.ioe.borrow().outputs_high(TOUCH_RESET, TOUCH_RESET) { return false; }
@@ -155,6 +165,7 @@ pub(crate) struct CoreP4x {
     bus: Vec<(u8, Port)>,
     soft: SoftI2c,
     touch: Rc<RefCell<TouchInput>>,
+    cst: Rc<RefCell<Cst3530>>,
     edges: Vec<BoardEdge>,
     released: Vec<u8>,
     touch_irq: bool,
@@ -178,18 +189,18 @@ impl CoreP4x {
         let ioe = Rc::new(RefCell::new(M5ioe1::new(Arc::new(Mutex::new(Default::default())), 0x0157)
             .with_revision(b'W')));
         let rtc = Rc::new(RefCell::new(Rx8130::new(crate::periph::CPU_HZ)));
-        let cst = Cst3530 { input: touch.clone(), ioe: ioe.clone(), command: 0,
-                           command_bytes: 0, offset: 0, report_sequence: 0, report: [0; 50] };
+        let cst = Rc::new(RefCell::new(Cst3530 { input: touch.clone(), ioe: ioe.clone(), command: 0,
+                           command_bytes: 0, offset: 0, report_sequence: 0, report: [0; 50] }));
         let bus = vec![
             (M5pm1::ADDRESS, Port(pm1.clone())),
             (M5ioe1::ADDRESS, Port(ioe.clone())),
-            (0x58, Port::new(cst)),
+            (0x58, Port(cst.clone())),
             (Rx8130::ADDRESS, Port(rtc.clone())),
             (0x6a, Port::new(Lsm6ds3trc::new())),
             (Es8311::ADDRESS, Port::new(Es8311::new())),
             (Es7210::ADDRESS, Port::new(Es7210::new())),
         ];
-        Self { bus, soft: SoftI2c::idle(), touch, edges: Vec::new(), released: Vec::new(),
+        Self { bus, soft: SoftI2c::idle(), touch, cst, edges: Vec::new(), released: Vec::new(),
                touch_irq: true, pm1_irq: true, pm1, ioe, rtc, rtc_irq: false, screen: Vec::new(), sleeping: true, on: false, visible: false,
                frames: 0, version: 0 }
     }
@@ -261,9 +272,17 @@ impl BoardModel for CoreP4x {
             (bus, *address, Box::new(device.clone()) as Box<dyn I2cDevice>))).collect()
     }
     fn input_levels(&self) -> Vec<(u8, bool)> { vec![(PM1_IRQ, self.pm1_irq), (TOUCH_IRQ, self.touch_irq)] }
+    fn next_deadline(&self) -> Option<VirtualCycle> {
+        let input = self.touch.borrow();
+        if !self.touch_irq { return Some(input.pulse_end); }
+        (input.sequence != input.acknowledged && input.sequence != input.notified).then(|| {
+            if input.contact_changed { input.cycle.saturating_add(1) }
+            else { input.last_read.saturating_add(TOUCH_MOVE_GRACE) }
+        })
+    }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         let reset = !self.ioe.borrow().outputs_high(TOUCH_RESET, TOUCH_RESET);
-        if reset { *self.touch.borrow_mut() = TouchInput::default(); }
+        if reset { self.cst.borrow_mut().reset(); }
         let high = {
             let mut input = self.touch.borrow_mut();
             input.cycle = cycle;
@@ -404,6 +423,87 @@ mod tests {
         write(&mut touch, &[0xd0, 0, 2, 0xab]);
         board.advance_to(2 + 2 * TOUCH_PULSE);
         assert!(board.touch_irq);
+    }
+
+    #[test]
+    fn cst3530_reset_discards_split_report() {
+        let mut board = CoreP4x::new();
+        let mut ioe = Port(board.ioe.clone());
+        let mut touch = Port(board.cst.clone());
+        write(&mut ioe, &[0x03, 0x80]);
+        write(&mut ioe, &[0x05, 0x80]);
+        for id in 0..5 { assert!(board.contact(1, id, 20, 30, true)); }
+        write(&mut touch, &[0xd0, 0x07, 0, 0]);
+        assert!(touch.start(true));
+        assert_eq!(std::array::from_fn::<_, 9, _>(|_| touch.read()), [0, 0, 0, 5, 20, 30, 1, 0, 0x10]);
+        touch.stop();
+
+        write(&mut ioe, &[0x03, 0]);
+        board.advance_to(2);
+        assert!(!touch.start(true));
+        assert!(board.touch_irq);
+        assert_eq!(board.next_deadline(), None);
+        write(&mut ioe, &[0x03, 0x80]);
+        assert!(touch.start(true));
+        assert_eq!(std::array::from_fn::<_, 25, _>(|_| touch.read()), [0; 25]);
+        assert_eq!(board.cst.borrow().report_sequence, 0);
+        assert_eq!(board.cst.borrow().offset, 25);
+    }
+
+    #[test]
+    fn cst3530_deadlines_with_both_harts_in_wfi() {
+        use crate::soc::{machine_rev, RevGe3, RESET_VECTOR};
+        use esp_soc::SocBus;
+
+        let board = CoreP4x::new();
+        let mut ioe = Port(board.ioe.clone());
+        let mut touch = Port(board.cst.clone());
+        write(&mut ioe, &[0x03, 0x80]);
+        write(&mut ioe, &[0x05, 0x80]);
+
+        let mut m = machine_rev::<RevGe3>([0; 6], 0x1000);
+        m.bus.board = Box::new(board);
+        m.bus.attach_board_devices();
+        m.bus.load_bytes(RESET_VECTOR, &0x1050_0073u32.to_le_bytes()).unwrap(); // wfi
+        let clk = m.bus.periph.read32(0x500e_6014);
+        m.bus.periph.write32(0x500e_6014, clk | 1 << 4);
+        m.bus.periph.write32(0x500e_60c0, 0);
+
+        m.max_cycles = 100;
+        m.run(u64::MAX);
+        assert!(m.cores.iter().all(|core| core.waiting));
+        assert!(m.cores.iter().all(|core| core.pc == RESET_VECTOR + 4));
+
+        let press = m.bus.cycles();
+        m.bus.board().touch_at(press, 20, 30, true);
+        write(&mut touch, &[0xd0, 0x07, 0, 0]);
+        write(&mut touch, &[0xd0, 0, 2, 0xab]);
+        assert_eq!(m.bus.next_deadline(), Some(TOUCH_PULSE));
+        m.max_cycles = press + TOUCH_PULSE;
+        m.run(u64::MAX);
+        assert!(m.bus.periph.gpio.g.level(TOUCH_IRQ));
+
+        let now = m.bus.cycles();
+        m.bus.board().touch_at(now, 40, 50, true);
+        // GPIO_PIN1: falling edge (INT_TYPE=2), interrupt 0 enabled.
+        m.bus.periph.gpio.g.write(0x78, (2 << 7) | (1 << 13));
+        let due = press + TOUCH_MOVE_GRACE;
+        assert_eq!(m.bus.next_deadline(), Some(due - now));
+        m.max_cycles = due - 1;
+        m.run(u64::MAX);
+        assert!(!m.bus.periph.gpio.g.irq());
+        m.max_cycles = due;
+        m.run(u64::MAX);
+        assert!(m.bus.periph.gpio.g.irq());
+        assert!(!m.bus.periph.gpio.g.level(TOUCH_IRQ));
+        assert_eq!(m.bus.next_deadline(), Some(TOUCH_PULSE));
+        m.max_cycles = due + TOUCH_PULSE - 1;
+        m.run(u64::MAX);
+        assert!(!m.bus.periph.gpio.g.level(TOUCH_IRQ));
+        m.max_cycles += 1;
+        m.run(u64::MAX);
+        assert!(m.bus.periph.gpio.g.level(TOUCH_IRQ));
+        assert!(m.cores.iter().all(|core| core.pc == RESET_VECTOR + 4));
     }
 
     #[test]

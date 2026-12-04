@@ -11,11 +11,13 @@ if [[ $case_name == user-demo ]]; then
   here=$(dirname "$0")
   cp "$here/user-demo.txt" "$out/input.txt"
   shasum -a 256 "$sim" "$rom" "$image" > "$out/sha256"
-  for capture in idle function drag-300ms drag-1000ms tap return; do
+  python3 "$here/user-demo-input.py" return > "$out/return.txt"
+  for capture in idle function drag-300ms drag-1000ms tap return-mid return; do
     set --
     case "$capture" in
       idle) ;;
       function) set -- --script "$out/input.txt" ;;
+      return-mid|return) set -- --script "$out/return.txt" ;;
       *)
         python3 "$here/user-demo-input.py" "$capture" > "$out/$capture.txt"
         set -- --script "$out/$capture.txt"
