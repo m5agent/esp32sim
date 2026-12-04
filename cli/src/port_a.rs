@@ -9,6 +9,12 @@ mod ads1115;
 mod qrcode;
 mod analog;
 mod scales;
+mod motion;
+mod thermal;
+mod cardkb;
+mod env_pro;
+mod heart;
+mod misc;
 
 use esp_periph::i2c::I2cDevice;
 use esp_soc::devices::bmi270::Bmi270;
@@ -41,6 +47,9 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
         let pins = (sda, scl);
         let peers = if let Some((kind @ ("ameter" | "vmeter"), fields)) = fixture.split_once(',') {
             Unit::parse_meter(kind, fields).ok_or("invalid ADS1115 meter fixture")?
+        } else if let Some(fields) = fixture.strip_prefix("mini-imu-pro,") {
+            motion::imu_pro(fields.split(',')).ok_or("invalid Mini IMU Pro fixture")?
+                .into_iter().map(|(address, model)| Unit::from_peripheral(address, model)).collect()
         } else if let Some((kind @ ("dof6" | "dof9" | "dof10"), fields)) = fixture.split_once(',') {
             Unit::parse_dof(kind, fields).ok_or("invalid DoF fixture")?
         } else {
@@ -178,6 +187,16 @@ pub struct Unit {
 }
 
 impl Unit {
+    fn from_peripheral(address: u8, model: Box<dyn I2cDevice>) -> Self {
+        Self {
+            address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+            servos8: false, drive_ac: None, control: Some(controls::Control::Peripheral(model)),
+            angle8: false, keyboard: None, byte_unit: false, thermal_median: None,
+            thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0,
+            dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false,
+        }
+    }
+
     fn parse_meter(kind: &str, value: &str) -> Option<Vec<Self>> {
         let value: f64 = value.parse().ok()?;
         let (address, eeprom, input_mv, config, limit) = if kind == "ameter" {
@@ -206,6 +225,25 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if matches!(kind, "encoder" | "scroll" | "dds" | "acssr" | "kmeter-iso-v11") {
+            let model = misc::Device::parse(kind, fields)?;
+            return Some(Self::from_peripheral(model.address(0), Box::new(model)));
+        }
+        if matches!(kind, "cardkb" | "cardkb-original") {
+            return Some(Self::from_peripheral(0x5f, Box::new(cardkb::CardKb::parse(fields)?)));
+        }
+        if kind == "thermal" {
+            return Some(Self::from_peripheral(0x33, Box::new(thermal::Thermal::parse(fields)?)));
+        }
+        if kind == "env-pro" {
+            return Some(Self::from_peripheral(0x77, Box::new(env_pro::EnvPro::parse(fields)?)));
+        }
+        if kind == "heart" {
+            return Some(Self::from_peripheral(0x57, Box::new(heart::Heart::parse(fields)?)));
+        }
+        if kind == "mini-imu" {
+            return Some(Self::from_peripheral(0x68, Box::new(motion::imu(fields)?)));
+        }
         if matches!(kind, "8angle" | "cardkb2") {
             return Self::parse_input_unit(kind, fields);
         }
@@ -592,6 +630,7 @@ impl I2cDevice for Peer {
     fn synchronize_time(&mut self, nanos: u64) {
         match &mut self.shared.borrow_mut().control {
             Some(controls::Control::Rtc(rtc)) => rtc.advance_to(nanos),
+            Some(controls::Control::Peripheral(model)) => model.synchronize_time(nanos),
             Some(controls::Control::Ads1115(adc)) => adc.synchronize_time(nanos),
             _ => {}
         }
@@ -608,6 +647,7 @@ impl I2cDevice for Peer {
         }
         match &mut unit.control {
             Some(controls::Control::Rtc(rtc)) => return rtc.start(read),
+            Some(controls::Control::Peripheral(model)) => return model.start(read),
             Some(controls::Control::QrCode(qr)) => {
                 let result = qr.start(read);
                 return result;
@@ -656,8 +696,10 @@ impl I2cDevice for Peer {
 
     fn requested_address(&self, byte: u8) -> Option<u8> {
         let unit = self.shared.borrow();
-        if let Some(controls::Control::QrCode(qr)) = &unit.control {
-            return qr.requested_address(byte);
+        match &unit.control {
+            Some(controls::Control::QrCode(qr)) => return qr.requested_address(byte),
+            Some(controls::Control::Peripheral(model)) => return model.requested_address(byte),
+            _ => {}
         }
         if unit.selecting || unit.pointer != 0xff {
             return None;
@@ -671,8 +713,14 @@ impl I2cDevice for Peer {
 
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
+        let address = unit.address;
         match &mut unit.control {
             Some(controls::Control::Rtc(rtc)) => return rtc.write(byte),
+            Some(controls::Control::Peripheral(model)) => {
+                let result = model.write(byte);
+                unit.address = model.address(address);
+                return result;
+            }
             Some(controls::Control::QrCode(qr)) => {
                 let result = qr.write(byte);
                 unit.address = qr.address(0x21);
@@ -799,6 +847,7 @@ impl I2cDevice for Peer {
         let mut unit = self.shared.borrow_mut();
         match &mut unit.control {
             Some(controls::Control::Rtc(rtc)) => return rtc.read(),
+            Some(controls::Control::Peripheral(model)) => return model.read(),
             Some(controls::Control::QrCode(qr)) => {
                 let result = qr.read();
                 return result;
@@ -837,6 +886,12 @@ impl I2cDevice for Peer {
         };
         unit.pointer = unit.pointer.wrapping_add(1);
         value
+    }
+
+    fn stop(&mut self) {
+        if let Some(controls::Control::Peripheral(model)) = &mut self.shared.borrow_mut().control {
+            model.stop();
+        }
     }
 }
 
