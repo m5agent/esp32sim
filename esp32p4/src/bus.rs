@@ -196,6 +196,7 @@ pub struct SocBus {
     /// wafer version the efuses report, kept across a reset
     pub wafer: (u32, u32),
     pub board: esp_soc::Board,
+    pub(crate) board_deadlines: bool,
     pub(crate) board_power: Option<bool>,
     pub(crate) cold_reboot: bool,
     pub cycles: u64,
@@ -227,7 +228,7 @@ impl SocBus {
             flash: vec![0xff; flash_size], psram: Vec::new(),
             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
-            periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_power: None, cold_reboot: false,
+            periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_deadlines: false, board_power: None, cold_reboot: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
         }
     }
@@ -456,6 +457,13 @@ impl SocBus {
     /// The board's I2C devices on I2C1 (bus 0 of `BoardModel::i2c_devices`).
     pub fn attach_board_devices(&mut self) {
         self.board_power = self.board.soc_powered();
+        self.board_deadlines = self.board.name() == "m5stack-corep4x";
+        if self.board_deadlines {
+            // Factory USB_PHY_SEL: IDF v6.1 esp32p4/esp_efuse_table_v3.0.csv,
+            // BLK0 bit 57, exposed by hw_ver3/soc/efuse_reg.h at 0x30 bit 25.
+            let repeat_data0 = self.periph.efuse.read(0x30);
+            self.periph.efuse.write(0x30, repeat_data0 | (1 << 25));
+        }
         // Original Tab5 models the 4.00a HS identity measured on P4 in TinyUSB
         // 0.21.0~2 dwc2_info.py and required by ESP-IDF 858a988d usb_dwc_hal.c.
         if matches!(self.board.name(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto") && self.wafer.0 < 3 {
@@ -899,6 +907,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rev3_dma2d_rx2_status_is_independent_of_routing_and_resets() {
+        // IDF v6.1 hw_ver3 dma2d_reg.h and interrupt_core{0,1}_reg.h.
+        const TX0: u32 = 0x5008_8000;
+        const RX2: u32 = TX0 + 0x700;
+        const MATRIX: u32 = 0x500d_6000;
+        const RX2_STATUS: u32 = 1 << 5;
+        let mut bus = SocBus::new(0x1000, [0; 6], (3, 0));
+        let assert_rx2 = |bus: &mut SocBus| {
+            // Start M2M with a null TX descriptor to assert RX2's descriptor-error IRQ.
+            for (addr, value) in [(RX2, 1), (RX2 + 8, 1 << 3), (RX2 + 0x1c, 1 << 22),
+                                  (TX0 + 0x38, 4), (TX0 + 0x1c, 1 << 21)] {
+                bus.periph.write32(addr, value);
+            }
+            bus.run_dma2d();
+        };
+        let check_status = |bus: &mut SocBus, expected| {
+            for core in [0, 0x800] {
+                assert_eq!(bus.periph.read32(MATRIX + core + 0x220), expected);
+            }
+        };
+        check_status(&mut bus, 0);
+        assert_rx2(&mut bus);
+        check_status(&mut bus, RX2_STATUS);
+        for core in [0, 0x800] {
+            bus.periph.write32(MATRIX + core + 0x214, 19);
+            bus.periph.refresh_lines();
+            check_status(&mut bus, RX2_STATUS);
+            bus.periph.write32(MATRIX + core + 0x214, 0);
+            bus.periph.refresh_lines();
+            check_status(&mut bus, RX2_STATUS);
+        }
+        bus.periph.write32(RX2 + 0x10, 1 << 3);
+        check_status(&mut bus, 0);
+        assert_rx2(&mut bus);
+        check_status(&mut bus, RX2_STATUS);
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        check_status(&mut bus, 0);
+    }
+
+    #[test]
     fn p4_aes_dma_waits_for_both_links_and_writes_ciphertext() {
         const AES: u32 = 0x5009_0000;
         const IN: u32 = 0x5008_a000;
@@ -1178,6 +1226,35 @@ mod tests {
         b.write32(ppa + 0x1c, 2).unwrap();
         b.periph.refresh_lines();
         assert_eq!(b.periph.source_status()[3] & mask, 0);
+    }
+
+    #[test]
+    fn rev3_dma2d_rx2_completion_reaches_the_configured_clic() {
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        let rx = 0x5008_8700;
+        let ppa = 0x5008_7000;
+        let desc = 0x4ff0_1000;
+        let dst = 0x4ff0_2000;
+        let cpu_id = 25;
+        b.write32(0x500d_6214, cpu_id).unwrap();
+        b.write32(0x2080_1000 + 4 * cpu_id, 1 << 8 | 1 << 29).unwrap();
+        for (index, word) in [0xe000_8001, 0x3001_0002, 0x4001, dst, 0].into_iter().enumerate() {
+            b.write32(desc + index as u32 * 4, word).unwrap();
+        }
+        for (off, value) in [(0x08, 2), (0x3c, 2), (0x20, desc), (0x1c, 1 << 22)] {
+            b.write32(rx + off, value).unwrap();
+        }
+        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xf800), (0x34, 13)] {
+            b.write32(ppa + off, value).unwrap();
+        }
+        b.periph.refresh_lines();
+        assert_eq!(b.read32(0x500d_6214).unwrap(), cpu_id);
+        assert_eq!(b.read32(dst + 8).unwrap(), 0xf800_0000);
+        assert_eq!(b.periph.clic.core[0].candidate(), Some((25, 0x3f)));
+        assert_eq!(b.periph.sources_of(0, cpu_id), [crate::periph::src::DMA2D_IN_CH2]);
+        b.write32(rx + 0x10, 2).unwrap();
+        b.periph.refresh_lines();
+        assert_eq!(b.periph.clic.core[0].candidate(), None);
     }
 
     /// A chip reset keeps the USB cable and its VBUS; the host sees the reset core's pull-up go.
