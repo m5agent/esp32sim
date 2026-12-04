@@ -476,6 +476,12 @@ impl I2cDevice for Peer {
         true
     }
 
+    fn requested_address(&self, byte: u8) -> Option<u8> {
+        let unit = self.shared.borrow();
+        (!unit.selecting && unit.pointer == 0xff && unit.servos8 && (0x25..=0x34).contains(&byte))
+            .then_some(byte)
+    }
+
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
         if let Some(bmi) = &unit.bmi {
