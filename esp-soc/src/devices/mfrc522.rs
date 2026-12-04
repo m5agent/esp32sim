@@ -36,18 +36,19 @@ impl ClassicTag {
             *trailer = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x80, 0x69, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         }
         let block0 = &mut blocks[0];
-        let (sak, atqa) = match uid.len() {
+        let atqa = 0x04 | (((uid.len() - 4) / 3) as u8) << 6;
+        let sak = match uid.len() {
             4 => {
                 block0[..4].copy_from_slice(uid);
                 block0[4] = Self::bcc(uid.try_into().unwrap());
-                (5, 6)
+                5
             }
             7 => {
                 block0[..3].copy_from_slice(&uid[..3]);
                 block0[3] = Self::cascade_bcc(&uid[..3]);
                 block0[4..8].copy_from_slice(&uid[3..7]);
                 block0[8] = Self::cascade_bcc(&uid[3..7]);
-                (9, 10)
+                9
             }
             10 => {
                 block0[..3].copy_from_slice(&uid[..3]);
@@ -56,11 +57,11 @@ impl ClassicTag {
                 block0[7] = Self::cascade_bcc(&uid[3..6]);
                 block0[8..12].copy_from_slice(&uid[6..10]);
                 block0[12] = Self::cascade_bcc(&uid[6..10]);
-                (13, 14)
+                13
             }
-            _ => (5, 6),
+            _ => 5,
         };
-        block0[sak..sak + 3].copy_from_slice(&[0x08, 0x04 | (((uid.len() - 4) / 3) as u8) << 6, 0x00]);
+        block0[sak..sak + 3].copy_from_slice(&[0x08, atqa, 0x00]);
         Self { uid: uid.to_vec(), blocks, ready: false, cascade: 0, selected: false, halted: false, sector: None, write: None }
     }
     fn bcc(uid: [u8; 4]) -> u8 { uid.into_iter().reduce(|a, b| a ^ b).unwrap_or(0) }
