@@ -18,6 +18,8 @@ pub trait I2cDevice {
     }
     /// Optional physical (SDA, SCL) attachment. None keeps controller-only addressing.
     fn pins(&self) -> Option<(u8, u8)> { None }
+    /// Synchronize an independently clocked peer at the start of a controller transaction.
+    fn synchronize_time(&mut self, _nanos: u64) {}
     /// Address phase: the master addressed this device for a read (`read`) or a write. Return ACK.
     fn start(&mut self, _read: bool) -> bool { true }
     /// Address requested by the next data byte, if it would change the address.
@@ -93,6 +95,11 @@ impl I2c<$n> {
     /// Append independently gated peers that can share an address on different mux channels.
     pub fn attach_parallel(&mut self, addr: u8, dev: Box<dyn I2cDevice>) {
         self.devices.push((addr, dev));
+    }
+    pub fn synchronize_peers(&mut self, nanos: u64) {
+        for (_, device) in &mut self.devices {
+            device.synchronize_time(nanos);
+        }
     }
     pub fn has_pinned_devices(&self) -> bool { self.devices.iter().any(|(_, d)| d.pins().is_some()) }
     /// Current controller route, supplied by the SoC before starting a command list.

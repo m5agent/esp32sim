@@ -675,6 +675,9 @@ impl Peripherals {
                     eprintln!("[i2c{bus}] transfer without a bidirectional pin route");
                 }
                 self.i2c[bus].set_pins(pins);
+                let nanos = (u128::from(self.clock_cycles()) * 1_000_000_000 / u128::from(CPU_HZ))
+                    .min(u128::from(u64::MAX)) as u64;
+                self.i2c[bus].synchronize_peers(nanos);
             }
         }
         if addr == PERIPH_BASE + 0xc0020 && v & (1 << 11) != 0 { self.ledc = Ledc::new(LedcLayout::S3); }

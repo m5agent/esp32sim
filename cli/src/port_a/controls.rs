@@ -1,5 +1,7 @@
 //! Register fixtures for the Step16 rotary control and TimerPWR.
-use super::{pbhub::PbHub, roller::Roller};
+use esp_periph::i2c::I2cDevice;
+use esp_soc::devices::bm8563::{BM8563_ADDRESS, Bm8563};
+use super::{analog::Analog, ads1115::Ads1115, pbhub::PbHub, qrcode::QrCode, roller::Roller, scales::Scales};
 
 pub(super) enum Control {
     Roller(Roller),
@@ -9,6 +11,12 @@ pub(super) enum Control {
     Encoder8 { selected: u8 },
     ExtEncoder,
     Servos8,
+    Rtc(Box<Bm8563>),
+    Ads1115(Ads1115),
+    ReadOnly,
+    QrCode(QrCode),
+    Analog(Analog),
+    Scales(Scales),
 }
 
 impl Control {
@@ -82,6 +90,28 @@ impl Control {
                 regs[0xfe] = fields.next()?.parse().ok()?;
                 (Self::ExtEncoder, 0x59)
             }
+            "rtc" => {
+                let mut rtc = Bm8563::new(1_000_000_000);
+                if !rtc.set_unix_time(fields.next()?) {
+                    return None;
+                }
+                let running: bool = fields.next()?.parse().ok()?;
+                rtc.start(false);
+                rtc.write(0);
+                rtc.write(if running { 0 } else { 0x20 });
+                (Self::Rtc(Box::new(rtc)), BM8563_ADDRESS)
+            }
+            "qrcode" => {
+                return Some((Self::QrCode(QrCode::parse(fields)?), 0x21, regs));
+            }
+            "hbridge" | "hbridge-v11" | "mq" | "ain4-20ma" | "accel" => {
+                let (model, address, regs) = Analog::parse(name, fields)?;
+                return Some((Self::Analog(model), address, regs));
+            }
+            "weight-i2c" | "scales" | "mini-scales" => {
+                let (model, regs) = Scales::parse(name, fields)?;
+                return Some((Self::Scales(model), 0x26, regs));
+            }
             "8servos" => (Self::Servos8, 0x25),
             "pbhub" | "pbhub-v11" => {
                 let revision = if name == "pbhub" { 1 } else { 2 };
@@ -107,6 +137,7 @@ impl Control {
     pub(super) fn select(&mut self, register: u8) {
         match self {
             Self::Roller(model) => model.select(register),
+            Self::Ads1115(model) => model.select(register),
             Self::PbHub(model) => model.select(register),
             Self::Encoder8 { selected } => *selected = register,
             _ => {}
@@ -116,7 +147,9 @@ impl Control {
     pub(super) fn requested_address(&self, byte: u8) -> bool {
         match self {
             Self::PbHub(model) => model.requested_address(byte).is_some(),
+            Self::Analog(model) => model.requested_address(byte),
             Self::ExtEncoder => (0x58..=0x65).contains(&byte),
+            Self::Rtc(_) | Self::QrCode(_) | Self::Ads1115(_) | Self::ReadOnly => false,
             _ => (0x08..=0x77).contains(&byte),
         }
     }
@@ -126,6 +159,10 @@ impl Control {
         match self {
             Self::Roller(model) => return model.write(regs, register, byte),
             Self::PbHub(model) => return model.write(regs, register, byte),
+            Self::Rtc(_) | Self::QrCode(_) | Self::ReadOnly => return false,
+            Self::Ads1115(model) => return model.write(byte),
+            Self::Analog(model) => return model.write(regs, register, byte),
+            Self::Scales(model) => return model.write(regs, register, byte),
             Self::Encoder8 { .. } => match register {
                 0..=0x1f | 0x70..=0x8a => regs[index] = byte,
                 0x40..=0x47 => {
@@ -176,6 +213,8 @@ impl Control {
     pub(super) fn read(&mut self, regs: &mut [u8; 256], register: u8) -> u8 {
         match self {
             Self::Roller(model) => model.read(regs, register),
+            Self::Ads1115(model) => model.read(),
+            Self::Analog(model) => model.read(regs, register),
             Self::PbHub(model) => model.read(regs, register),
             Self::Encoder8 { selected } => {
                 let index = usize::from(register);
@@ -207,6 +246,21 @@ fn bounded_byte(value: &str, max: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtc_uses_virtual_bus_time_and_preserves_stop_bit() {
+        for (running, second) in [(true, 2), (false, 0)] {
+            let fixture = format!("1704067200,{running}");
+            let (Control::Rtc(mut rtc), address, _) = Control::parse("rtc", fixture.split(',')).unwrap()
+            else { panic!("expected RTC fixture") };
+            assert_eq!(address, 0x51);
+            rtc.advance_to(2_000_000_000);
+            rtc.start(false);
+            rtc.write(2);
+            rtc.start(true);
+            assert_eq!(rtc.read(), second);
+        }
+    }
 
     #[test]
     fn original_servos8_exposes_the_legacy_layout() {
