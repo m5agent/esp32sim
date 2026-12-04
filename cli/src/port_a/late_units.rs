@@ -7,12 +7,13 @@ pub(super) fn motor_defaults(regs: &mut [u8; 256], channels: u8) {
     if channels == 1 {
         regs[0xd2] = 1;
     }
+    let position_pid = if channels == 1 { [1, 1, 17] } else { [3, 1, 15] };
     for channel in 0..usize::from(channels) {
         let base = 0x50 + channel * 16;
-        regs[base + 1..base + 4].copy_from_slice(&[1, 1, 17]);
+        regs[base + 1..base + 4].copy_from_slice(&position_pid);
         regs[base + 8] = 127;
         regs[base + 9..base + 12].copy_from_slice(&[10, 1, 15]);
-        regs[base + 12] = 127;
+        regs[base + 12] = if channels == 1 { 127 } else { 5 };
     }
 }
 
@@ -30,7 +31,8 @@ pub(super) fn write(kind: Kind, regs: &mut [u8; 256], register: u8, byte: u8) ->
                         _ => false,
                     }
                 || matches!(register, 0xc0..=0xc4)
-                || matches!(register, 0xd0 | 0xd1) && byte <= 1
+                || register == 0xd0 && byte <= 1
+                || register == 0xd1 && byte < (1 << channels)
                 || register == 0xd2 && channels == 1 && byte <= 1
                 || register == 0xff && (8..=0x77).contains(&byte);
             if !writable {
@@ -137,6 +139,8 @@ mod tests {
             assert!(!write(kind, &mut regs, 0x20 + count, 1));
             assert!(!write(kind, &mut regs, 0x40, 1));
             assert!(!write(kind, &mut regs, 0xfe, 42));
+            assert!(write(kind, &mut regs, 0xd1, (1 << count) - 1));
+            assert!(!write(kind, &mut regs, 0xd1, 1 << count));
             assert_eq!(kind.requested_address(&regs, 0xff, 0x25), Some(0x25));
         }
     }
