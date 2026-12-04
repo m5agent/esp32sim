@@ -189,6 +189,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn color_channels_saturate_by_integration_time() {
+        // Clear channel is the first fixture field; the default ATIME 0xFF caps
+        // every raw channel at (256-255)*1024.
+        let (_, mut color) = IoRegisters::parse("color", "2500,400,300,200".split(',')).unwrap();
+        assert!(color.write(0x94));
+        assert_eq!([color.read(), color.read()], 1024u16.to_le_bytes());
+        color.start(false);
+        assert!(color.write(0x01));
+        assert!(color.write(0xfe));
+        color.start(false);
+        assert!(color.write(0x94));
+        assert_eq!([color.read(), color.read()], 2048u16.to_le_bytes());
+        color.start(false);
+        assert!(color.write(0x01));
+        assert!(color.write(0x00));
+        color.start(false);
+        assert!(color.write(0x94));
+        assert_eq!([color.read(), color.read()], 2500u16.to_le_bytes());
+    }
+
+    #[test]
     fn color_words_and_direct_io_defaults() {
         let (_, mut color) = IoRegisters::parse("color", "1000,400,300,200".split(',')).unwrap();
         assert!(color.write(0x96));

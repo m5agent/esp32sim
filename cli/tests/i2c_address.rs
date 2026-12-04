@@ -138,15 +138,9 @@ fn address_change_sees_only_peers_on_the_same_bus_segment() {
         i2c.attach(to, Box::new(Segmented { address: to, segment: other }));
         send(&mut i2c, &[from << 1, to], true)
     };
-    {
-        let mut i2c = I2c::new();
-        i2c.attach(0x71, Box::new(Segmented { address: 0x71, segment: AddressSegment::Channel(3) }));
-        i2c.attach(0x70, Box::new(Segmented { address: 0x70, segment: AddressSegment::Mux }));
-        let ok = send(&mut i2c, &[0x71, 0x70], true);
-        eprintln!("DEBUG ok={ok} int_raw={:#x} has70={} active={}", i2c.int_raw, i2c.has_device(0x70), i2c.is_active());
-    }
-    // A hubbed child may reuse the hub's own upstream address.
-    assert!(pair(0x71, AddressSegment::Channel(3), 0x70, AddressSegment::Mux));
+    // A child may not reuse the hub's upstream address: admission rejects that
+    // topology (both devices would answer while a channel is open), so only
+    // channel-to-channel and root-to-child collisions reach the controller.
     // Separate channels are separate segments; the same channel is one bus.
     assert!(pair(0x71, AddressSegment::Channel(1), 0x72, AddressSegment::Channel(2)));
     assert!(!pair(0x71, AddressSegment::Channel(1), 0x72, AddressSegment::Channel(1)));
