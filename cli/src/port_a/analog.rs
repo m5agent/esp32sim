@@ -157,9 +157,9 @@ mod tests {
     }
 
     #[test]
-    fn mq_has_active_low_validity_and_saturating_adc() {
+    fn mq_has_active_high_validity_and_saturating_adc() {
         let (_, addr, regs) = Analog::parse("mq", "900,1100,1150,10000,true,0,0,30,5".split(',')).unwrap();
-        assert_eq!((addr, regs[0x40], regs[0x50]), (0x11, 0, 255));
+        assert_eq!((addr, regs[0x40], regs[0x50]), (0x11, 1, 255));
         assert_eq!(&regs[0x70..0x72], &10_000u16.to_le_bytes());
     }
 
