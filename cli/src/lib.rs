@@ -11,6 +11,7 @@ pub mod cooja;
 /// The P4 and its ESP32-C6 co-processor in lock-step (`esp32p4::coproc`), as the CLI's `--coproc` runs them.
 pub use esp32p4::coproc as cosim;
 mod camera;
+mod port_a;
 
 fn usage(chip: &str) -> ! { help(chip, 2) }
 
@@ -51,6 +52,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --trace-fn PREFIX, --break PC, --watch ADDR, --peek ADDR,N, --profile, --vcd F, --debug AREAS, --no-jit");
     eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
+    eprintln!("  --port-a-unit UNIT,A,B,PRESSED   attach a Joystick2, NCIR2 or 4Relay fixture on Core2 or CoreS3");
     eprintln!("  --grove tmp105       attach the 0x48 test sensor on Atom Echo or Basic v2.7");
     eprintln!("  --sd IMG, --sd-rw IMG an SD card, copy-on-write / write-through;");
     eprintln!("                        --sd-prg-us N, --sd-serial HEX for its programming time and serial");
@@ -171,6 +173,7 @@ pub struct Opts {
     pub cap: Option<String>, pub cap_peer: Option<(u16, u16)>,
     pub board: String, pub wifi: Vec<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub hostfwd: Vec<String>, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
     pub grove_tmp105: bool,
+    pub port_a_unit: Option<String>,
     pub spi2_timing: bool, pub measured_te: bool,
     /// `--imu-motion N`: scripted IMU motion mode for boards with an IMU model (0 at rest, 1 the 30 s handling script)
     pub imu_motion: Option<u32>,
@@ -258,6 +261,11 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
                 if full { i += 1; o.ble_full = true; } else { o.ble = true; }
             },
             "--net" => { o.net = next(); o.net_given = true; }
+            "--port-a-unit" => {
+                if o.port_a_unit.replace(next()).is_some() {
+                    usage_error("--port-a-unit accepts one attachment");
+                }
+            }
             "--grove" => {
                 if next() != "tmp105" { usage_error("--grove expects tmp105"); }
                 o.grove_tmp105 = true;
@@ -335,6 +343,11 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             _ => { eprintln!("unknown arg {}", a); usage(default_chip) }
         }
         i += 1;
+    }
+    if o.port_a_unit.is_some() && !matches!((o.chip.as_str(), o.board.as_str()),
+        ("esp32" | "lx6", "m5stack-core2" | "m5stack-core2-axp192") |
+        ("s3" | "esp32s3", "m5stack-cores3")) {
+        usage_error("--port-a-unit requires Core2 or CoreS3");
     }
     if o.grove_tmp105 && (!matches!(o.chip.as_str(), "esp32" | "lx6") ||
         !matches!(o.board.as_str(), "m5stack-atom-echo" | "m5stack-basic-v27")) {
@@ -621,6 +634,10 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
     }
     m.bus.spi2_timing = o.spi2_timing;
     m.bus.attach_board_devices();
+    if let Some(spec) = &o.port_a_unit {
+        let unit = port_a::Unit::parse(spec).unwrap_or_else(|| usage_error("invalid --port-a-unit fixture"));
+        unit.attach((2, 1), &mut m.bus.periph.i2c);
+    }
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     if !o.wifi.is_empty() {
         let net_log = m.bus.debug.has("net");
@@ -821,6 +838,10 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     let board = if o.board == "atech14" { "none" } else { &o.board };
     m.bus.board = esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, m5stack-atom-lite, m5stack-atom-matrix, m5stack-atom-matrix-v11, m5stack-atomu, m5stack-atom-echo, m5stack-basic-v27, m5stack-fire-v26, m5stack-m5go-v26, m5stack-core2, m5stack-core2-axp192, m5stack-tough, m5stack-stickc, m5stack-stickc-plus, m5stack-stickc-plus-se, m5stack-stickc-plus2, m5stack-m5stick, m5stack-stickt2, m5stack-m5paper, m5stack-timercamera)")));
     m.bus.attach_board_devices();
+    if let Some(spec) = &o.port_a_unit {
+        let unit = port_a::Unit::parse(spec).unwrap_or_else(|| usage_error("invalid --port-a-unit fixture"));
+        unit.attach((32, 33), &mut m.bus.periph.i2c);
+    }
     if o.grove_tmp105 && !m.bus.attach_grove_tmp105() {
         usage_error("--grove tmp105: board does not expose a modeled Grove port");
     }
