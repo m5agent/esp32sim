@@ -20,7 +20,7 @@ mod environment;
 mod heart;
 mod misc;
 
-use esp_periph::i2c::I2cDevice;
+use esp_periph::i2c::{AddressSegment, I2cDevice};
 use esp_soc::devices::bmi270::Bmi270;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
@@ -634,10 +634,11 @@ pub struct Peer {
 }
 
 impl I2cDevice for Peer {
-    fn address_channel_mask(&self) -> u8 {
+    fn address_segment(&self) -> AddressSegment {
         match self.shared.borrow().mux {
-            MuxLink::Child { channel, .. } => 1 << channel,
-            _ => 0xff,
+            MuxLink::Child { channel, .. } => AddressSegment::Channel(channel),
+            MuxLink::Hub { .. } => AddressSegment::Mux,
+            MuxLink::None => AddressSegment::Upstream,
         }
     }
 
