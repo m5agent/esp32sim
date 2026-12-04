@@ -106,6 +106,8 @@ impl I2cDevice for EnvPro {
         let register = usize::from(self.pointer);
         match register {
             0x50..=0x72 | 0x75 => self.regs[register] = byte,
+            // The driver's burst from CTRL_GAS_1 spans this read-only byte.
+            0x73 => {}
             CTRL_MEAS => {
                 self.regs[register] = byte;
                 self.converting_until =
