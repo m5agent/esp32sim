@@ -10,6 +10,8 @@ use emu_core::ClockDomain;
 pub mod m5;
 
 pub trait I2cDevice {
+    /// Channel occupancy for address changes. A root peer overlaps every channel.
+    fn address_channel_mask(&self) -> u8 { 0xff }
     /// Current 7-bit address, sampled after each data write. Defaults to the attached address.
     fn address(&self, configured: u8) -> u8 { configured }
     /// Match the address and start the transfer; override for aliases or general calls.
@@ -348,6 +350,7 @@ impl I2c<$n> {
                             let occupied = self.devices.iter().enumerate().any(|(index, (configured, device))| {
                                 index != k
                                     && (device.pins().is_none() || device.pins() == self.pins)
+                                    && self.devices[k].1.address_channel_mask() & device.address_channel_mask() != 0
                                     && device.address(*configured) == target
                             });
                             if occupied { continue; }
