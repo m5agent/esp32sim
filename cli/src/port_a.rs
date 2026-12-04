@@ -1,5 +1,4 @@
-//! Native Port A I2C peers. The register layouts match the host's QEMU fixtures
-//! (0048 for Joystick2, 0123 for NCIR2 and 0119 for 4Relay).
+//! Native Port A I2C peers for Joystick2 (U024-V2), NCIR2 (U150), and 4Relay (U097).
 use esp_periph::i2c::I2cDevice;
 use std::{cell::RefCell, rc::Rc};
 
