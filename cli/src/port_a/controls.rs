@@ -149,7 +149,7 @@ impl Control {
         match self {
             Self::PbHub(model) => model.requested_address(byte).is_some(),
             Self::Analog(model) => model.requested_address(byte),
-            Self::ExtEncoder => (0x58..=0x65).contains(&byte),
+            Self::ExtEncoder => (0x08..=0x77).contains(&byte),
             Self::Rtc(_) | Self::Peripheral(_) | Self::QrCode(_) | Self::Ads1115(_) | Self::ReadOnly => false,
             _ => (0x08..=0x77).contains(&byte),
         }
@@ -179,7 +179,7 @@ impl Control {
             Self::ExtEncoder => match register {
                 0x30 if byte == 1 => set_ext_count(regs, 0),
                 0x40..=0x43 | 0x50..=0x53 | 0x60..=0x63 | 0x70 => regs[index] = byte,
-                0xff if (0x58..=0x65).contains(&byte) => regs[index] = byte,
+                0xff if (0x08..=0x77).contains(&byte) => regs[index] = byte,
                 _ => return false,
             },
             Self::Servos8 => match register {
