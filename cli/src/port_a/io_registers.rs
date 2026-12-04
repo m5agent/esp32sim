@@ -28,6 +28,7 @@ impl IoRegisters {
         let mut inputs = 0;
         let (kind, address) = match name {
             "color" => {
+                registers[1] = 0xff;
                 registers[0x12] = 0x44;
                 for base in (0x14..=0x1a).step_by(2) {
                     registers[base..base + 2]
@@ -164,6 +165,12 @@ impl I2cDevice for IoRegisters {
             self.pointer.wrapping_add(1)
         };
         match (self.kind, register) {
+            (Kind::Color, 0x14..=0x1b) => {
+                let base = usize::from(register & !1);
+                let raw = u16::from_le_bytes([self.registers[base], self.registers[base + 1]]);
+                let saturation = ((256 - u32::from(self.registers[1])) * 1024).min(65535) as u16;
+                raw.min(saturation).to_le_bytes()[usize::from(register & 1)]
+            }
             (Kind::Color, 0x13) => u8::from(self.registers[0] & 3 == 3 && self.now >= self.ready),
             (Kind::ExtIo, 0) => {
                 ((self.inputs & self.registers[3]) | (self.registers[1] & !self.registers[3]))
