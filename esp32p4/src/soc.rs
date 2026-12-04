@@ -166,7 +166,10 @@ impl esp_soc::SocBus for SocBus {
         let dsi = self.periph.dw_dma.due.map(|due| due.saturating_sub(self.cycles).max(1));
         let timer = if self.periph.sdmmc.timed { self.timed_sd_deadline(c) }
                     else { (c != u32::MAX).then_some(c.max(1) as u64) };
-        timer.into_iter().chain(uart).chain(dsi).min()
+        let deadline = timer.into_iter().chain(uart).chain(dsi).min();
+        if !self.board_deadlines { return deadline; }
+        deadline.into_iter().chain(self.board.next_deadline()
+            .map(|due| due.saturating_sub(self.cycles).max(1))).min()
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
