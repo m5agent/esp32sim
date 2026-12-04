@@ -60,11 +60,76 @@ enum MuxLink {
     Child { control: Rc<Cell<u8>>, channel: u8 },
 }
 
+struct Ina226 {
+    voltage: f64,
+    current: f64,
+    shunt: f64,
+    config: u16,
+    calibration: u16,
+    mask: u16,
+    alert: u16,
+    offset: u8,
+    high: u8,
+}
+
+impl Ina226 {
+    fn read(&mut self, register: u8) -> u8 {
+        let lsb = 0.00512 / (f64::from(self.calibration) * self.shunt);
+        let signed = |value: f64| value.round() as i16 as u16;
+        let word = match register {
+            0 => self.config,
+            1 => signed(self.current * self.shunt / 2.5e-6),
+            2 => (self.voltage / 0.00125).round().clamp(0.0, 32767.0) as u16,
+            3 => signed(self.voltage * self.current / (25.0 * lsb)),
+            4 => signed(self.current / lsb),
+            5 => self.calibration,
+            6 => self.mask,
+            7 => self.alert,
+            0xfe => 0x5449,
+            0xff => 0x2260,
+            _ => 0,
+        };
+        let val = word.to_be_bytes().get(usize::from(self.offset)).copied().unwrap_or(0);
+        self.offset = self.offset.saturating_add(1);
+        val
+    }
+
+    fn write(&mut self, register: u8, byte: u8) -> bool {
+        if !matches!(register, 0 | 5..=7) {
+            return false;
+        }
+        match self.offset {
+            0 => self.high = byte,
+            1 => {
+                let word = u16::from_be_bytes([self.high, byte]);
+                match register {
+                    0 if word & 0x8000 != 0 => {
+                        self.config = 0x4127;
+                        self.calibration = 0;
+                        self.mask = 0;
+                        self.alert = 0;
+                    }
+                    0 => self.config = word,
+                    5 => self.calibration = word,
+                    6 => self.mask = word,
+                    7 => self.alert = word,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        self.offset += 1;
+        true
+    }
+}
+
 pub struct Unit {
     address: u8,
     mux: MuxLink,
     bmi: Option<Rc<RefCell<Bmi270>>>,
     spl06: Option<f64>,
+    ina226: Option<Ina226>,
+    servos8: bool,
     byte_unit: bool,
     thermal_median: Option<f64>,
     thermal_offset: u16,
@@ -79,6 +144,21 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if matches!(kind, "ina226-1a" | "ina226-10a") {
+            let voltage = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
+            let current = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
+            if fields.next().is_some() {
+                return None;
+            }
+            let (shunt, calibration) = if kind == "ina226-1a" { (0.08, 0x0800) } else { (0.005, 0x0c80) };
+            let ina226 = Ina226 { voltage, current, shunt, config: 0x4127, calibration, mask: 0, alert: 0, offset: 0, high: 0 };
+            return Some(Self { address: 0x41, mux: MuxLink::None, bmi: None, spl06: None, ina226: Some(ina226),
+                       servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                       dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        }
+        if kind == "8servos2-i2c" {
+            return Self::parse_servos8(fields);
+        }
         if kind == "pahub" {
             let address = fields.next()?.parse::<u8>().ok().filter(|addr| (0x70..=0x77).contains(addr))?;
             let mask = fields.next()?.parse::<u8>().ok()?;
@@ -86,7 +166,7 @@ impl Unit {
                 return None;
             }
             return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
-                               bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                               bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
                                dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "bmm350" {
@@ -125,7 +205,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -158,7 +238,34 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    fn parse_servos8(mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let rotary = fields.next()?.parse::<u8>().ok().filter(|value| *value <= 15)?;
+        let mut registers = [0; 256];
+        registers[0xd0] = 50;
+        for channel in 0..12u8 { registers[0xe0 + usize::from(channel)] = 0x10 + channel; }
+        for (base, len) in [(0x00, 8), (0x50, 8), (0x40, 16), (0x80, 64), (0x70, 8), (0xd0, 4), (0xe0, 12), (0x20, 8)] {
+            let hex = fields.next()?;
+            if !hex.is_empty() {
+                if hex.len() != len * 2 || !hex.is_ascii() { return None; }
+                for index in 0..len {
+                    registers[base + index] = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+                }
+            }
+        }
+        for base in [0xf0, 0xf2, 0xf4, 0xf6] {
+            let value = fields.next()?.parse::<u16>().ok()?;
+            registers[base..base + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        registers[0xfe] = fields.next()?.parse::<u8>().ok()?;
+        if fields.next().is_some() { return None; }
+        let address = 0x25 + rotary;
+        registers[0xff] = address;
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: true,
+                    byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                    dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     fn parse_dof(kind: &str, spec: &str) -> Option<Vec<Self>> {
@@ -177,7 +284,7 @@ impl Unit {
         let bmi = Rc::new(RefCell::new(bmi));
         let mut peers = Vec::with_capacity(4);
         for address in [0x68, 0x69] {
-            peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None,
+            peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None, ina226: None, servos8: false,
                 byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
                 dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
@@ -205,7 +312,7 @@ impl Unit {
         registers[0x14] = (pressure >> 4) as u8;
         registers[0x15] = (pressure << 4) as u8;
         Self {
-            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0),
+            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0), ina226: None, servos8: false,
             byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
             dummy_remaining: 0, registers, pointer: 0, selecting: false,
         }
@@ -231,7 +338,7 @@ impl Unit {
             let base = 0x31 + channel * 3;
             registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
         }
-        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
                     dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -258,7 +365,7 @@ impl Unit {
             let raw = (value * 128.0).round() as i16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
 
@@ -343,6 +450,9 @@ impl I2cDevice for Peer {
                 return false;
             }
         }
+        if let Some(ina) = &mut unit.ina226 {
+            ina.offset = 0;
+        }
         if let Some(bmi) = &unit.bmi {
             return bmi.borrow_mut().start(read);
         }
@@ -372,6 +482,19 @@ impl I2cDevice for Peer {
             return true;
         }
         let register = unit.pointer;
+        if let Some(ina) = &mut unit.ina226 {
+            return ina.write(register, byte);
+        }
+        if unit.servos8 {
+            if register < 0xd4 {
+                unit.registers[register as usize] = byte;
+            } else if register == 0xff && (0x25..=0x34).contains(&byte) {
+                unit.address = byte;
+                unit.registers[0xff] = byte;
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
         if unit.spl06.is_some() {
             match register {
                 0x06 | 0x07 | 0x09 => unit.registers[register as usize] = byte,
@@ -421,6 +544,10 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        let pointer = unit.pointer;
+        if let Some(ina) = &mut unit.ina226 {
+            return ina.read(pointer);
+        }
         if let Some(bmi) = &unit.bmi {
             return bmi.borrow_mut().read();
         }
