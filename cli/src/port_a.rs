@@ -966,12 +966,12 @@ mod tests {
     use super::parse_bus;
 
     #[test]
-    fn pahub_child_may_share_the_hub_upstream_address() {
+    fn pahub_child_cannot_reuse_the_hub_upstream_address() {
         let bus = [
             "2,1,pahub,112,0".to_string(),
             "2,1,channel=3,env-iii,27.25,63.4,99700".to_string(),
         ];
-        assert!(super::parse_bus(&bus, 48).is_ok());
+        assert!(super::parse_bus(&bus, 48).is_err());
         let root = [
             "2,1,pahub,112,0".to_string(),
             "2,1,env-iii,27.25,63.4,99700".to_string(),
