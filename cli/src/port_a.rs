@@ -1,5 +1,6 @@
 //! Native I2C Unit peers and Port A channel routing.
 use esp_periph::i2c::I2cDevice;
+use esp_soc::devices::bmi270::Bmi270;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
@@ -24,23 +25,29 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>,
             (None, fixture)
         };
         let pins = (sda, scl);
-        let mut unit = Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?;
-        let mask = channel.map_or(0xff, |channel| 1 << channel);
-        let entry = occupied.entry((pins, unit.address)).or_default();
-        if *entry & mask != 0 {
-            return Err("duplicate --i2c-unit address on the same bus");
-        }
-        *entry |= mask;
-        if let MuxLink::Hub { control } = &unit.mux {
-            if channel.is_some() || muxes.insert(pins, control.clone()).is_some() {
-                return Err("only one root PaHub can be attached per bus");
+        let peers = if let Some((kind @ ("dof6" | "dof9" | "dof10"), fields)) = fixture.split_once(',') {
+            Unit::parse_dof(kind, fields).ok_or("invalid DoF fixture")?
+        } else {
+            vec![Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?]
+        };
+        for mut unit in peers {
+            let mask = channel.map_or(0xff, |channel| 1 << channel);
+            let entry = occupied.entry((pins, unit.address)).or_default();
+            if *entry & mask != 0 {
+                return Err("duplicate --i2c-unit address on the same bus");
             }
+            *entry |= mask;
+            if let MuxLink::Hub { control } = &unit.mux {
+                if channel.is_some() || muxes.insert(pins, control.clone()).is_some() {
+                    return Err("only one root PaHub can be attached per bus");
+                }
+            }
+            if let Some(channel) = channel {
+                let control = muxes.get(&pins).ok_or("attach PaHub before its children")?;
+                unit.mux = MuxLink::Child { control: control.clone(), channel };
+            }
+            units.push((pins, unit));
         }
-        if let Some(channel) = channel {
-            let control = muxes.get(&pins).ok_or("attach PaHub before its children")?;
-            unit.mux = MuxLink::Child { control: control.clone(), channel };
-        }
-        units.push((pins, unit));
     }
     Ok(units)
 }
@@ -54,6 +61,8 @@ enum MuxLink {
 pub struct Unit {
     address: u8,
     mux: MuxLink,
+    bmi: Option<Rc<RefCell<Bmi270>>>,
+    spl06: Option<f64>,
     byte_unit: bool,
     thermal_median: Option<f64>,
     thermal_offset: u16,
@@ -75,7 +84,7 @@ impl Unit {
                 return None;
             }
             return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
-                               byte_unit: false, thermal_median: None, thermal_offset: 0,
+                               bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                                dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "bmm350" {
@@ -114,7 +123,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -147,7 +156,57 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    fn parse_dof(kind: &str, spec: &str) -> Option<Vec<Self>> {
+        let mut fields = spec.split(',');
+        let mut number = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
+        let accel = [number()?, number()?, number()?];
+        let gyro = [number()?, number()?, number()?];
+        let temperature = number()?;
+        let pressure = number()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let mut bmi = Bmi270::new(Default::default(), 1_000_000_000);
+        bmi.set_sample(accel, gyro, None);
+        bmi.set_temperature(temperature);
+        let bmi = Rc::new(RefCell::new(bmi));
+        let mut peers = Vec::with_capacity(4);
+        for address in [0x68, 0x69] {
+            peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi.clone()), spl06: None,
+                byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
+        }
+        if kind != "dof6" {
+            peers.push(Self::parse_bmm350("0,0,0,25".split(','))?);
+        }
+        if kind == "dof10" {
+            peers.push(Self::make_spl06(pressure, temperature));
+        }
+        Some(peers)
+    }
+
+    // The v2.5.5 driver expects SPL06 coefficient packing at 0x76. A constant
+    // pressure coefficient and a unit temperature slope provide stable fixture samples.
+    fn make_spl06(pressure: f64, temperature: f64) -> Self {
+        let mut registers = [0; 256];
+        registers[0x0d] = 0x10;
+        registers[0x08] = 0xc0;
+        let temp = (temperature * 2.0).round() as i32;
+        registers[0x10] = (temp >> 4) as u8;
+        registers[0x11] = (temp << 4) as u8;
+        registers[0x12] = 1;
+        let pressure = pressure.round() as i32;
+        registers[0x13] = (pressure >> 12) as u8;
+        registers[0x14] = (pressure >> 4) as u8;
+        registers[0x15] = (pressure << 4) as u8;
+        Self {
+            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0),
+            byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+            dummy_remaining: 0, registers, pointer: 0, selecting: false,
+        }
     }
 
     // U231 BMM350 follows the Bosch I2C two-dummy-byte convention.
@@ -170,7 +229,7 @@ impl Unit {
             let base = 0x31 + channel * 3;
             registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
         }
-        Some(Self { address: 0x14, mux: MuxLink::None, byte_unit: false, thermal_median: None, thermal_offset: 0,
+        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                     dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -197,7 +256,7 @@ impl Unit {
             let raw = (value * 128.0).round() as i16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
-        Some(Self { address, mux: MuxLink::None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
 
@@ -282,6 +341,14 @@ impl I2cDevice for Peer {
                 return false;
             }
         }
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().start(read);
+        }
+        if let Some(offset) = unit.spl06 {
+            const SCALE: [f64; 8] = [524288.0, 1572864.0, 3670016.0, 7864320.0, 253952.0, 516096.0, 1040384.0, 2088960.0];
+            let raw = (offset * SCALE[usize::from(unit.registers[7] & 7)]).round() as i32;
+            unit.registers[3..6].copy_from_slice(&raw.to_be_bytes()[1..]);
+        }
         unit.selecting = !read;
         unit.thermal_offset = 0;
         unit.dummy_remaining = unit.dummy_bytes;
@@ -290,6 +357,9 @@ impl I2cDevice for Peer {
 
     fn write(&mut self, byte: u8) -> bool {
         let mut unit = self.shared.borrow_mut();
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().write(byte);
+        }
         if let MuxLink::Hub { control } = &unit.mux {
             control.set(byte & 0x3f);
             return true;
@@ -300,6 +370,16 @@ impl I2cDevice for Peer {
             return true;
         }
         let register = unit.pointer;
+        if unit.spl06.is_some() {
+            match register {
+                0x06 | 0x07 | 0x09 => unit.registers[register as usize] = byte,
+                0x08 => unit.registers[0x08] = 0xf0 | (byte & 7),
+                0x0c if byte == 0x89 => unit.registers[0x06..0x0a].copy_from_slice(&[0, 0, 0xc0, 0]),
+                _ => {}
+            }
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
         if unit.dummy_bytes != 0 {
             if matches!(register, 0x04..=0x06 | 0x50 | 0x7e) {
                 unit.registers[register as usize] = byte;
@@ -339,6 +419,9 @@ impl I2cDevice for Peer {
 
     fn read(&mut self) -> u8 {
         let mut unit = self.shared.borrow_mut();
+        if let Some(bmi) = &unit.bmi {
+            return bmi.borrow_mut().read();
+        }
         if let MuxLink::Hub { control } = &unit.mux {
             return control.get();
         }

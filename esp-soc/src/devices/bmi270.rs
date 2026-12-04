@@ -91,6 +91,7 @@ pub struct Bmi270 {
     aux: Option<Box<AuxBmm150>>,
     sampled_motion: Option<AnyMotion>,
     sample: Option<([f64; 3], [f64; 3])>,
+    temperature_raw: i16,
     /// Rate of `motion.cycle` (ticks per second of guest time).
     clock_hz: u64,
     pub resets: u32,
@@ -103,7 +104,7 @@ pub struct Bmi270 {
 impl Bmi270 {
     pub fn new(motion: Arc<ImuMotion>, clock_hz: u64) -> Self {
         let mut d = Bmi270 { regs: [0; 256], pages: [[0; 16]; 8], config: vec![0; BMI270_CONFIG_SIZE], config_bytes: 0,
-                             ptr: 0, first: true, motion, aux: None, sampled_motion: None, sample: None, clock_hz, resets: 0, any_motion: false, motion_at: None, pulse_end: None };
+                             ptr: 0, first: true, motion, aux: None, sampled_motion: None, sample: None, temperature_raw: 2 * 512, clock_hz, resets: 0, any_motion: false, motion_at: None, pulse_end: None };
         d.reset();
         d
     }
@@ -161,6 +162,10 @@ impl Bmi270 {
         if let Some(field) = mag { self.set_mag_field(field); }
     }
     /// Override the field at the magnetometer on the auxiliary bus.
+    pub fn set_temperature(&mut self, celsius: f64) {
+        self.temperature_raw = ((celsius - 23.0) * 512.0).round().clamp(-32_767.0, 32_767.0) as i16;
+    }
+
     pub fn set_mag_field(&mut self, field: [f64; 3]) {
         if let Some(aux) = &mut self.aux { aux.mag.field = field; }
     }
@@ -290,7 +295,7 @@ impl Bmi270 {
         let ticks = (self.seconds() * 25600.0) as u32;  // 39.0625 us per LSB
         self.regs[SENSORTIME..SENSORTIME + 3].copy_from_slice(&ticks.to_le_bytes()[..3]);
         // 0x0000 is 23 C, 1/512 K per LSB; 0x8000 means invalid (temperature sensor off).
-        let temp: i16 = if pwr & 0x0e != 0 { 2 * 512 } else { i16::MIN };
+        let temp: i16 = if pwr & 0x0e != 0 { self.temperature_raw } else { i16::MIN };
         self.regs[TEMPERATURE..TEMPERATURE + 2].copy_from_slice(&temp.to_le_bytes());
     }
     fn aux_read(regs: &mut [u8; 256], mag: &mut Bmm150, addressed: bool, burst: u8) {
