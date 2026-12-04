@@ -2,17 +2,13 @@
 use esp_periph::i2c::I2cDevice;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
-<<<<<<< HEAD
-pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
-    let mut occupied: HashMap<_, u8> = HashMap::new();
-    let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
-=======
 type WiredUnit = ((u8, u8), Unit);
 
 pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
-    let mut occupied = std::collections::HashSet::new();
->>>>>>> t3/native-unit-thermal2
+    let mut occupied: HashMap<_, u8> = HashMap::new();
+    let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
     let mut units = Vec::with_capacity(specs.len());
+    let mut channels = Vec::with_capacity(specs.len());
     for spec in specs {
         let mut fields = spec.splitn(3, ',');
         let mut pin = || fields.next()?.parse::<u8>().ok().filter(|pin| *pin <= max_pin);
@@ -31,7 +27,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
             (None, fixture)
         };
         let pins = (sda, scl);
-        let mut unit = Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?;
+        let unit = Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?;
         let mask = channel.map_or(0xff, |channel| 1 << channel);
         let entry = occupied.entry((pins, unit.address)).or_default();
         if *entry & mask != 0 {
@@ -43,11 +39,14 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
                 return Err("only one root PaHub can be attached per bus");
             }
         }
+        units.push((pins, unit));
+        channels.push(channel);
+    }
+    for ((pins, unit), channel) in units.iter_mut().zip(channels) {
         if let Some(channel) = channel {
-            let control = muxes.get(&pins).ok_or("attach PaHub before its children")?;
+            let control = muxes.get(pins).ok_or("PaHub children require a root PaHub")?;
             unit.mux = MuxLink::Child { control: control.clone(), channel };
         }
-        units.push((pins, unit));
     }
     Ok(units)
 }
@@ -376,7 +375,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn accepts_equal_addresses_on_separate_pahub_channels() {
         let specs = [
             "2,1,pahub,112,0".into(),
@@ -384,11 +382,15 @@ mod tests {
             "2,1,channel=1,joystick2,300,400,false".into(),
         ];
         assert!(parse_bus(&specs, 48).is_ok());
+        let reordered = [specs[1].clone(), specs[2].clone(), specs[0].clone()];
+        assert!(parse_bus(&reordered, 48).is_ok());
         assert!(parse_bus(&specs[1..], 48).is_err());
         let mut conflict = specs.to_vec();
         conflict.push(specs[1].clone());
         assert!(parse_bus(&conflict, 48).is_err());
-=======
+    }
+
+    #[test]
     fn controller_reads_each_peer_on_the_shared_bus() {
         use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
 
@@ -420,7 +422,6 @@ mod tests {
             assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), INT_TRANS_COMPLETE);
             assert_eq!(bus.read(0x1c), expected);
         }
->>>>>>> t3/native-unit-thermal2
     }
 
     #[test]
