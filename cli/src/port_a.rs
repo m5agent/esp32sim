@@ -977,16 +977,17 @@ mod tests {
             "2,1,env-iii,27.25,63.4,99700".to_string(),
         ];
         assert!(super::parse_bus(&root, 48).is_err());
+        // Equal child addresses are isolated across channels, not on one.
         let two_channels = [
             "2,1,pahub,112,0".to_string(),
-            "2,1,channel=0,env-iii,27.0,60.0,99700".to_string(),
-            "2,1,channel=1,env-iii,28.0,61.0,99700".to_string(),
+            "2,1,channel=0,joystick2,128,128,false".to_string(),
+            "2,1,channel=1,joystick2,64,64,false".to_string(),
         ];
         assert!(super::parse_bus(&two_channels, 48).is_ok());
         let same_channel = [
             "2,1,pahub,112,0".to_string(),
-            "2,1,channel=2,env-iii,27.0,60.0,99700".to_string(),
-            "2,1,channel=2,env-iii,28.0,61.0,99700".to_string(),
+            "2,1,channel=2,joystick2,128,128,false".to_string(),
+            "2,1,channel=2,joystick2,64,64,false".to_string(),
         ];
         assert!(super::parse_bus(&same_channel, 48).is_err());
     }
