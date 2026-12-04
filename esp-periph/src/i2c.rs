@@ -9,9 +9,32 @@ use emu_core::ClockDomain;
 
 pub mod m5;
 
+/// Bus segment seen during an address change. Root peers share the upstream
+/// segment with the mux controller; a mux child is isolated behind its channel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddressSegment {
+    Upstream,
+    Mux,
+    Channel(u8),
+}
+
+impl AddressSegment {
+    /// Only peers on the same segment can answer the same address. Root peers
+    /// stay on the bus while any channel is open, so they also collide with a
+    /// child. The mux's own upstream address is not visible behind a channel,
+    /// so it never blocks a child address change.
+    pub fn shares_bus(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Channel(a), Self::Channel(b)) => a == b,
+            (Self::Mux, Self::Channel(_)) | (Self::Channel(_), Self::Mux) => false,
+            _ => true,
+        }
+    }
+}
+
 pub trait I2cDevice {
-    /// Channel occupancy for address changes. A root peer overlaps every channel.
-    fn address_channel_mask(&self) -> u8 { 0xff }
+    /// Segment this peer answers on; used only for address-change conflicts.
+    fn address_segment(&self) -> AddressSegment { AddressSegment::Upstream }
     /// Current 7-bit address, sampled after each data write. Defaults to the attached address.
     fn address(&self, configured: u8) -> u8 { configured }
     /// Match the address and start the transfer; override for aliases or general calls.
@@ -347,10 +370,11 @@ impl I2c<$n> {
                     let mut ack = false;
                     for &k in &self.cur {
                         if let Some(target) = self.devices[k].1.requested_address(b) {
+                            let segment = self.devices[k].1.address_segment();
                             let occupied = self.devices.iter().enumerate().any(|(index, (configured, device))| {
                                 index != k
                                     && (device.pins().is_none() || device.pins() == self.pins)
-                                    && self.devices[k].1.address_channel_mask() & device.address_channel_mask() != 0
+                                    && segment.shares_bus(device.address_segment())
                                     && device.address(*configured) == target
                             });
                             if occupied { continue; }
@@ -430,6 +454,18 @@ impl I2cDevice for Reg8Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_changes_only_collide_on_the_same_segment() {
+        use AddressSegment::{Channel, Mux, Upstream};
+        assert!(Upstream.shares_bus(Upstream));
+        assert!(Upstream.shares_bus(Channel(1)), "root peers stay on the bus while a channel is open");
+        assert!(Channel(1).shares_bus(Channel(1)));
+        assert!(!Channel(1).shares_bus(Channel(2)));
+        assert!(!Mux.shares_bus(Channel(3)), "the hub upstream address is not visible behind a channel");
+        assert!(!Channel(3).shares_bus(Mux));
+        assert!(Mux.shares_bus(Upstream));
+    }
+
     #[test]
     fn modern_bus_clear_self_clears_after_the_programmed_pulses() {
         let mut i2c = I2c::new();
