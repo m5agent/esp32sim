@@ -74,3 +74,27 @@ fn crc(bytes: &[u8]) -> u16 {
     }
     crc
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Id;
+
+    #[test]
+    fn config_read_checks_crc_and_decodes_little_endian_word_address() {
+        let mut id = Id::default();
+        for (crc, expected) in [
+            ([0x18, 0xad], &[7, 0x14, 0x15, 0x16, 0x17, 0x59, 0xf7][..]),
+            ([0xad, 0x18], &[4, 0xff, 0x01, 0x42][..]),
+        ] {
+            id.start(false);
+            for byte in [3, 7, 2, 0, 2, 0, crc[0], crc[1]] {
+                assert!(id.write(byte));
+            }
+            id.start(true);
+            for &byte in expected {
+                assert_eq!(id.read(), byte);
+            }
+            assert_eq!(id.read(), 0xff);
+        }
+    }
+}
