@@ -146,6 +146,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sensitivity_register_holds_the_written_byte() {
+        let mut sensor = Tmos::parse("32.4,22.25,true,false,true,2,1".split(',')).unwrap();
+        assert!(sensor.write(0x1d));
+        assert!(sensor.write(0x0a));
+        sensor.start(false);
+        assert!(sensor.write(0x1d));
+        assert_eq!(sensor.read(), 0x0a);
+    }
+
+    #[test]
     fn status_bit_order_and_signed_temperature() {
         let mut sensor = Tmos::parse("32.4,-5.3,true,false,false,0,1".split(',')).unwrap();
         assert!(sensor.write(0x25));
