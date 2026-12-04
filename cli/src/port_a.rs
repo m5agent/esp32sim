@@ -3,7 +3,9 @@ use esp_periph::i2c::I2cDevice;
 use esp_soc::devices::bmi270::Bmi270;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
-pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>, &'static str> {
+type WiredUnit = ((u8, u8), Unit);
+
+pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
     let mut occupied: HashMap<_, u8> = HashMap::new();
     let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
     let mut units = Vec::with_capacity(specs.len());
