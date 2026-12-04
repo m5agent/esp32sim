@@ -14,6 +14,7 @@ use esp_soc::{Board, BoardModel, NoBoard};
 
 pub fn make_board(name: &str) -> Option<Board> {
     match name {
+        "m5stack-corep4x" => Some(Box::new(crate::corep4x::CoreP4x::new())),
         "m5stack-tab5" => Some(Box::new(crate::tab5::Tab5::new(crate::tab5::Panel::Ili9881c))),
         "m5stack-tab5-dsi-only" => Some(Box::new(crate::tab5::Tab5::with_touch(crate::tab5::Panel::Ili9881c, false))),
         "m5stack-tab5-auto" => Some(Box::new(crate::tab5::Tab5::auto())),

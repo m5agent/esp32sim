@@ -1,0 +1,182 @@
+[
+  {
+    "build": "base",
+    "cpu_seconds": 12.17,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "candidate",
+    "cpu_seconds": 11.22,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-left",
+    "cpu_seconds": 11.24,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-right",
+    "cpu_seconds": 11.46,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-right",
+    "cpu_seconds": 10.87,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-left",
+    "cpu_seconds": 10.75,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "candidate",
+    "cpu_seconds": 10.39,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "base",
+    "cpu_seconds": 10.63,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "base",
+    "cpu_seconds": 10.54,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "candidate",
+    "cpu_seconds": 12.02,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-left",
+    "cpu_seconds": 12.41,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-right",
+    "cpu_seconds": 12.37,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-right",
+    "cpu_seconds": 8.88,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-left",
+    "cpu_seconds": 10.05,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "candidate",
+    "cpu_seconds": 9.95,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "base",
+    "cpu_seconds": 9.08,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "base",
+    "cpu_seconds": 11.28,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "candidate",
+    "cpu_seconds": 12.51,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-left",
+    "cpu_seconds": 9.26,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  },
+  {
+    "build": "a/a-right",
+    "cpu_seconds": 8.92,
+    "insns": [
+      "core0 1115772031 + ",
+      "core1 946151715"
+    ],
+    "console_sha256": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8"
+  }
+]

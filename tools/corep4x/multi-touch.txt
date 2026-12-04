@@ -1,0 +1,5 @@
+2.0 contact 0 160 220 down
+2.1 contact 1 310 260 down
+2.3 contact 0 190 250 down
+2.5 contact 0 190 250 up
+2.6 contact 1 310 260 up
