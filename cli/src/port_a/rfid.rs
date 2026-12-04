@@ -64,4 +64,16 @@ mod tests {
         assert!(parse("true,04010200,aa".split(',')).is_none());
         assert!(parse("false,04010203,00000000000000000000000000000000".split(',')).is_some());
     }
+
+    #[test]
+    fn rfid2_accepts_cascade_uid_widths_and_complete_images() {
+        for uid in ["04010203", "04010203040506", "04010203040506070809"] {
+            let fixture = format!("true,{uid},");
+            assert!(parse_v2(fixture.split(',')).is_some());
+        }
+        assert!(parse_v2("true,0401020304,".split(',')).is_none());
+        assert!(parse_v2("true,04010203,00".split(',')).is_none());
+        let fixture = format!("true,04010203,{}", "00".repeat(1024));
+        assert!(parse_v2(fixture.split(',')).is_some());
+    }
 }
