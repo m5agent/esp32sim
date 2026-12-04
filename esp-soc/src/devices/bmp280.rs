@@ -107,6 +107,28 @@ impl Bmp280 {
         if self.regs[REG_CTRL_MEAS as usize] & 0x03 == 0x03 { self.publish(); }
     }
 
+    /// Stage the closest temperature ADC sample under the factory trim.
+    pub fn set_temperature_c(&mut self, celsius: f64) -> bool {
+        if !(-40.0..=85.0).contains(&celsius) {
+            return false;
+        }
+        let mut fixture = Self::new();
+        fixture.regs[usize::from(REG_CTRL_MEAS)] = 0x27;
+        let mut low = 0;
+        let mut high = 0x0f_ffff;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            fixture.set_raw(middle, self.raw_p);
+            if f64::from(fixture.compensate().0) / 100.0 < celsius {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.set_raw(low, self.raw_p);
+        true
+    }
+
     /// Choose a pressure ADC sample for the staged temperature and factory trim.
     pub fn set_pressure_pa(&mut self, pascals: f64) -> bool {
         if !(30_000.0..=110_000.0).contains(&pascals) {

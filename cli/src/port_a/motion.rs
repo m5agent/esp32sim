@@ -1,5 +1,10 @@
 use esp_periph::i2c::I2cDevice;
-use esp_soc::devices::{bmi270::Bmi270, bmm150::Bmm150, bmp280::Bmp280, mpu6886::Mpu6886};
+use esp_soc::devices::{
+    bmi270::Bmi270,
+    bmm150::{Bmm150, Bmm150Trim},
+    bmp280::Bmp280,
+    mpu6886::Mpu6886,
+};
 
 pub(super) fn imu(mut fields: std::str::Split<'_, char>) -> Option<Mpu6886> {
     let mut sample = [0.0; 6];
@@ -39,12 +44,21 @@ pub(super) fn imu_pro(mut fields: std::str::Split<'_, char>) -> Option<[Peripher
     if fields.next().is_some() {
         return None;
     }
-    let mut mag = Bmm150::new(Default::default());
+    // These factory trim values are in the range where both signed and unsigned
+    // decoding agree. UIFlow2 v2.5.5 treats the trim bytes as unsigned.
+    let trim = Bmm150Trim {
+        x2: 3,
+        y2: 3,
+        xy2: 3,
+        ..Default::default()
+    };
+    let mut mag = Bmm150::new(trim);
     mag.field = axes[2];
     let mut imu = Bmi270::new(Default::default(), 1_000_000_000).with_aux_bmm150(mag);
     imu.set_sample(axes[0], axes[1], None);
     imu.set_temperature(temperature);
     let mut pressure_sensor = Bmp280::new();
+    assert!(pressure_sensor.set_temperature_c(temperature));
     assert!(pressure_sensor.set_pressure_pa(pressure));
     Some([(0x68, Box::new(imu)), (0x76, Box::new(pressure_sensor))])
 }
