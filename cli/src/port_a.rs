@@ -245,6 +245,7 @@ impl Unit {
         let rotary = fields.next()?.parse::<u8>().ok().filter(|value| *value <= 15)?;
         let mut registers = [0; 256];
         registers[0xd0] = 50;
+        registers[0xd2] = 50;
         for channel in 0..12u8 { registers[0xe0 + usize::from(channel)] = 0x10 + channel; }
         for (base, len) in [(0x00, 8), (0x50, 8), (0x40, 16), (0x80, 64), (0x70, 8), (0xd0, 4), (0xe0, 12), (0x20, 8)] {
             let hex = fields.next()?;
