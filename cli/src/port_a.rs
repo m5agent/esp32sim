@@ -666,6 +666,13 @@ pub struct Peer {
 }
 
 impl I2cDevice for Peer {
+    fn address_channel_mask(&self) -> u8 {
+        match self.shared.borrow().mux {
+            MuxLink::Child { channel, .. } => 1 << channel,
+            _ => 0xff,
+        }
+    }
+
     fn address(&self, _configured: u8) -> u8 { self.shared.borrow().address }
 
     fn synchronize_time(&mut self, nanos: u64) {
