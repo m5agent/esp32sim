@@ -128,6 +128,15 @@ impl Mfrc522 {
         self.tag = uid.map(ClassicTag::new);
         self.regs[STATUS2] &= !8;
     }
+    /// Seed a data block on the attached test card.
+    pub fn set_card_block(&mut self, block: u8, data: [u8; 16]) -> bool {
+        if let Some(slot) = self.tag.as_mut().and_then(|tag| tag.blocks.get_mut(usize::from(block))) {
+            *slot = data;
+            true
+        } else {
+            false
+        }
+    }
     fn reset(&mut self) {
         self.regs = [0; 64];
         self.regs[0x37] = 0x92;

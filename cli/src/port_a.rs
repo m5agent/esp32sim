@@ -11,12 +11,16 @@ mod analog;
 mod scales;
 mod motion;
 mod thermal;
+mod tvoc;
+mod rfid;
+mod small_i2c;
 mod cardkb;
 mod env_pro;
+mod environment;
 mod heart;
 mod misc;
 
-use esp_periph::i2c::I2cDevice;
+use esp_periph::i2c::{AddressSegment, I2cDevice};
 use esp_soc::devices::bmi270::Bmi270;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
@@ -47,6 +51,9 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
         let pins = (sda, scl);
         let peers = if let Some((kind @ ("ameter" | "vmeter"), fields)) = fixture.split_once(',') {
             Unit::parse_meter(kind, fields).ok_or("invalid ADS1115 meter fixture")?
+        } else if let Some((kind @ ("env" | "env-ii" | "env-iii" | "env-iv" | "bps"), fields)) = fixture.split_once(',') {
+            environment::parse(kind, fields.split(',')).ok_or("invalid environment sensor fixture")?
+                .into_iter().map(|(address, model)| Unit::from_peripheral(address, model)).collect()
         } else if let Some(fields) = fixture.strip_prefix("mini-imu-pro,") {
             motion::imu_pro(fields.split(',')).ok_or("invalid Mini IMU Pro fixture")?
                 .into_iter().map(|(address, model)| Unit::from_peripheral(address, model)).collect()
@@ -237,6 +244,16 @@ impl Unit {
         }
         if kind == "env-pro" {
             return Some(Self::from_peripheral(0x77, Box::new(env_pro::EnvPro::parse(fields)?)));
+        }
+        if matches!(kind, "adc" | "adc-v11" | "ultrasonic-i2c" | "dac2" | "gesture") {
+            let (address, model) = small_i2c::SmallDevice::parse(kind, fields)?;
+            return Some(Self::from_peripheral(address, Box::new(model)));
+        }
+        if kind == "tvoc" {
+            return Some(Self::from_peripheral(0x58, Box::new(tvoc::Tvoc::parse(fields)?)));
+        }
+        if kind == "rfid" {
+            return Some(Self::from_peripheral(0x28, Box::new(rfid::parse(fields)?)));
         }
         if kind == "heart" {
             return Some(Self::from_peripheral(0x57, Box::new(heart::Heart::parse(fields)?)));
@@ -625,6 +642,14 @@ pub struct Peer {
 }
 
 impl I2cDevice for Peer {
+    fn address_segment(&self) -> AddressSegment {
+        match self.shared.borrow().mux {
+            MuxLink::Child { channel, .. } => AddressSegment::Channel(channel),
+            MuxLink::Hub { .. } => AddressSegment::Mux,
+            MuxLink::None => AddressSegment::Upstream,
+        }
+    }
+
     fn address(&self, _configured: u8) -> u8 { self.shared.borrow().address }
 
     fn synchronize_time(&mut self, nanos: u64) {

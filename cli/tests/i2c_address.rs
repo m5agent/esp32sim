@@ -1,6 +1,6 @@
 use emu_core::Bus;
 use esp_periph::Device;
-use esp_periph::i2c::{I2c, I2cDevice, Reg8Device, INT_END_DETECT, INT_NACK, INT_TRANS_COMPLETE};
+use esp_periph::i2c::{AddressSegment, I2c, I2cDevice, Reg8Device, INT_END_DETECT, INT_NACK, INT_TRANS_COMPLETE};
 use esp_soc::{BoardModel, SocBus};
 use std::sync::{Arc, Mutex};
 
@@ -95,6 +95,59 @@ fn sensor(addr: u8, pins: Option<(u8, u8)>, general: bool) -> (Sensor, Arc<Mutex
         seen,
     )
 }
+#[test]
+fn address_change_sees_only_peers_on_the_same_bus_segment() {
+    struct Segmented { address: u8, segment: AddressSegment }
+    impl I2cDevice for Segmented {
+        fn address(&self, _: u8) -> u8 { self.address }
+        fn address_segment(&self) -> AddressSegment { self.segment }
+        fn requested_address(&self, byte: u8) -> Option<u8> {
+            (0x08..=0x77).contains(&byte).then_some(byte)
+        }
+        fn start_address(&mut self, _: u8, addr: u8, read: bool) -> bool {
+            self.address == addr && !read
+        }
+        fn write(&mut self, byte: u8) -> bool { self.address = byte; true }
+        fn read(&mut self) -> u8 { 0 }
+    }
+    let pair = |from: u8, segment: AddressSegment, to: u8, other: AddressSegment| {
+        let mut i2c = I2c::new();
+        i2c.attach(from, Box::new(Segmented { address: from, segment }));
+        i2c.attach(to, Box::new(Segmented { address: to, segment: other }));
+        send(&mut i2c, &[from << 1, to], true)
+    };
+    // A child may not reuse the hub's upstream address: admission rejects that
+    // topology (both devices would answer while a channel is open), so only
+    // channel-to-channel and root-to-child collisions reach the controller.
+    // Separate channels are separate segments; the same channel is one bus.
+    assert!(pair(0x71, AddressSegment::Channel(1), 0x72, AddressSegment::Channel(2)));
+    assert!(!pair(0x71, AddressSegment::Channel(1), 0x72, AddressSegment::Channel(1)));
+    // Root peers stay on the bus while any channel is open.
+    assert!(!pair(0x71, AddressSegment::Channel(1), 0x72, AddressSegment::Upstream));
+}
+
+#[test]
+fn renumbering_a_channel_child_onto_the_hub_address_nacks() {
+    struct Segmented { address: u8, segment: AddressSegment }
+    impl I2cDevice for Segmented {
+        fn address(&self, _: u8) -> u8 { self.address }
+        fn address_segment(&self) -> AddressSegment { self.segment }
+        fn requested_address(&self, byte: u8) -> Option<u8> {
+            (0x08..=0x77).contains(&byte).then_some(byte)
+        }
+        fn start_address(&mut self, _: u8, addr: u8, read: bool) -> bool {
+            self.address == addr && !read
+        }
+        fn write(&mut self, byte: u8) -> bool { self.address = byte; true }
+        fn read(&mut self) -> u8 { 0 }
+    }
+    let mut i2c = I2c::new();
+    i2c.attach(0x70, Box::new(Segmented { address: 0x70, segment: AddressSegment::Mux }));
+    i2c.attach(0x71, Box::new(Segmented { address: 0x71, segment: AddressSegment::Channel(3) }));
+    // The hub is on the upstream bus that channel 3 connects to.
+    assert!(!send(&mut i2c, &[0x71 << 1, 0x70], true));
+}
+
 fn commands(write: &mut impl FnMut(u32, u32), bytes: &[u8], ops: &[(u32, u32)]) {
     write(0x24, u32::MAX);
     write(0x18, 3 << 12);
