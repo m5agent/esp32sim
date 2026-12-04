@@ -646,6 +646,34 @@ mod tests {
     }
 
     #[test]
+    fn controller_nacks_servos8_renumbering_to_an_occupied_address() {
+        use esp_periph::{device::Device, i2c::{I2c, INT_NACK, INT_TRANS_COMPLETE}};
+
+        let specs = [
+            "2,1,8servos2-i2c,0,,,,,,,,,3300,5000,12000,10,1".into(),
+            "2,1,4relay,0,0,false".into(),
+        ];
+        let mut controllers = [I2c::new()];
+        for (pins, unit) in parse_bus(&specs, 48).unwrap() {
+            unit.attach(pins, &mut controllers);
+        }
+        let bus = &mut controllers[0];
+        bus.set_pins(Some((2, 1)));
+        for (target, expected) in [(0x26, INT_NACK), (0x27, INT_TRANS_COMPLETE)] {
+            bus.write(0x24, u32::MAX);
+            for byte in [0x25 << 1, 0xff, target] {
+                bus.write(0x1c, byte);
+            }
+            bus.write(0x58, 6 << 11);
+            bus.write(0x5c, (1 << 11) | (1 << 8) | 3);
+            bus.write(0x60, 2 << 11);
+            bus.write(0x04, 1 << 5);
+            bus.tick(100_000);
+            assert_eq!(bus.int_raw & (INT_NACK | INT_TRANS_COMPLETE), expected);
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_addresses_and_invalid_pins() {
         let fixture = String::from("2,1,4relay,0,0,false");
         assert!(parse_bus(&[fixture.clone(), fixture], 48).is_err());
