@@ -24,6 +24,7 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<((u8, u8), Unit)>,
 
 pub struct Unit {
     address: u8,
+    byte_unit: bool,
     registers: [u8; 256],
     pointer: u8,
     selecting: bool,
@@ -33,6 +34,9 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if matches!(kind, "bytebutton" | "byteswitch") {
+            return Self::parse_byte_unit(kind, fields);
+        }
         let first = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
         let second = fields.next()?.parse::<i16>().ok()?.to_le_bytes();
         let released = u8::from(!fields.next()?.parse::<bool>().ok()?);
@@ -60,7 +64,53 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, registers, pointer: 0, selecting: false })
+        Some(Self { address, byte_unit: false, registers, pointer: 0, selecting: false })
+    }
+
+    // U191/U192 share the UIFlow2 bytebutton.py register interface.
+    fn parse_byte_unit(kind: &str, mut fields: std::str::Split<'_, char>) -> Option<Self> {
+        let bitmap = fields.next()?.parse::<u8>().ok()?;
+        let brightness = fields.next()?.parse::<u8>().ok()?;
+        let mode = fields.next()?.parse::<u8>().ok().filter(|mode| *mode <= 1)?;
+        let irq = u8::from(fields.next()?.parse::<bool>().ok()?);
+        let rgb = fields.next()?;
+        if fields.next().is_some() || (!rgb.is_empty() && (rgb.len() != 54 || !rgb.is_ascii())) {
+            return None;
+        }
+        let address = if kind == "bytebutton" { 0x47 } else { 0x46 };
+        let mut registers = [0; 256];
+        registers[0] = bitmap;
+        for channel in 0..8 {
+            registers[0x60 + channel] = (bitmap >> channel) & 1;
+        }
+        registers[0x10..=0x18].fill(brightness);
+        registers[0x19] = mode;
+        for channel in 0..9 {
+            let base = 0x20 + channel / 4 * 0x10 + channel % 4 * 4;
+            for component in 0..3 {
+                let offset = (channel * 3 + component) * 2;
+                if !rgb.is_empty() {
+                    registers[base + 2 - component] = u8::from_str_radix(&rgb[offset..offset + 2], 16).ok()?;
+                }
+            }
+        }
+        registers[0xf1] = irq;
+        registers[0xfe] = 1;
+        registers[0xff] = address;
+        Some(Self { address, byte_unit: true, registers, pointer: 0, selecting: false })
+    }
+
+    fn write_byte_unit(&mut self, register: u8, byte: u8) {
+        match register {
+            0x10..=0x18 => self.registers[0x10..=0x18].fill(byte),
+            0x19 | 0x20..=0x42 => self.registers[register as usize] = byte,
+            0xf1 => self.registers[0xf1] = u8::from(byte != 0),
+            0xff if (1..=0x77).contains(&byte) => {
+                self.address = byte;
+                self.registers[0xff] = byte;
+            }
+            _ => {}
+        }
     }
 
     pub fn attach<const N: usize>(self, pins: (u8, u8), controllers: &mut [esp_periph::i2c::I2c<N>])
@@ -97,6 +147,8 @@ pub struct Peer {
 }
 
 impl I2cDevice for Peer {
+    fn address(&self, _configured: u8) -> u8 { self.shared.borrow().address }
+
     fn pins(&self) -> Option<(u8, u8)> { Some(self.pins) }
 
     fn start(&mut self, read: bool) -> bool {
@@ -112,6 +164,11 @@ impl I2cDevice for Peer {
             return true;
         }
         let register = unit.pointer;
+        if unit.byte_unit {
+            unit.write_byte_unit(register, byte);
+            unit.pointer = register.wrapping_add(1);
+            return true;
+        }
         let writable = match unit.address {
             0x26 => matches!(register, 0x10 | 0x11),
             0x63 => matches!(register, 0x30..=0x32),
