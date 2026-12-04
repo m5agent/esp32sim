@@ -13,7 +13,8 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 type WiredUnit = ((u8, u8), Unit);
 
 pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'static str> {
-    let mut occupied: HashMap<_, u8> = HashMap::new();
+    // (pins, address) -> (root peer present, hub present, channel bits).
+    let mut occupied: HashMap<_, (bool, bool, u8)> = HashMap::new();
     let mut muxes: HashMap<_, Rc<Cell<u8>>> = HashMap::new();
     let mut units = Vec::with_capacity(specs.len());
     let mut channels = Vec::with_capacity(specs.len());
@@ -41,12 +42,34 @@ pub fn parse_bus(specs: &[String], max_pin: u8) -> Result<Vec<WiredUnit>, &'stat
             vec![Unit::parse(fixture).ok_or("invalid --i2c-unit fixture")?]
         };
         for unit in peers {
-            let mask = channel.map_or(0xff, |channel| 1 << channel);
+            let is_hub = matches!(unit.mux, MuxLink::Hub { .. });
             let entry = occupied.entry((pins, unit.address)).or_default();
-            if *entry & mask != 0 {
-                return Err("duplicate --i2c-unit address on the same bus");
+            let (root, hub, channels_seen) = *entry;
+            match channel {
+                // A channel child owns its own downstream segment. It may reuse
+                // the hub's upstream address, but not a root peer's or the same
+                // channel's address.
+                Some(channel) => {
+                    if root || channels_seen & (1 << channel) != 0 {
+                        return Err("duplicate --i2c-unit address on the same bus");
+                    }
+                    entry.2 |= 1 << channel;
+                }
+                // The hub and root peers share the upstream bus, so they cannot
+                // reuse each other's address. Children stay behind their channels.
+                None if is_hub => {
+                    if root || hub {
+                        return Err("duplicate --i2c-unit address on the same bus");
+                    }
+                    entry.1 = true;
+                }
+                None => {
+                    if root || hub || channels_seen != 0 {
+                        return Err("duplicate --i2c-unit address on the same bus");
+                    }
+                    entry.0 = true;
+                }
             }
-            *entry |= mask;
             if let MuxLink::Hub { control } = &unit.mux {
                 if channel.is_some() || muxes.insert(pins, control.clone()).is_some() {
                     return Err("only one root PaHub can be attached per bus");
