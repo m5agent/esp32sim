@@ -107,6 +107,29 @@ impl Bmp280 {
         if self.regs[REG_CTRL_MEAS as usize] & 0x03 == 0x03 { self.publish(); }
     }
 
+    /// Choose a pressure ADC sample for the staged temperature and factory trim.
+    pub fn set_pressure_pa(&mut self, pascals: f64) -> bool {
+        if !(30_000.0..=110_000.0).contains(&pascals) {
+            return false;
+        }
+        let mut fixture = Self::new();
+        fixture.regs[usize::from(REG_CTRL_MEAS)] = 0x27;
+        let mut low = 0;
+        let mut high = 900_000;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            fixture.set_raw(self.raw_t, middle);
+            let pressure = f64::from(fixture.compensate().1) / 256.0;
+            if pressure > pascals {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.set_raw(self.raw_t, low);
+        true
+    }
+
     /// Write the sample a measurement produced into the data registers, MSB first, low nibble of
     /// xlsb clear. A channel whose oversampling is 000 was skipped by that measurement and reports
     /// 0x80000 as silicon does (Tables 21, 22); `ctrl_meas` still holds the rates just written.

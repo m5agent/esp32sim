@@ -17,6 +17,7 @@ pub(super) enum Control {
     QrCode(QrCode),
     Analog(Analog),
     Scales(Scales),
+    Peripheral(Box<dyn I2cDevice>),
 }
 
 impl Control {
@@ -149,7 +150,7 @@ impl Control {
             Self::PbHub(model) => model.requested_address(byte).is_some(),
             Self::Analog(model) => model.requested_address(byte),
             Self::ExtEncoder => (0x58..=0x65).contains(&byte),
-            Self::Rtc(_) | Self::QrCode(_) | Self::Ads1115(_) | Self::ReadOnly => false,
+            Self::Rtc(_) | Self::Peripheral(_) | Self::QrCode(_) | Self::Ads1115(_) | Self::ReadOnly => false,
             _ => (0x08..=0x77).contains(&byte),
         }
     }
@@ -159,7 +160,7 @@ impl Control {
         match self {
             Self::Roller(model) => return model.write(regs, register, byte),
             Self::PbHub(model) => return model.write(regs, register, byte),
-            Self::Rtc(_) | Self::QrCode(_) | Self::ReadOnly => return false,
+            Self::Rtc(_) | Self::Peripheral(_) | Self::QrCode(_) | Self::ReadOnly => return false,
             Self::Ads1115(model) => return model.write(byte),
             Self::Analog(model) => return model.write(regs, register, byte),
             Self::Scales(model) => return model.write(regs, register, byte),
