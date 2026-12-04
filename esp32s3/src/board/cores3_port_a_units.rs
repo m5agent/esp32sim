@@ -113,7 +113,7 @@ impl PortAUnit {
             _ => Some(i64::from(self.regs[0])),
         };
         let mut state = vec![
-            ("i2c-address", Json::Int(self.kind.address().into())),
+            ("i2c-address", Json::Int(self.regs[0xff].into())),
             ("read-bytes", Json::counter(self.reads)),
             ("written-bytes", Json::counter(self.writes)),
         ];
@@ -176,6 +176,14 @@ impl Port {
 impl I2cDevice for Port {
     fn pins(&self) -> Option<(u8, u8)> { Some((2, 1)) }
 
+    fn address(&self, _configured: u8) -> u8 { self.device.borrow().regs[0xff] }
+
+    fn requested_address(&self, value: u8) -> Option<u8> {
+        (!self.next_is_pointer && self.cursor == 0xff
+            && matches!(self.device.borrow().kind, Kind::ByteSwitch)
+            && (0x08..=0x77).contains(&value)).then_some(value)
+    }
+
     fn start(&mut self, read: bool) -> bool {
         if !read { self.next_is_pointer = true; }
         true
@@ -187,8 +195,12 @@ impl I2cDevice for Port {
             self.next_is_pointer = false;
             return true;
         }
+        let address_change = self.requested_address(value).is_some();
         let mut device = self.device.borrow_mut();
-        if device.kind.writable(self.cursor) {
+        if self.cursor == 0xff && matches!(device.kind, Kind::ByteSwitch) && !address_change {
+            return false;
+        }
+        if address_change || device.kind.writable(self.cursor) {
             device.regs[usize::from(self.cursor)] = value;
             device.writes = device.writes.saturating_add(1);
         }
@@ -226,6 +238,22 @@ mod tests {
         assert!(port.write(0x60));
         assert!(port.start(true));
         assert_eq!([port.read(), port.read(), port.read(), port.read()], [1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn byteswitch_responds_at_the_new_address_only() {
+        let unit = Rc::new(RefCell::new(PortAUnit::new(Kind::ByteSwitch)));
+        let mut port = Port::new(unit);
+        assert!(port.start_address(0x46, 0x46, false));
+        assert!(port.write(0xff));
+        assert!(!port.write(0x78));
+        assert_eq!(port.requested_address(0x47), Some(0x47));
+        assert!(port.write(0x47));
+        assert!(!port.start_address(0x46, 0x46, false));
+        assert!(port.start_address(0x46, 0x47, false));
+        assert!(port.write(0xff));
+        assert!(port.start_address(0x46, 0x47, true));
+        assert_eq!(port.read(), 0x47);
     }
 
     #[test]

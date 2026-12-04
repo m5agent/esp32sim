@@ -41,3 +41,17 @@ impl Ncir {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Ncir;
+
+    #[test]
+    fn reports_little_endian_smbus_words_with_pec() {
+        let sensor = Ncir::parse(&mut "23.25:37.65".split(':')).unwrap();
+        for (register, expected) in [(6, [0xe4, 0x39, 0xa8]), (7, [0xb4, 0x3c, 0xa9])] {
+            assert_eq!(std::array::from_fn(|offset| sensor.read(register, offset as u16)), expected);
+        }
+        assert!(Ncir::parse(&mut "23.25:381".split(':')).is_none());
+    }
+}
