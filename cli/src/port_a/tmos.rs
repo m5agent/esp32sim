@@ -111,7 +111,7 @@ impl I2cDevice for Tmos {
                     self.ready = true;
                 }
             }
-            0x0c | 0x0d | 0x10 | 0x11 | 0x17 | 0x22 => {
+            0x0c | 0x0d | 0x10 | 0x11 | 0x17 | 0x1d | 0x22 => {
                 self.registers[usize::from(self.pointer)] = byte
             }
             _ => return false,

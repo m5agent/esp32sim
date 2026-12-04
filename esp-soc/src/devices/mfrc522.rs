@@ -41,7 +41,7 @@ impl ClassicTag {
     fn authenticate(&mut self, frame: &[u8]) -> bool {
         self.sector = None;
         let [key_type @ (0x60 | 0x61), block, rest @ ..] = frame else { return false };
-        if !self.selected || *block >= 64 || rest.len() != 10 || rest[6..] != self.uid[self.uid.len()-4..] { return false; }
+        if !self.selected || *block >= 64 || rest.len() != 10 || rest[6..] != self.uid[..4] { return false; }
         let key_at = if *key_type == 0x60 { 0 } else { 10 };
         let trailer = &self.blocks[usize::from(*block | 3)];
         if rest[..6] != trailer[key_at..key_at + 6] { return false; }
