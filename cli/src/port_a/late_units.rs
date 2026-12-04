@@ -87,13 +87,14 @@ pub(super) fn write(kind: Kind, regs: &mut [u8; 256], register: u8, byte: u8) ->
     true
 }
 
+// M5Stack DigiClock Character Mapping Table (segments a–g, bits 0–6).
 fn glyph(byte: u8) -> u8 {
     match byte.to_ascii_uppercase() {
-        b'0'..=b'9' => [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f][usize::from(byte - b'0')],
+        b'0'..=b'9' => [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x27, 0x7f, 0x6f][usize::from(byte - b'0')],
         b'A'..=b'Z' => [
-            0x77, 0x7c, 0x39, 0x5e, 0x79, 0x71, 0x3d, 0x76, 0x0f, 0x1e, 0x75, 0x38,
+            0x77, 0x7c, 0x39, 0x5e, 0x79, 0x71, 0x3d, 0x76, 0x0f, 0x0e, 0x75, 0x38,
             0x37, 0x54, 0x5c, 0x73, 0x67, 0x50, 0x49, 0x78, 0x3e, 0x1c, 0x7e, 0x64,
-            0x6e, 0x5b,
+            0x6e, 0x5a,
         ][usize::from(byte.to_ascii_uppercase() - b'A')],
         b'-' => 0x40,
         _ => 0,
@@ -142,6 +143,25 @@ mod tests {
             assert!(write(kind, &mut regs, 0xd1, (1 << count) - 1));
             assert!(!write(kind, &mut regs, 0xd1, 1 << count));
             assert_eq!(kind.requested_address(&regs, 0xff, 0x25), Some(0x25));
+        }
+    }
+
+    #[test]
+    fn digiclock_renders_every_published_glyph() {
+        let mut regs = [0; 256];
+        let segments = [
+            "abcefg", "cdefg", "afed", "bcdeg", "afged", "afge", "afedc", "fbgec",
+            "abcd", "bcd", "afgec", "fed", "abcef", "gec", "gedc", "abfge",
+            "abfgc", "ge", "agd", "fged", "fbcde", "edc", "fbcdeg", "fgc",
+            "fbgcd", "bged", "abcdef", "bc", "abdeg", "abcdg", "bcfg",
+            "acdfg", "acdefg", "abcf", "abcdefg", "abcdfg",
+        ];
+        for (character, lit) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".iter().zip(segments) {
+            let expected = lit.bytes().fold(0, |mask, segment| mask | (1 << (segment - b'a')));
+            assert!(write(Kind::DigiClock, &mut regs, 0x10, *character));
+            assert_eq!(regs[0], expected, "ASCII {}", char::from(*character));
+            assert!(write(Kind::DigiClock, &mut regs, 0x20, character.to_ascii_lowercase()));
+            assert_eq!(regs[0], expected, "string {}", char::from(*character));
         }
     }
 
