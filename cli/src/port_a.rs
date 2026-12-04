@@ -1,4 +1,6 @@
 //! Native I2C Unit peers and Port A channel routing.
+mod drive_ac;
+
 use esp_periph::i2c::I2cDevice;
 use esp_soc::devices::bmi270::Bmi270;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
@@ -134,6 +136,7 @@ pub struct Unit {
     spl06: Option<f64>,
     ina226: Option<Ina226>,
     servos8: bool,
+    drive_ac: Option<drive_ac::Kind>,
     byte_unit: bool,
     thermal_median: Option<f64>,
     thermal_offset: u16,
@@ -148,6 +151,13 @@ impl Unit {
     pub fn parse(spec: &str) -> Option<Self> {
         let mut fields = spec.split(',');
         let kind = fields.next()?;
+        if matches!(kind, "bldc-driver" | "ac-measure") {
+            let (model, address, registers) = drive_ac::Kind::parse(kind, fields)?;
+            return Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None,
+                               servos8: false, drive_ac: Some(model), byte_unit: false,
+                               thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
+                               dummy_remaining: 0, registers, pointer: 0, selecting: false });
+        }
         if matches!(kind, "ina226-1a" | "ina226-10a") {
             let voltage = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
             let current = fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite())?;
@@ -157,7 +167,7 @@ impl Unit {
             let (shunt, calibration) = if kind == "ina226-1a" { (0.08, 0x0800) } else { (0.005, 0x0c80) };
             let ina226 = Ina226 { voltage, current, shunt, config: 0x4127, calibration, mask: 0, alert: 0, offset: 0, high: 0 };
             return Some(Self { address: 0x41, mux: MuxLink::None, bmi: None, spl06: None, ina226: Some(ina226),
-                       servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                       servos8: false, drive_ac: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                        dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "8servos2-i2c" {
@@ -170,7 +180,7 @@ impl Unit {
                 return None;
             }
             return Some(Self { address, mux: MuxLink::Hub { control: Rc::new(Cell::new(mask & 0x3f)) },
-                               bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
+                               bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                                dummy_bytes: 0, dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         }
         if kind == "bmm350" {
@@ -209,7 +219,7 @@ impl Unit {
             _ => return None,
         };
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -242,7 +252,7 @@ impl Unit {
         registers[0xf1] = irq;
         registers[0xfe] = 1;
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, byte_unit: true, thermal_median: None, thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
     fn parse_servos8(mut fields: std::str::Split<'_, char>) -> Option<Self> {
@@ -268,7 +278,7 @@ impl Unit {
         if fields.next().is_some() { return None; }
         let address = 0x25 + rotary;
         registers[0xff] = address;
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: true,
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: true, drive_ac: None,
                     byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
                     dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
@@ -291,7 +301,7 @@ impl Unit {
         bmi.set_temperature(temperature);
         let bmi = Rc::new(RefCell::new(bmi));
         let mut peers = Vec::with_capacity(4);
-        peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi), spl06: None, ina226: None, servos8: false,
+        peers.push(Self { address, mux: MuxLink::None, bmi: Some(bmi), spl06: None, ina226: None, servos8: false, drive_ac: None,
                 byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
                 dummy_remaining: 0, registers: [0; 256], pointer: 0, selecting: false });
         if kind != "dof6" {
@@ -321,7 +331,7 @@ impl Unit {
         registers[0x14] = (pressure >> 4) as u8;
         registers[0x15] = (pressure << 4) as u8;
         Self {
-            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0), ina226: None, servos8: false,
+            address: 0x76, mux: MuxLink::None, bmi: None, spl06: Some(temperature - f64::from(temp) / 2.0), ina226: None, servos8: false, drive_ac: None,
             byte_unit: false, thermal_median: None, thermal_offset: 0, dummy_bytes: 0,
             dummy_remaining: 0, registers, pointer: 0, selecting: false,
         }
@@ -347,7 +357,7 @@ impl Unit {
             let base = 0x31 + channel * 3;
             registers[base..base + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
         }
-        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: None, thermal_offset: 0,
+        Some(Self { address: 0x14, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, byte_unit: false, thermal_median: None, thermal_offset: 0,
                     dummy_bytes: 2, dummy_remaining: 0, registers, pointer: 0, selecting: false })
     }
 
@@ -374,7 +384,7 @@ impl Unit {
             let raw = (value * 128.0).round() as u16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
-        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
+        Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
 
@@ -478,7 +488,7 @@ impl I2cDevice for Peer {
 
     fn requested_address(&self, byte: u8) -> Option<u8> {
         let unit = self.shared.borrow();
-        (!unit.selecting && unit.pointer == 0xff && unit.servos8 && (0x25..=0x34).contains(&byte))
+        (!unit.selecting && unit.pointer == 0xff && (unit.servos8 && (0x25..=0x34).contains(&byte) || unit.drive_ac.is_some() && (1..=0x7f).contains(&byte)))
             .then_some(byte)
     }
 
@@ -499,6 +509,14 @@ impl I2cDevice for Peer {
         let register = unit.pointer;
         if let Some(ina) = &mut unit.ina226 {
             return ina.write(register, byte);
+        }
+        if let Some(model) = unit.drive_ac {
+            let ack = model.write(&mut unit.registers, register, byte);
+            if ack {
+                unit.address = unit.registers[0xff];
+                unit.pointer = register.wrapping_add(1);
+            }
+            return ack;
         }
         if unit.servos8 {
             if register < 0xd4 {
