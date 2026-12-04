@@ -35,19 +35,23 @@ def main():
         raise SystemExit(parser_usage)
     case, directory = sys.argv[1], Path(sys.argv[2])
     if case == "user-demo":
-        for capture in ("idle", "function"):
+        for capture in ("idle", "function", "drag-300ms", "drag-1000ms", "tap", "return"):
             console = (directory / f"{capture}.log").read_text(errors="replace")
             model = (directory / f"{capture}.model").read_text(errors="replace")
             assert "Ethernet initialization failed: ESP_FAIL" in console
             assert "stop: Halted" in model
             assert re.search(r"DSI scans=[1-9]\d* panel_ready=true visible=true", model)
             assert not re.search(r"Guru Meditation|assert failed|abort\(\) was called", console)
-        idle, function = (frame(directory / f"{capture}.png") for capture in ("idle", "function"))
-        assert function != idle, "left swipe did not leave Startup"
-        # Detect the Function toolbar and SD-card icon in the unmodified factory UI.
-        assert pixel(function, 10, 50) == (230, 222, 230)
-        assert pixel(function, 300, 105) == (98, 93, 98)
-        print("user-demo PASS (Startup to Function)")
+        idle = frame(directory / "idle.png")
+        for capture in ("function", "drag-300ms", "drag-1000ms"):
+            function = frame(directory / f"{capture}.png")
+            assert function != idle, f"{capture} did not leave Startup"
+            # Detect the Function toolbar and SD-card icon in the factory UI.
+            assert pixel(function, 10, 50) == (230, 222, 230), capture
+            assert pixel(function, 300, 105) == (98, 93, 98), capture
+        assert frame(directory / "tap.png") == idle, "tap left Startup"
+        assert frame(directory / "return.png") == idle, "right swipe did not return to Startup"
+        print("user-demo PASS (fast and continuous swipes, tap, return)")
         return
     console = (directory / "console.log").read_text(errors="replace")
     model = (directory / "model.log").read_text(errors="replace")

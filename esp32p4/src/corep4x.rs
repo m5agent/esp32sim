@@ -10,6 +10,10 @@ const SDA: u8 = 11;
 const SCL: u8 = 9;
 const PM1_IRQ: u8 = 0;
 const TOUCH_IRQ: u8 = 1;
+// Hynitron CST3530 V1.0 §9.6 specifies edge notification for valid reports.
+// Pulse width and move coalescing window are model timings, in virtual cycles.
+const TOUCH_PULSE: VirtualCycle = crate::periph::CPU_HZ / 10_000;
+const TOUCH_MOVE_GRACE: VirtualCycle = 30 * crate::periph::CPU_HZ / 1000;
 const BACKLIGHT_PWM: usize = 0;
 // M5IOE1.h maps physical P1..P14 to register bits 0..13.
 const TOUCH_RESET: u16 = 1 << 7;
@@ -74,6 +78,11 @@ impl I2cDevice for Lsm6ds3trc {
 
 #[derive(Default)]
 struct TouchInput {
+    cycle: VirtualCycle,
+    pulse_end: VirtualCycle,
+    last_read: VirtualCycle,
+    notified: u64,
+    contact_changed: bool,
     points: [Option<(u16, u16)>; 5],
     sequence: u64,
     acknowledged: u64,
@@ -107,9 +116,14 @@ impl I2cDevice for Cst3530 {
             self.offset = 0;
             self.report.fill(0);
             match self.command {
-                0xd00002ab => self.input.borrow_mut().acknowledged = self.report_sequence,
+                0xd00002ab => {
+                    let mut input = self.input.borrow_mut();
+                    input.acknowledged = self.report_sequence;
+                    if input.sequence == self.report_sequence { input.contact_changed = false; }
+                }
                 0xd0070000 => {
-                    let input = self.input.borrow();
+                    let mut input = self.input.borrow_mut();
+                    input.last_read = input.cycle;
                     self.report_sequence = input.sequence;
                     for (index, &(x, y)) in input.points.iter().flatten().enumerate() {
                         let [xl, xh] = x.to_le_bytes();
@@ -195,8 +209,12 @@ impl CoreP4x {
 
     fn contact(&mut self, cycle: VirtualCycle, id: usize, x: u16, y: u16, down: bool) -> bool {
         let mut input = self.touch.borrow_mut();
-        let Some(point) = input.points.get_mut(id) else { return false; };
-        *point = down.then_some((x.min(SIZE as u16 - 1), y.min(SIZE as u16 - 1)));
+        let cycle = cycle.max(input.cycle);
+        let Some(&previous) = input.points.get(id) else { return false; };
+        let next = down.then_some((x.min(SIZE as u16 - 1), y.min(SIZE as u16 - 1)));
+        if previous == next { return true; }
+        input.contact_changed |= previous.is_some() != down;
+        input.points[id] = next;
         input.sequence = input.sequence.wrapping_add(1);
         drop(input);
         self.advance_to(cycle);
@@ -247,8 +265,20 @@ impl BoardModel for CoreP4x {
         let reset = !self.ioe.borrow().outputs_high(TOUCH_RESET, TOUCH_RESET);
         if reset { *self.touch.borrow_mut() = TouchInput::default(); }
         let high = {
-            let input = self.touch.borrow();
-            reset || input.sequence == input.acknowledged
+            let mut input = self.touch.borrow_mut();
+            input.cycle = cycle;
+            // A host already reading the controller can consume the latest move
+            // directly. Notify an edge-driven host if it stops reading. Send
+            // contact transitions immediately, including a zero-point release.
+            if self.touch_irq && input.sequence != input.acknowledged
+                && input.sequence != input.notified
+                && (input.contact_changed || cycle.saturating_sub(input.last_read) >= TOUCH_MOVE_GRACE)
+            {
+                input.notified = input.sequence;
+                input.contact_changed = false;
+                input.pulse_end = cycle.saturating_add(TOUCH_PULSE);
+            }
+            reset || cycle >= input.pulse_end
         };
         let rtc_irq = {
             let mut rtc = self.rtc.borrow_mut();
@@ -363,14 +393,16 @@ mod tests {
         touch.stop();
         assert!(board.contact(3, 1, 20, 30, false));
         write(&mut touch, &[0xd0, 0, 2, 0xab]);
-        board.advance_to(4);
-        assert!(!board.touch_irq, "release arrived after the report was latched");
+        board.advance_to(1 + TOUCH_PULSE);
+        assert!(board.touch_irq, "first pulse ends independently of ACK");
+        board.advance_to(2 + TOUCH_PULSE);
+        assert!(!board.touch_irq, "ACK of the old report must not consume the release");
         write(&mut touch, &[0xd0, 0x07, 0, 0]);
         assert!(touch.start(true));
         assert_eq!(std::array::from_fn::<_, 4, _>(|_| touch.read()), [0, 0, 0, 1]);
         touch.stop();
         write(&mut touch, &[0xd0, 0, 2, 0xab]);
-        board.advance_to(5);
+        board.advance_to(2 + 2 * TOUCH_PULSE);
         assert!(board.touch_irq);
     }
 

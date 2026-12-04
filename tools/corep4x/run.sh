@@ -8,13 +8,24 @@ out=${2:?pass a new output directory}
 mkdir "$out"
 if [[ $case_name == user-demo ]]; then
   image=${USER_DEMO_BIN:?set USER_DEMO_BIN to user-demo.merged.bin in the firmware archive}
-  cp "$(dirname "$0")/user-demo.txt" "$out/input.txt"
-  shasum -a 256 "$sim" "$rom" "$image" "$out/input.txt" > "$out/sha256"
-  for capture in idle function; do
+  here=$(dirname "$0")
+  cp "$here/user-demo.txt" "$out/input.txt"
+  shasum -a 256 "$sim" "$rom" "$image" > "$out/sha256"
+  for capture in idle function drag-300ms drag-1000ms tap return; do
     set --
-    if [[ $capture == function ]]; then set -- --script "$out/input.txt"; fi
+    case "$capture" in
+      idle) ;;
+      function) set -- --script "$out/input.txt" ;;
+      *)
+        python3 "$here/user-demo-input.py" "$capture" > "$out/$capture.txt"
+        set -- --script "$out/$capture.txt"
+        ;;
+    esac
+    seconds=10
+    if [[ $capture == return ]]; then seconds=12; fi
+    if [[ $# != 0 ]]; then shasum -a 256 "$2" >> "$out/sha256"; fi
     "$sim" --board m5stack-corep4x --boot rom --rom "$rom" --flash-image "$image" \
-      --max-seconds 10 --timeout 90s --console both --tft-png "$out/$capture.png" \
+      --max-seconds "$seconds" --timeout 90s --console both --tft-png "$out/$capture.png" \
       "$@" > "$out/$capture.log" 2> "$out/$capture.model"
   done
   python3 "$(dirname "$0")/check.py" user-demo "$out"

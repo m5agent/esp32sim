@@ -219,7 +219,7 @@ the installed display orientation.
 | --- | --- |
 | ST7102 panel | Virtual channel 0 DCS sleep/display commands and power-mode readback, 480 × 480 RGB565 or RGB888 scanout through DSI and DW-DMA |
 | M5IOE1 | PYG8 touch reset, PYG10 LCD power, PYG11 LCD reset, channel 0 PWM on PYG9 for the backlight |
-| CST3530 | I²C address 0x58, latched reports for up to five contacts, active-low GPIO 1 IRQ, report acknowledgement and reset |
+| CST3530 | I²C address 0x58, latched reports for up to five contacts, active-low GPIO 1 notification pulses, report acknowledgement and reset |
 | M5PM1 | Shared register model at 0x6e, with PM1 GPIO 2 wired to ESP32-P4 GPIO 0 |
 | RX8130CE | Shared RTC register model at 0x32 |
 | LSM6DS3TR-C | WHO_AM_I and basic register storage at 0x6a |
@@ -260,10 +260,29 @@ Replay the factory UI with the archive's merged image:
 USER_DEMO_BIN="$USER_DEMO_BIN" tools/corep4x/run.sh user-demo /tmp/corep4x-user-demo
 ```
 
-The replay captures idle Startup and sends a left swipe through the CST3530
-after the Ethernet error. It compares decoded framebuffers and checks the
-Function toolbar and SD-card icon. The UserDemo Startup gesture handler at
-revision `2bd4c443` maps left to Function and right to Info.
+The checker compares idle Startup with a stationary tap, the original fast
+swipe, and 300 px swipes over 300 ms and 1 s. The drag events arrive every 10 ms
+and 15.625 ms respectively. It checks the Function toolbar and SD-card icon
+after each left swipe. The return replay follows the 1 s left swipe with a
+right swipe and compares the final frame with Startup.
+
+The [UserDemo CST3xx driver][cst3xx] starts a report with `0xd0070000`, reads any
+remaining points from the same report, and acknowledges it with `0xd00002ab`.
+M5GFX uses the same transaction sequence in `Touch_CSTxxx.inl`.
+[Hynitron CST3530 V1.0, §9.6][cst3530] describes edge notification for valid
+reports. The model pulses GPIO 1 on press or release and lets an active reader
+consume the latest position on each report request. A pending move still
+pulses if the guest has gone 30 ms without reading. The 100 µs pulse and 30 ms
+interval are model timings. The acknowledgement applies to the latched report.
+
+UserDemo starts touch processing on a falling edge and LVGL 9.5 resumes its
+20 ms read timer while pressed. Extra interrupts between those timer reads can
+repeat a coordinate and reset LVGL's gesture accumulation. Sparse, stepwise
+input can still repeat coordinates across timer reads.
+
+[cst3xx]: https://github.com/m5stack/M5CoreP4X-UserDemo/blob/2bd4c443/components/m5_corep4_component/third_party_component/esp_lcd_touch_cst3xx/esp_lcd_touch_cst3xx.c
+[cst3530]: https://admin.osptek.com/uploads/CST_3530_V1_0_adb72690f0.pdf#page=10
+
 
 
 ## SD card
