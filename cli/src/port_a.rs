@@ -104,10 +104,10 @@ impl Unit {
 
     fn write_byte_unit(&mut self, register: u8, byte: u8) {
         match register {
-            0x10..=0x18 => self.registers[0x10..=0x18].fill(byte),
+            0x10..=0x18 => self.registers[register as usize] = byte,
             0x19 | 0x20..=0x42 => self.registers[register as usize] = byte,
             0xf1 => self.registers[0xf1] = u8::from(byte != 0),
-            0xff if (1..=0x77).contains(&byte) => {
+            0xff if (0x08..=0x77).contains(&byte) => {
                 self.address = byte;
                 self.registers[0xff] = byte;
             }
