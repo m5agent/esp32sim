@@ -64,7 +64,12 @@ window.installTouchInput = function (canvas, send, { intervalMs = 40, trace = nu
     const contact = active.get(pointerId);
     if (!contact) return;
     active.delete(pointerId);
-    flush(contact);
+    if (event) flush(contact);
+    else {
+      if (contact.timer !== null) clearTimeout(contact.timer);
+      contact.timer = null;
+      contact.pending = null;
+    }
     const point = event ? sample(event) : { ...contact.point, id: ++sequence, event: 'reset', arrivalMs: now() };
     publish(contact, point, false);
     if (canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture(pointerId);

@@ -426,6 +426,7 @@ window.recordTouchTrace = (entry) => {
 const resetTouchInput = installTouchInput($('#lcd'), linkSend, { intervalMs: +(new URLSearchParams(location.search).get('touchms') ?? 8), trace: touchTrace ? window.recordTouchTrace : null, rotation: () => lcdRotation, contactLimit: () => boardName === 'm5stack-corep4x' ? 5 : 1 });
 window.addEventListener('pagehide', resetTouchInput);
 window.addEventListener('emu-replacing', resetTouchInput);
+window.addEventListener('emu-resetting', resetTouchInput);
 $('#lcdrot').onchange = (e) => setLcdRotation(e.target.value);
 // ---- camera source (waveshare-cam): send RGBA frames as binary type 3
 const camCanvas = $('#camcanvas'), camCtx = camCanvas.getContext('2d'); let camStream = null, camTimer = null, camGeneration = 0;

@@ -146,3 +146,24 @@ test('five indexed contacts coalesce independently and teardown frees every slot
   p.event('pointerdown', 70, 100, 7);
   assert.deepEqual(p.messages.at(-1), indexed(0, 70));
 });
+
+test('guest reset releases held slots and discards their queued moves', () => {
+  const p = panel({ contactLimit: () => 5 });
+  p.event('pointerdown', 10);
+  p.event('pointerdown', 20, 100, 2);
+  p.event('pointermove', 11);
+  p.event('pointermove', 21, 100, 2);
+  p.reset();
+  p.event('pointermove', 12);
+  p.event('pointercancel', 22, 100, 2);
+  p.advance(100);
+  p.event('pointerup', 12);
+  assert.deepEqual(p.messages, [
+    { ...touch(10), t: 'touch-contact', slot: 0 },
+    { ...touch(20), t: 'touch-contact', slot: 1 },
+    { ...touch(10, 0), t: 'touch-contact', slot: 0 },
+    { ...touch(20, 0), t: 'touch-contact', slot: 1 },
+  ]);
+  p.event('pointerdown', 30);
+  assert.deepEqual(p.messages.at(-1), { ...touch(30), t: 'touch-contact', slot: 0 });
+});
