@@ -127,6 +127,12 @@ impl I2cDevice for AnalogStream {
                     *power = (*command >> 4) & 3;
                     *raw = u16::from_be_bytes([*command & 15, value]);
                 }
+                // Fast mode can be streamed in consecutive two-byte pairs.
+                // The stock driver sends a trailing buffer byte before STOP.
+                2 if *command & 0xc0 == 0 => {
+                    self.offset = 0;
+                    *command = value;
+                }
                 1 if matches!(*command & 0xe0, 0x40 | 0x60) => *high = value,
                 2 if matches!(*command & 0xe0, 0x40 | 0x60) => {
                     *power = (*command >> 1) & 3;
