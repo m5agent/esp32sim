@@ -5,7 +5,7 @@ pub(super) enum Control {
     Roller(Roller),
     Step16,
     TimerPwr,
-    PbHub(PbHub),
+    PbHub(Box<PbHub>),
     Encoder8 { selected: u8 },
     ExtEncoder,
     Servos8,
@@ -87,7 +87,7 @@ impl Control {
                 let revision = if name == "pbhub" { 1 } else { 2 };
                 regs[0xfe] = revision;
                 regs[0xff] = 0x61;
-                return Some((Self::PbHub(PbHub::parse(revision, fields)?), 0x61, regs));
+                return Some((Self::PbHub(Box::new(PbHub::parse(revision, fields)?)), 0x61, regs));
             }
             _ => {
                 let (roller, regs) = Roller::parse(name, fields)?;
@@ -148,7 +148,7 @@ impl Control {
                 0..=7 if byte <= 5 => regs[index] = byte,
                 0x10..=0x17 if byte <= 1 => regs[index] = byte,
                 0x50..=0x57 if byte <= 180 => regs[index] = byte,
-                0x60..=0x6f | 0x70..=0x8f | 0x90..=0x97 => regs[index] = byte,
+                0x60..=0x87 | 0x90..=0x97 => regs[index] = byte,
                 0xff if (0x08..=0x77).contains(&byte) => regs[index] = byte,
                 _ => return false,
             },
