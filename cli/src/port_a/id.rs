@@ -112,20 +112,19 @@ impl Id {
                     self.temp_key.copy_from_slice(&digest);
                     digest[..32].to_vec()
                 }
-                (0x40, _) => {
-                    // Public key (mode 0) or private-key digest (mode 4).
-                    let seed = [param1, word as u8];
-                    let first = Sha256::digest(&[&seed, b"gen-key-public"]);
-                    let second = Sha256::digest(&[&seed, b"gen-key-private"]);
-                    [&first[..], &second[..]].concat()
+                (0x40, _) => public_key(word as u8).to_vec(),
+                (0x41, _) => sign(&public_key(word as u8), &self.temp_key).to_vec(),
+                (0x45, _) => {
+                    if payload.len() != 128 {
+                        vec![1]
+                    } else {
+                        let mut signature = [0u8; 64];
+                        signature.copy_from_slice(&payload[..64]);
+                        let mut key = [0u8; 64];
+                        key.copy_from_slice(&payload[64..]);
+                        vec![u8::from(sign(&key, &self.temp_key) != signature)]
+                    }
                 }
-                (0x41, _) => {
-                    let seed = [param1, word as u8];
-                    let first = Sha256::digest(&[&self.temp_key[..], &seed, b"signature-a"]);
-                    let second = Sha256::digest(&[&self.temp_key[..], &seed, b"signature-b"]);
-                    [&first[..], &second[..]].concat()
-                }
-                (0x45, _) => vec![0],
                 (0x43, _) => Sha256::digest(&[&self.temp_key[..], b"ecdh"]).to_vec(),
                 (0x24, _) => {
                     if param1 & 1 != 0 {
@@ -153,6 +152,28 @@ impl Id {
         }
         self.response.extend_from_slice(&crc(&self.response).to_le_bytes());
     }
+}
+
+/// Deterministic non-secret public key used by GEN_KEY, SIGN and VERIFY.
+fn public_key(slot: u8) -> [u8; 64] {
+    let first = Sha256::digest(&[&[slot], b"gen-key-public"]);
+    let second = Sha256::digest(&[&[slot], b"gen-key-private"]);
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(&first);
+    key[32..].copy_from_slice(&second);
+    key
+}
+
+/// Deterministic 64-byte test signature over the 32-byte TempKey digest.
+/// The "key" material is derived from the public key so VERIFY can check a
+/// supplied key without exposing a real private scalar.
+fn sign(key: &[u8; 64], message: &[u8; 32]) -> [u8; 64] {
+    let first = Sha256::digest(&[key, message, b"signature-a"]);
+    let second = Sha256::digest(&[key, message, b"signature-b"]);
+    let mut signature = [0u8; 64];
+    signature[..32].copy_from_slice(&first);
+    signature[32..].copy_from_slice(&second);
+    signature
 }
 
 fn crc(bytes: &[u8]) -> u16 {
@@ -510,8 +531,13 @@ mod tests {
         let mut id = Id::default();
         assert_eq!(payload(&exchange(&mut id, &command(0x40, 0, 0, &[]), 64)).len(), 64);
         assert_eq!(payload(&exchange(&mut id, &command(0x16, 3, 0, &[7; 32]), 1)), [0]);
-        assert_eq!(payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 64)).len(), 64);
-        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &[0; 128]), 1)), [0]);
+        let signature = payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 64)).to_vec();
+        let key = payload(&exchange(&mut id, &command(0x40, 0, 0, &[]), 64)).to_vec();
+        let mut verify = signature.clone();
+        verify.extend_from_slice(&key);
+        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [0]);
+        verify[0] ^= 0x01;
+        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [1]);
     }
 
     #[test]
