@@ -656,12 +656,20 @@ impl Unit {
 
     // U149 Thermal2's MCU register window and packed samples (QEMU patch 0142).
     fn parse_thermal2(mut fields: std::str::Split<'_, char>) -> Option<Self> {
-        let mut temperature = || fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite());
-        let median = temperature()?;
-        let average = temperature()?;
-        let differential = temperature()?;
+        fn temperature(fields: &mut std::str::Split<'_, char>) -> Option<f64> {
+            fields.next()?.parse::<f64>().ok().filter(|value| value.is_finite())
+        }
+        let median = temperature(&mut fields)?;
+        let average = temperature(&mut fields)?;
+        let differential = temperature(&mut fields)?;
         let most_diff_x = fields.next()?.parse::<u8>().ok().filter(|x| *x <= 31)?;
         let most_diff_y = fields.next()?.parse::<u8>().ok().filter(|y| *y <= 23)?;
+        let lowest = temperature(&mut fields)?;
+        let lowest_x = fields.next()?.parse::<u8>().ok().filter(|x| *x <= 31)?;
+        let lowest_y = fields.next()?.parse::<u8>().ok().filter(|y| *y <= 23)?;
+        let highest = temperature(&mut fields)?;
+        let highest_x = fields.next()?.parse::<u8>().ok().filter(|x| *x <= 31)?;
+        let highest_y = fields.next()?.parse::<u8>().ok().filter(|y| *y <= 23)?;
         let button = u8::from(fields.next()?.parse::<bool>().ok()?);
         let alarm = fields.next()?.parse::<u8>().ok()?;
         let refresh = fields.next()?.parse::<u8>().ok().filter(|rate| *rate <= 7)?;
@@ -675,15 +683,21 @@ impl Unit {
         registers[1] = alarm;
         registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
         registers[0x0b] = refresh;
-        // M5_Thermal2.h: 0x70 median, 0x72 average, 0x74 most-different
-        // temperature, 0x76 most-different X and 0x77 Y (one byte each).
+        // M5_Thermal2.h temperature_reg_t: 0x70 median, 0x72 average,
+        // 0x74 most-different, 0x78 lowest and 0x7C highest; each temperature
+        // is a 2-byte raw=(C+64)*128 followed by X and Y position bytes.
         for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0),
-                               (0x74, differential + 64.0)] {
+                               (0x74, differential + 64.0), (0x78, lowest + 64.0),
+                               (0x7c, highest + 64.0)] {
             let raw = (value * 128.0).round() as u16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
         registers[0x76] = most_diff_x;
         registers[0x77] = most_diff_y;
+        registers[0x7a] = lowest_x;
+        registers[0x7b] = lowest_y;
+        registers[0x7e] = highest_x;
+        registers[0x7f] = highest_y;
         Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, control: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: Some(median), thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0,
                     registers, pointer: 0, selecting: false })
     }
@@ -1081,13 +1095,20 @@ mod tests {
 
     #[test]
     fn thermal2_separates_differential_temperature_from_position() {
-        let unit = super::Unit::parse("thermal2,31.5,30.25,1.5,7,11,false,0,4").unwrap();
+        let unit = super::Unit::parse("thermal2,31.5,30.25,1.5,7,11,20.0,3,17,42.5,29,2,false,0,4").unwrap();
         let raw = u16::from_le_bytes([unit.registers[0x74], unit.registers[0x75]]);
         assert_eq!(raw, ((1.5 + 64.0) * 128.0f64) as u16);
         assert_eq!((unit.registers[0x76], unit.registers[0x77]), (7, 11));
+        assert_eq!(u16::from_le_bytes([unit.registers[0x78], unit.registers[0x79]]),
+                   ((20.0 + 64.0) * 128.0f64) as u16);
+        assert_eq!((unit.registers[0x7a], unit.registers[0x7b]), (3, 17));
+        assert_eq!(u16::from_le_bytes([unit.registers[0x7c], unit.registers[0x7d]]),
+                   ((42.5 + 64.0) * 128.0f64) as u16);
+        assert_eq!((unit.registers[0x7e], unit.registers[0x7f]), (29, 2));
         assert_eq!(unit.registers[0x70..0x72], (((31.5 + 64.0) * 128.0f64).round() as u16).to_le_bytes());
-        assert!(super::Unit::parse("thermal2,25,25,0,32,0,false,0,4").is_none());
-        assert!(super::Unit::parse("thermal2,25,25,0,0,24,false,0,4").is_none());
+        assert!(super::Unit::parse("thermal2,25,25,0,32,0,25,0,0,25,0,0,false,0,4").is_none());
+        assert!(super::Unit::parse("thermal2,25,25,0,0,24,25,0,0,25,0,0,false,0,4").is_none());
+        assert!(super::Unit::parse("thermal2,25,25,0,0,0,25,32,0,25,0,0,false,0,4").is_none());
     }
 
     #[test]
