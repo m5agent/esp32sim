@@ -5,8 +5,9 @@
 //! CRC-16/0x8005 trailer. Responses are `[count, data.., CRC16]`.
 //!
 //! Secret material is deliberately synthetic: GEN_KEY/SIGN return stable test
-//! vectors, VERIFY accepts the modeled vectors and AES uses a fixed test key.
-//! No real key, certificate or secure-element behaviour is claimed.
+//! vectors, VERIFY checks the modeled signature and AES-ECB uses a fixed test
+//! key. AES-GFM mode is reported as unmodelled (status 0xff). No real key,
+//! certificate, AES-GCM or secure-element behaviour is claimed.
 #[derive(Default)]
 pub(super) struct Id {
     command: Vec<u8>,
@@ -133,6 +134,7 @@ impl Id {
                     self.counter.to_le_bytes().to_vec()
                 }
                 (0x17, _) | (0x12, _) => vec![0],
+                (0x51, _) if param1 & 0x02 != 0 => vec![0xff],
                 (0x51, _) => {
                     let mut block = [0u8; 16];
                     let take = payload.len().min(16);
@@ -550,5 +552,12 @@ mod tests {
         assert_eq!(cipher, [0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
                             0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32]);
         assert_eq!(aes128_decrypt(&key, &cipher), block);
+    }
+
+    #[test]
+    fn aes_gfm_mode_is_reported_as_unmodelled() {
+        let mut id = Id::default();
+        let reply = exchange(&mut id, &command(0x51, 0x03, 0, &[0; 32]), 1);
+        assert_eq!(payload(&reply), [0xff]);
     }
 }
