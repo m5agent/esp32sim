@@ -138,7 +138,8 @@ impl Id {
                     let mut block = [0u8; 16];
                     let take = payload.len().min(16);
                     block[..take].copy_from_slice(&payload[..take]);
-                    let out = if param1 & 1 == 0 {
+                    let decrypt = param1 & 1 != 0 && param1 & 2 == 0;
+                    let out = if !decrypt {
                         aes128_encrypt(&AES_TEST_KEY, &block)
                     } else {
                         aes128_decrypt(&AES_TEST_KEY, &block)

@@ -982,6 +982,9 @@ impl I2cDevice for Peer {
         };
         if writable {
             unit.registers[register as usize] = byte;
+            if register == 0xff {
+                unit.address = byte;
+            }
             if joystick2 && matches!(register, 0x00..=0x03 | 0x40..=0x4f) {
                 Unit::update_joystick2(&mut unit.registers);
             }
