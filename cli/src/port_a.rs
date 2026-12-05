@@ -401,9 +401,17 @@ impl Unit {
         registers[0xfe] = 1;
         let address = match kind {
             "joystick2" => {
-                registers[2..4].copy_from_slice(&second);
-                registers[0x50..0x52].copy_from_slice(&first);
-                registers[0x52..0x54].copy_from_slice(&second);
+                let x = i16::from_le_bytes(first);
+                let y = i16::from_le_bytes(second);
+                if !(-4096..=4096).contains(&x) || !(-4096..=4096).contains(&y) {
+                    return None;
+                }
+                registers[0..2].copy_from_slice(&Self::joystick2_raw(x).to_le_bytes());
+                registers[2..4].copy_from_slice(&Self::joystick2_raw(y).to_le_bytes());
+                registers[0x40..0x48].copy_from_slice(&Self::joystick2_default_mapping());
+                registers[0x48..0x50].copy_from_slice(&Self::joystick2_default_mapping());
+                registers[0x50..0x52].copy_from_slice(&x.to_le_bytes());
+                registers[0x52..0x54].copy_from_slice(&y.to_le_bytes());
                 registers[0x20] = released;
                 0x63
             }
@@ -418,6 +426,65 @@ impl Unit {
         };
         registers[0xff] = address;
         Some(Self { address, mux: MuxLink::None, bmi: None, spl06: None, ina226: None, servos8: false, drive_ac: None, control: None, angle8: false, keyboard: None, byte_unit: false, thermal_median: None, thermal_offset: 0, ncir: None, id: None, dummy_bytes: 0, dummy_remaining: 0, registers, pointer: 0, selecting: false })
+    }
+
+    // Joystick2 reports unsigned raw ADC values at 0x00..0x03 and the mapped
+    // -4096..4096 position at 0x50..0x53. The fixture input is the position;
+    // derive raw from it so the driver's mapping path stays coherent.
+    fn joystick2_raw(position: i16) -> u16 {
+        (32768i32 + i32::from(position) * 8).clamp(0, 65535) as u16
+    }
+
+    fn joystick2_default_mapping() -> [u8; 8] {
+        let mut mapping = [0u8; 8];
+        for (index, value) in [0u16, 0x7fff, 0x8000, 0xffff].into_iter().enumerate() {
+            mapping[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        mapping
+    }
+
+    fn update_joystick2(registers: &mut [u8; 256]) {
+        let mapping = |base: usize| -> [u16; 4] {
+            std::array::from_fn(|index| {
+                let offset = base + index * 2;
+                u16::from_le_bytes([registers[offset], registers[offset + 1]])
+            })
+        };
+        let mut positions = [0i16; 2];
+        for (axis, (raw_base, map_base)) in [(0usize, 0x40usize), (2, 0x48)].into_iter().enumerate() {
+            let raw = u16::from_le_bytes([registers[raw_base], registers[raw_base + 1]]);
+            positions[axis] = Self::joystick2_map(raw, mapping(map_base));
+        }
+        for (axis, position) in positions.into_iter().enumerate() {
+            let base = 0x50 + axis * 2;
+            registers[base..base + 2].copy_from_slice(&position.to_le_bytes());
+        }
+    }
+
+    fn joystick2_map(raw: u16, mapping: [u16; 4]) -> i16 {
+        let [negative_min, negative_max, positive_min, positive_max] = mapping;
+        let raw = i32::from(raw);
+        let (low, high) = (i32::from(negative_min), i32::from(negative_max));
+        if raw <= low {
+            return -4096;
+        }
+        if raw < high {
+            let span = high - low;
+            return if span <= 0 { -4096 } else {
+                (-4096.0 * f64::from(high - raw) / f64::from(span)).round() as i16
+            };
+        }
+        let (low, high) = (i32::from(positive_min), i32::from(positive_max));
+        if raw <= low {
+            return 0;
+        }
+        if raw < high {
+            let span = high - low;
+            return if span <= 0 { 0 } else {
+                ((f64::from(raw - low) * 4096.0) / f64::from(span)).round() as i16
+            };
+        }
+        4096
     }
 
     // U191/U192 share the UIFlow2 bytebutton.py register interface.
@@ -606,7 +673,11 @@ impl Unit {
         registers[1] = alarm;
         registers[4..10].copy_from_slice(&[0x40, 0x64, 1, 0, address, !address]);
         registers[0x0b] = refresh;
-        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0), (0x74, differential + 64.0)] {
+        // The UIFlow2 driver reads the median/average pair at 0x70/0x72 and
+        // the differential value from 0x76 (DIFFERENT_TEMP_REG). 0x74 is also
+        // populated because get_temp_measure(4) offsets from 0x70.
+        for (index, value) in [(0x70, median + 64.0), (0x72, average + 64.0),
+                               (0x74, differential + 64.0), (0x76, differential + 64.0)] {
             let raw = (value * 128.0).round() as u16;
             registers[index..index + 2].copy_from_slice(&raw.to_le_bytes());
         }
@@ -900,15 +971,20 @@ impl I2cDevice for Peer {
             unit.pointer = register.wrapping_add(1);
             return true;
         }
+        let joystick2 = unit.address == 0x63;
         let writable = match unit.address {
             0x26 => matches!(register, 0x10 | 0x11),
-            0x63 => matches!(register, 0x30..=0x32),
+            0x63 => matches!(register, 0x00..=0x03 | 0x30..=0x32 | 0x40..=0x4f)
+                || register == 0xff && (0x08..=0x77).contains(&byte),
             0x5a => matches!(register, 0x10..=0x11 | 0x20..=0x23 | 0x30..=0x35 |
                 0x40..=0x53 | 0x60..=0x62 | 0x80),
             _ => false,
         };
         if writable {
             unit.registers[register as usize] = byte;
+            if joystick2 && matches!(register, 0x00..=0x03 | 0x40..=0x4f) {
+                Unit::update_joystick2(&mut unit.registers);
+            }
             unit.pointer = register.wrapping_add(1);
         }
         writable
@@ -998,6 +1074,27 @@ mod tests {
     }
 
     #[test]
+    fn thermal2_exposes_the_differential_register_the_driver_reads() {
+        let unit = super::Unit::parse("thermal2,31.5,30.25,1.5,false,0,4").unwrap();
+        let raw = u16::from_le_bytes([unit.registers[0x76], unit.registers[0x77]]);
+        assert_eq!(raw, ((1.5 + 64.0) * 128.0f64) as u16);
+        assert_eq!(unit.registers[0x70..0x72], (((31.5 + 64.0) * 128.0f64).round() as u16).to_le_bytes());
+    }
+
+    #[test]
+    fn joystick2_derives_raw_adc_and_maps_positions() {
+        let unit = super::Unit::parse("joystick2,1234,2345,false").unwrap();
+        assert_eq!(u16::from_le_bytes([unit.registers[0], unit.registers[1]]), 42_640);
+        assert_eq!(u16::from_le_bytes([unit.registers[2], unit.registers[3]]), 51_528);
+        assert_eq!(i16::from_le_bytes([unit.registers[0x50], unit.registers[0x51]]), 1234);
+        assert_eq!(i16::from_le_bytes([unit.registers[0x52], unit.registers[0x53]]), 2345);
+        assert_eq!(super::Unit::joystick2_map(42_640, [0, 0x7fff, 0x8000, 0xffff]), 1234);
+        assert_eq!(super::Unit::joystick2_map(32_768, [0, 0x7fff, 0x8000, 0xffff]), 0);
+        assert_eq!(super::Unit::joystick2_map(100, [0, 1000, 60_000, 65_535]), -3686);
+        assert!(super::Unit::parse("joystick2,5000,0,false").is_none());
+    }
+
+    #[test]
     fn nfc_accepts_an_optional_tag_and_uses_the_stock_address() {
         assert_eq!(super::Unit::parse("nfc").unwrap().address, 0x50);
         assert_eq!(super::Unit::parse("nfc,true").unwrap().address, 0x50);
@@ -1074,7 +1171,7 @@ mod tests {
         }
         let bus = &mut controllers[0];
         bus.set_pins(Some((2, 1)));
-        for (address, expected) in [(0x63, 0xd2), (0x26, 0x00)] {
+        for (address, expected) in [(0x63, 0x90), (0x26, 0x00)] {
             bus.write(0x24, u32::MAX);
             for byte in [address << 1, 0, (address << 1) | 1] {
                 bus.write(0x1c, byte);
