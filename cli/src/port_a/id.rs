@@ -17,6 +17,7 @@ pub(super) struct Id {
     sha: Sha256,
     sha_active: bool,
     temp_key: [u8; 32],
+    temp_key_valid: bool,
     counter: u32,
 }
 
@@ -103,6 +104,7 @@ impl Id {
                 (0x16, 0x03) => {
                     if payload.len() == 32 {
                         self.temp_key.copy_from_slice(&payload);
+                        self.temp_key_valid = true;
                         vec![0]
                     } else {
                         vec![0xff]
@@ -111,19 +113,31 @@ impl Id {
                 (0x16, _) => {
                     let digest = Sha256::digest(&[&payload, &random]);
                     self.temp_key.copy_from_slice(&digest);
+                    self.temp_key_valid = true;
                     digest[..32].to_vec()
                 }
                 (0x40, _) => public_key(word as u8).to_vec(),
-                (0x41, _) => sign(&public_key(word as u8), &self.temp_key).to_vec(),
+                (0x41, _) => {
+                    if !self.temp_key_valid {
+                        vec![1]
+                    } else {
+                        let signature = sign(&public_key(word as u8), &self.temp_key);
+                        self.temp_key_valid = false;
+                        signature.to_vec()
+                    }
+                }
                 (0x45, _) => {
-                    if payload.len() != 128 {
+                    if !self.temp_key_valid || payload.len() != 128 {
+                        self.temp_key_valid = false;
                         vec![1]
                     } else {
                         let mut signature = [0u8; 64];
                         signature.copy_from_slice(&payload[..64]);
                         let mut key = [0u8; 64];
                         key.copy_from_slice(&payload[64..]);
-                        vec![u8::from(sign(&key, &self.temp_key) != signature)]
+                        let result = sign(&key, &self.temp_key) != signature;
+                        self.temp_key_valid = false;
+                        vec![u8::from(result)]
                     }
                 }
                 (0x43, _) => Sha256::digest(&[&self.temp_key[..], b"ecdh"]).to_vec(),
@@ -528,17 +542,47 @@ mod tests {
         assert_eq!(payload(&digest)[..4], [0xba, 0x78, 0x16, 0xbf]);
     }
 
+    fn nonce(id: &mut Id, digest: [u8; 32]) {
+        assert_eq!(payload(&exchange(id, &command(0x16, 3, 0, &digest), 1)), [0]);
+    }
+
+    fn verify_data(signature: &[u8], key: &[u8]) -> Vec<u8> {
+        let mut data = signature.to_vec();
+        data.extend_from_slice(key);
+        data
+    }
+
     #[test]
     fn key_signature_and_nonce_have_the_documented_lengths() {
         let mut id = Id::default();
-        assert_eq!(payload(&exchange(&mut id, &command(0x40, 0, 0, &[]), 64)).len(), 64);
-        assert_eq!(payload(&exchange(&mut id, &command(0x16, 3, 0, &[7; 32]), 1)), [0]);
-        let signature = payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 64)).to_vec();
         let key = payload(&exchange(&mut id, &command(0x40, 0, 0, &[]), 64)).to_vec();
-        let mut verify = signature.clone();
-        verify.extend_from_slice(&key);
+        assert_eq!(key.len(), 64);
+        nonce(&mut id, [7; 32]);
+        let signature = payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 64)).to_vec();
+        assert_eq!(signature.len(), 64);
+        nonce(&mut id, [7; 32]);
+        let mut verify = verify_data(&signature, &key);
         assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [0]);
+        nonce(&mut id, [7; 32]);
         verify[0] ^= 0x01;
+        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [1]);
+    }
+
+    #[test]
+    fn sign_and_verify_require_and_consume_a_loaded_temp_key() {
+        let mut id = Id::default();
+        assert_eq!(payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 1)), [1]);
+        let key = payload(&exchange(&mut id, &command(0x40, 0, 0, &[]), 64)).to_vec();
+        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify_data(&[0; 64], &key)), 1)), [1]);
+
+        nonce(&mut id, [9; 32]);
+        let signature = payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 64)).to_vec();
+        assert_eq!(signature.len(), 64);
+        assert_eq!(payload(&exchange(&mut id, &command(0x41, 0x80, 0, &[]), 1)), [1]);
+
+        nonce(&mut id, [9; 32]);
+        let verify = verify_data(&signature, &key);
+        assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [0]);
         assert_eq!(payload(&exchange(&mut id, &command(0x45, 2, 4, &verify), 1)), [1]);
     }
 
