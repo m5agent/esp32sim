@@ -1124,6 +1124,14 @@ impl Peripherals {
             let routes = esp_soc::pins::ChipPins::ESP32.routes(&self.gpio.gpio, &self.gpio.route_mux);
             let pins = routes.i2c_pin(sda).zip(routes.i2c_pin(scl));
             self.i2c[bus].set_pins(pins);
+            // Peers with an internal clock (MLX90640 conversion, SHT30
+            // measurement, ADC conversion) advance to the transfer's emulated
+            // time. The S3 path supplies the same observation; without it a
+            // classic controller never raises those ready bits and every
+            // driver waits for its full retry budget.
+            let nanos = (u128::from(self.clock.cycles()) * 1_000_000_000 / u128::from(CPU_HZ))
+                .min(u128::from(u64::MAX)) as u64;
+            self.i2c[bus].synchronize_peers(nanos);
             if self.gpio.signal_input(scl) != Some(true) || self.gpio.signal_input(sda) != Some(true) {
                 self.i2c[bus].int_raw |= esp_periph::i2c::INT_TIMEOUT;
                 v &= !(1 << 5);
@@ -1616,6 +1624,36 @@ mod tests {
         assert_ne!(p.read32(BASE + 0x08) & (1 << 2), 0);
         p.write32(BASE + 0x94, command(4, 0));
         assert_eq!(p.read32(BASE + 0x94), command(4, 0));
+    }
+
+    #[test]
+    fn classic_i2c_offers_the_transfer_time_to_clocked_peers() {
+        use esp_periph::i2c::I2cDevice;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // MLX90640 conversion, SHT30 measurement and ADC conversion peers
+        // gate their ready bits on `synchronize_time`. A classic controller
+        // that never supplies it leaves every such driver polling forever.
+        struct Clocked(Rc<Cell<u64>>);
+        impl I2cDevice for Clocked {
+            fn synchronize_time(&mut self, nanos: u64) { self.0.set(nanos); }
+            fn write(&mut self, _byte: u8) -> bool { true }
+            fn read(&mut self) -> u8 { 0 }
+        }
+
+        const BASE: u32 = 0x3ff5_3000;
+        let mut p = Peripherals::new([0; 6]);
+        let observed = Rc::new(Cell::new(0));
+        p.i2c[0].attach(0x44, Box::new(Clocked(observed.clone())));
+        configure_i2c0_pins(&mut p);
+        p.write32(0x3ff0_0104 + 4 * SRC_I2C0 as u32, 7);
+        p.tick(240_000); // 1 ms at the modeled 240 MHz CPU clock
+        p.write32(BASE + 0x1c, 0x44 << 1);
+        p.write32(BASE + 0x58, command(0, 0));
+        p.write32(BASE + 0x5c, command(1, 1));
+        p.write32(BASE + 0x04, 1 << 5);
+        assert_eq!(observed.get(), 1_000_000);
     }
 
     #[test]
