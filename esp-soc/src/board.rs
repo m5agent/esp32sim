@@ -122,6 +122,9 @@ pub trait BoardModel {
     fn uart_rx(&mut self, _cycle: VirtualCycle) -> Vec<crate::uart::UartInput> { Vec::new() }
     fn gpio_events(&self) -> u64 { 0 }
     /// Devices on the I2C buses: (bus, 7-bit address, device).
+    /// A board peer must report its physical (SDA, SCL) pair through
+    /// `I2cDevice::pins`, so a controller routed to another board net never
+    /// selects it. Two peers may then share an address on different nets.
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> { Vec::new() }
     /// Default ADC pad voltages. Host-provided voltage or raw inputs override them.
     fn default_analog_inputs(&self) -> &'static [(u8, f32)] { &[] }
