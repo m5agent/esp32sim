@@ -51,9 +51,18 @@ impl UartLayout {
 }
 
 // ------------------------------------------------------------------ UART
-pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64> }
+pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64>, p4_pending: Option<[Option<u32>; 2]> }
 impl Uart {
-    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None } }
+    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None, p4_pending: None } }
+    pub fn new_p4() -> Self {
+        let mut uart = Self::new(UartLayout::C6);
+        uart.p4_pending = Some([None; 2]);
+        uart
+    }
+
+    // These SYNC registers have modeled effects in the UART clock domain.
+    const P4_SYNC_REGS: [u32; 2] = [0x14, 0x20];
+
     /// Bytes from the host into the receive FIFO; what does not fit is dropped and flagged RXFIFO_OVF.
     pub fn host_input(&mut self, data: &[u8]) {
         if self.autobaud_on() { self.edges = self.edges.saturating_add(9 * data.len() as u32).min(0x3ff); }
@@ -187,6 +196,11 @@ impl Uart {
         (core / 115_200).saturating_sub(1).min(0xfff)
     }
     pub fn read(&mut self, off: u32) -> u32 {
+        if let Some(pending) = &self.p4_pending {
+            if let Some(index) = Self::P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+                if let Some(value) = pending[index] { return value; }
+            }
+        }
         match off {
             o if self.layout.autobaud_en != 0 && o >= self.layout.autobaud_regs && o <= self.layout.autobaud_regs + 8 => {
                 if o == self.layout.autobaud_regs + 8 { self.edges }                            // RXD_CNT
@@ -211,6 +225,25 @@ impl Uart {
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
+        if let Some(pending) = &mut self.p4_pending {
+            if off == 0x98 {
+                if v & 1 != 0 {
+                    let updates = std::mem::take(pending);
+                    for (reg, value) in Self::P4_SYNC_REGS.into_iter().zip(updates) {
+                        if let Some(value) = value { self.write_active(reg, value); }
+                    }
+                }
+                return;
+            }
+            if let Some(index) = Self::P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+                pending[index] = Some(v);
+                return;
+            }
+        }
+        self.write_active(off, v);
+    }
+
+    fn write_active(&mut self, off: u32, v: u32) {
         match off {
             0x0 => {
                 self.tx_out.push(v as u8);
