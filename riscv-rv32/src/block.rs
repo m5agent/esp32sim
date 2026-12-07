@@ -22,8 +22,9 @@
 //!   faults and all.
 use crate::bus::Bus;
 use crate::decode::{decode_for, Comp, Insn, Op};
-use crate::exec::{exec_insn_inline, step_outcome, Trap};
-use crate::jit::{Code, Ctx, Jit, NoCode, STOP, TRAP};
+use crate::exec::{exec_insn, exec_insn_inline, step_outcome, Trap};
+use crate::jit::{Code, Ctx, Jit, NoCode, REGION_PAGE_SIZE, STOP, TRAP};
+use crate::pmp::EXECUTE;
 use crate::state::Cpu;
 use emu_core::core::pc_bit;
 
@@ -320,6 +321,17 @@ fn step_one<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<bool, Trap> {
     Ok(bus.block_break() || (cpu.boundary_bloom != 0 && cpu.boundary_bloom & pc_bit(cpu.pc) != 0))
 }
 
+/// Each compiled successor starts on the entry page, and its last instruction
+/// may extend into the next page. Authorize that whole window before using
+/// cached code. If it crosses a permission boundary, step with exact fetch checks.
+#[inline]
+fn machine_region_executable(cpu: &Cpu) -> bool {
+    let start = cpu.pc & !(REGION_PAGE_SIZE - 1);
+    let len = u64::from(REGION_PAGE_SIZE) + (MAX_LEN as u64 * 4);
+    u64::from(start) + len <= u64::from(u32::MAX) + 1
+        && cpu.pmp.allows(start, len, EXECUTE, false)
+}
+
 /// `Core::run` with blocks: the same iterations, state and stops as a loop over `step`.
 pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap>) {
     let mut used = 0u32;
@@ -327,7 +339,15 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
     // and the interrupt test still passes: nothing in it could change either.
     let mut again: Option<Entry> = None;
     while used < budget {
-        let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() || cpu.user_data_access() || cpu.pmp.has_active_rules() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+        let pmp_active = cpu.pmp.has_active_rules();
+        let e = if again.is_some() {
+            again.take()
+        } else if cpu.waiting || cpu.irq_acts() || cpu.user_data_access() || (pmp_active && !machine_region_executable(cpu)) {
+            None
+        } else {
+            let pc = cpu.pc;
+            lookup(cpu, bus, pc)
+        };
         let Some(e) = e else {
             used += 1;
             match step_one(cpu, bus) {
@@ -365,7 +385,8 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
             bus.note_pc(pc);
             cpu.insn_count += 1; cpu.cycle_count += 1;
             done += 1;
-            if let Err(t) = exec_insn_inline(cpu, bus, &i, pc) { return (used + done, Some(t)); }
+            let result = if pmp_active { exec_insn(cpu, bus, &i, pc) } else { exec_insn_inline(cpu, bus, &i, pc) };
+            if let Err(t) = result { return (used + done, Some(t)); }
             cpu.retired_count += 1;
             // a hardware loop's back-edge after its last instruction, as `step_outcome` takes it;
             // the rest of the block is then not where execution goes

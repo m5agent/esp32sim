@@ -319,6 +319,12 @@ impl Cpu {
             && self.mstatus & (mstatus::MPP | mstatus::MPRV) == mstatus::MPRV)
     }
 
+    #[inline]
+    pub(crate) fn data_access_allowed(&self, addr: u32, len: u64, permission: u8) -> bool {
+        let user = self.user_data_access();
+        (!user && !self.pmp.has_active_rules()) || self.pmp.allows(addr, len, permission, user)
+    }
+
     pub(crate) fn enter_machine(&mut self) {
         let mpie = if self.mstatus & mstatus::MIE != 0 { mstatus::MPIE } else { 0 };
         let mpp = if self.user_mode { 0 } else { mstatus::MPP };

@@ -405,3 +405,38 @@ fn a_hardware_loop_runs_its_body_count_times_in_blocks() {
         assert_eq!(c.blocks.builds > 0, jit);
     }
 }
+
+#[test]
+fn p4_cached_machine_code_checks_pmp_fetch_load_and_store() {
+    use riscv_rv32::state::exc;
+
+    for jit in [false, true] {
+        let mut cpu = Cpu::new_esp32p4();
+        cpu.set_jit(jit);
+        cpu.blocks.set_jit_hot(1);
+        let mut bus = TestBus::new();
+        cpu.pc = CODE;
+        cpu.x[11] = DATA;
+        let instructions = [i_type(0x03, 2, 10, 11, 0), j_type(0, 0), s_type(2, 11, 10, 0), j_type(0, 0)];
+        let offset = (CODE - RAM) as usize;
+        for (bytes, insn) in bus.ram[offset..offset + 16].chunks_exact_mut(4).zip(instructions) {
+            bytes.copy_from_slice(&insn.to_le_bytes());
+        }
+
+        cpu.write_csr(0x3b0, (DATA >> 2) | 15);
+        cpu.write_csr(0x3a0, 0x98); // Locked NAPOT region covering only the data.
+        assert_eq!(cpu.run(&mut bus, 2), (1, Some(Trap::Exception(exc::LOAD_ACCESS_FAULT))));
+        cpu.pc = CODE + 8;
+        assert_eq!(cpu.run(&mut bus, 2), (1, Some(Trap::Exception(exc::STORE_ACCESS_FAULT))));
+        assert_eq!(bus.accesses, 0);
+        if jit && riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert_eq!(cpu.blocks.compiled(), 2, "both accesses went through compiled helpers");
+        }
+
+        cpu.write_csr(0x3b1, (CODE >> 2) | 15);
+        cpu.write_csr(0x3a0, 0x9898);
+        cpu.pc = CODE;
+        assert_eq!(cpu.run(&mut bus, 2), (1, Some(Trap::Exception(exc::INSN_ACCESS_FAULT))));
+        assert_eq!(cpu.mtval, CODE);
+    }
+}

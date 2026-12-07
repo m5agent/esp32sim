@@ -2,6 +2,10 @@
 
 use crate::bus::{Bus, Fault};
 
+pub(crate) const READ: u8 = 1;
+pub(crate) const WRITE: u8 = 2;
+pub(crate) const EXECUTE: u8 = 4;
+
 const MODE: u8 = 0x18;
 const TOR: u8 = 0x08;
 const NA4: u8 = 0x10;
@@ -105,11 +109,11 @@ pub(crate) struct ProtectedBus<'a, B> {
 macro_rules! access {
     ($read:ident, $write:ident, $ty:ty, $len:literal) => {
         fn $read(&mut self, addr: u32) -> Result<$ty, Fault> {
-            if !self.pmp.allows(addr, $len, 1, self.user) { return Err(Fault::Unmapped); }
+            if !self.pmp.allows(addr, $len, READ, self.user) { return Err(Fault::Unmapped); }
             self.bus.$read(addr)
         }
         fn $write(&mut self, addr: u32, value: $ty) -> Result<(), Fault> {
-            if !self.pmp.allows(addr, $len, 2, self.user) { return Err(Fault::Unmapped); }
+            if !self.pmp.allows(addr, $len, WRITE, self.user) { return Err(Fault::Unmapped); }
             self.bus.$write(addr, value)
         }
     };

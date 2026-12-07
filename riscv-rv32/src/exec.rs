@@ -2,6 +2,7 @@
 
 use crate::bus::{Bus, Fault};
 use crate::decode::{decode_for, Insn, Op};
+use crate::pmp::EXECUTE;
 use crate::state::{csr, exc, ext_ill, Cpu};
 use emu_core::{CacheOperation, ControlEvent, ControlEventKind, StepKind, StepOutcome};
 
@@ -122,13 +123,13 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     }
 
     bus.note_pc(pc);
-    let fetch = if cpu.pmp.allows(pc, 2, 4, cpu.user_mode) {
+    let fetch = if cpu.pmp.allows(pc, 2, EXECUTE, cpu.user_mode) {
         bus.fetch(pc)
     } else {
         Err(Fault::Unmapped)
     };
     let bytes = match fetch {
-        Ok(b) if cpu.pmp.allows(pc, if b[0] & 3 == 3 { 4 } else { 2 }, 4, cpu.user_mode) => b,
+        Ok(b) if cpu.pmp.allows(pc, if b[0] & 3 == 3 { 4 } else { 2 }, EXECUTE, cpu.user_mode) => b,
         _ => {
             cpu.insn_count += 1; cpu.cycle_count += 1;
             cpu.trap(exc::INSN_ACCESS_FAULT, pc, pc);
