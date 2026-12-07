@@ -111,6 +111,7 @@ pub struct SocBus {
     cache_resource: CacheResource,
     pub(crate) fetch_cache: xtensa_lx7::state::SharedFetchCache,
     board_edges: bool,
+    board_rmt_clock_pin: Option<u8>,
     board_ledc: bool,
     board_power: Option<bool>,
     pub(crate) power_on_reset: bool,
@@ -201,7 +202,7 @@ impl SocBus {
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
             cache_heap: vec![0; CACHE_HEAP_BYTES as usize], cache_heap_mapped: false,
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, debug: Default::default(), board_edges: true, board_ledc: false, board_power: None, power_on_reset: false,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, debug: Default::default(), board_edges: true, board_rmt_clock_pin: None, board_ledc: false, board_power: None, power_on_reset: false,
             rtc_sleep_target: None, spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 8], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
@@ -347,6 +348,8 @@ impl SocBus {
     /// Attach fresh peripheral-side devices and restore the levels driven by the persistent board.
     pub fn attach_board_devices(&mut self) {
         self.periph.rmt.set_raw_tx_capture(self.board.rmt_symbol_capture_limit());
+        self.board_rmt_clock_pin = self.board.rmt_clock_pin();
+        self.refresh_rmt_clock_route();
         self.periph.gpio.set_open_drain_readback(self.board.open_drain_readback());
         if self.cycles == 0 && matches!(self.board.name(),
             "m5stack-sticks3" | "m5stack-atoms3r" | "m5stack-atoms3r-gc9107"
@@ -375,6 +378,17 @@ impl SocBus {
         // Restored input edges and the board's own deadline can activate device work.
         self.refresh_tick_budget();
         for pin in self.board.released_inputs() { esp_soc::SocBus::gpio_release_input(self, pin); }
+    }
+
+    fn refresh_rmt_clock_route(&mut self) {
+        let route = self.board_rmt_clock_pin.and_then(|pin| {
+            let pin = usize::from(pin);
+            let signal = self.periph.gpio.func_out_sel[pin] & 0x3ff;
+            let channel = (signal & 0x1ff).checked_sub(RMT_SIG_OUT0)?;
+            let routes = esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux);
+            (channel < 4 && routes.matrix_output(pin, signal)).then_some((channel as usize, signal & (1 << 9) != 0))
+        });
+        self.periph.rmt.observe_tx_clock(route);
     }
 
     /// Time until deferred device work must run. The bounded fallback covers devices without
@@ -638,6 +652,10 @@ impl SocBus {
         if matches!(a >> 12, 0x60028 | 0x60080) && (self.periph.sdmmc.pending() || self.periph.usb_otg.pending()) { self.run_dma_hosts(); }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.observes_gpio_pads() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
+        }
+        if matches!(a >> 12, 0x60004 | 0x60009) {
+            self.periph.lcd_cam.rgb.pins = None;
+            if self.board_rmt_clock_pin.is_some() { self.refresh_rmt_clock_route(); }
         }
         if old_gpio_out != self.periph.gpio.out || old_gpio_enable != self.periph.gpio.enable {
             let changes = &self.periph.gpio.changes;
@@ -1133,6 +1151,11 @@ impl SocBus {
         self.deliver_spi3_transfer();
         self.dma_i2s_step(cycles as u64);
         self.dma_cam_step(cycles as u64);
+        if self.board_rmt_clock_pin.is_some() {
+            while let Some(before_end) = self.periph.rmt.pop_tx_clock_rise() {
+                self.board.rmt_clock_rise(self.cycles.saturating_sub(before_end));
+            }
+        }
         self.dma_lcd_step(cycles as u64);
         self.dma_m2m_step();
         if !self.periph.wifi.tx_pending.is_empty() { self.wifi_tx_step(); }

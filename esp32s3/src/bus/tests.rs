@@ -814,7 +814,12 @@ fn quiet_backstop_keeps_the_original_cadence_for_active_devices() {
         ("i2s1", |p| p.i2s1.write(0x24, 1 << 2)),
         ("camera", |p| { p.lcd_cam.set_clock_enabled(true); p.lcd_cam.write(0x04, 1 << 29); p.lcd_cam.write(0x08, 1 << 29); }),
         ("camera-vsync", |p| { p.lcd_cam.set_clock_enabled(true); p.lcd_cam.write(0x04, 1 << 29); p.lcd_cam.write(0x64, 1 << 2); }),
-        ("lcd", |p| { p.lcd_cam.lcd_user |= 1 << 27; p.lcd_cam.lcd_ctrl |= 1 << 31; }),
+        ("lcd", |p| {
+            p.lcd_cam.set_clock_enabled(true);
+            p.lcd_cam.write(0, 1 << 29);
+            p.lcd_cam.write(0x1c, 1 << 31);
+            p.lcd_cam.write(0x14, (1 << 27) | (1 << 24));
+        }),
         ("gdma-out", |p| p.gdma.out[0].running = true),
         ("wifi-tx", |p| p.wifi.tx_pending.push((0, 0))),
         ("wifi-ap", |p| p.wifi.link.attach(Some(crate::wifi::VirtualAp::new(crate::wifi::ApConfig {
@@ -1079,13 +1084,10 @@ fn read_flush_reports_terminal_i2s_and_lcd_dma_descriptors() {
         match peripheral {
             3 => { bus.periph.i2s0.write(0x2c, 15 << 13); bus.periph.i2s0.write(0x54, (1 << 16) | 3); bus.periph.i2s0.write(0x24, 4); bus.periph.i2s0.sample_rate = crate::periph::CPU_HZ as u32; }
             4 => { bus.periph.i2s1.write(0x2c, 15 << 13); bus.periph.i2s1.write(0x54, (1 << 16) | 3); bus.periph.i2s1.write(0x24, 4); bus.periph.i2s1.sample_rate = crate::periph::CPU_HZ as u32; }
-            _ => {
-                bus.periph.lcd_cam.lcd_user = 1 << 27;
-                bus.periph.lcd_cam.lcd_ctrl = 1 << 31;
-                bus.periph.lcd_cam.lcd_ctrl1 = 511 << 8;
-            }
+            _ => super::dma_tests::start_rgb(&mut bus, false, false),
         }
-        read_flush(&mut bus, 1);
+        // RGB has a pre-active line and two blank dots before the first DMA pop.
+        read_flush(&mut bus, if peripheral == 5 { 130 } else { 1 });
         assert!(bus.periph.gdma.out[0].irq(), "DMA {peripheral}");
         assert!(bus.block_break(), "DMA {peripheral}");
     }
