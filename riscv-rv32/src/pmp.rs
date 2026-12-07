@@ -1,6 +1,10 @@
 //! Physical memory protection for the ESP32-P4 HP cores.
 
+use std::cell::Cell;
+
+use crate::block::MAX_LEN;
 use crate::bus::{Bus, Fault};
+use crate::jit::REGION_PAGE_SIZE;
 use crate::state::Cpu;
 
 pub(crate) const READ: u8 = 1;
@@ -16,14 +20,30 @@ const XL: u8 = 0x20;
 const RWX: u8 = READ | WRITE | EXECUTE;
 // ESP32-P4 TRM §2.10.1: 128-byte regions, with pmpaddr expressed in 4-byte words.
 const GRAIN_MASK: u32 = 31;
+const PAGE_MASK: u32 = REGION_PAGE_SIZE - 1;
+const MACHINE_CACHE_LEN: usize = 64;
+const MIXED_PERMISSIONS: u32 = 8;
+const VALID_PAGE: u32 = 16;
 
-#[derive(Default)]
 pub(crate) struct Pmp {
     configs: [u8; 32],
     addresses: [u32; 32],
     enabled: u32,
     bounds: [(u64, u64); 32],
     machine_restricted: Option<(u64, u64)>,
+    machine_data: [Cell<u32>; MACHINE_CACHE_LEN],
+    machine_fetch: [Cell<u32>; MACHINE_CACHE_LEN],
+}
+
+impl Default for Pmp {
+    fn default() -> Self {
+        Self {
+            configs: [0; 32], addresses: [0; 32], enabled: 0, bounds: [(0, 0); 32],
+            machine_restricted: None,
+            machine_data: [const { Cell::new(0) }; MACHINE_CACHE_LEN],
+            machine_fetch: [const { Cell::new(0) }; MACHINE_CACHE_LEN],
+        }
+    }
 }
 
 impl Pmp {
@@ -73,6 +93,9 @@ impl Pmp {
         // Rebuild in CSR order so the access scan preserves first-overlap priority.
         self.enabled = 0;
         self.machine_restricted = None;
+        for slot in self.machine_data.iter().chain(&self.machine_fetch) {
+            slot.set(0);
+        }
         for (index, &cfg) in self.configs.iter().enumerate() {
             if cfg & MODE == 0 { continue; }
             let encoded = self.addresses[index];
@@ -102,6 +125,50 @@ impl Pmp {
     }
 
     #[inline]
+    fn cache_index(page: u32) -> usize {
+        (page / REGION_PAGE_SIZE) as usize % MACHINE_CACHE_LEN
+    }
+
+    /// Compiled successors start on this page, with fetches extending at most
+    /// MAX_LEN instructions beyond it. Cache the same full-window check.
+    #[inline]
+    pub fn machine_code_page(&self, pc: u32) -> bool {
+        let page = pc & !PAGE_MASK;
+        let tag = page | VALID_PAGE;
+        let slot = &self.machine_fetch[Self::cache_index(page)];
+        let cached = slot.get();
+        if cached & !1 == tag { return cached & 1 != 0; }
+        let len = u64::from(REGION_PAGE_SIZE) + (MAX_LEN as u64 * 4);
+        let allowed = u64::from(page) + len <= u64::from(u32::MAX) + 1
+            && self.allows(page, len, EXECUTE, false);
+        slot.set(tag | u32::from(allowed));
+        allowed
+    }
+
+    #[inline]
+    pub fn data_allows(&self, addr: u32, len: u64, permission: u8, user: bool) -> bool {
+        if self.enabled == 0 { return !user; }
+        if !user && u64::from(addr & PAGE_MASK) + len <= u64::from(REGION_PAGE_SIZE) {
+            let page = addr & !PAGE_MASK;
+            let tag = page | VALID_PAGE;
+            let slot = &self.machine_data[Self::cache_index(page)];
+            let mut cached = slot.get();
+            if cached & !(u32::from(RWX) | MIXED_PERMISSIONS) != tag {
+                let start = u64::from(page);
+                let permissions = self.permissions(start, start + u64::from(REGION_PAGE_SIZE), false);
+                cached = tag | permissions.map_or(MIXED_PERMISSIONS, u32::from);
+                slot.set(cached);
+            }
+            // A full match with no earlier overlap holds for every subrange.
+            // A partial match requires the exact access range.
+            if cached & MIXED_PERMISSIONS == 0 {
+                return cached & u32::from(permission) == u32::from(permission);
+            }
+        }
+        self.allows(addr, len, permission, user)
+    }
+
+    #[inline]
     pub fn allows(&self, addr: u32, len: u64, permission: u8, user: bool) -> bool {
         if self.enabled == 0 { return !user; }
         let start = u64::from(addr);
@@ -113,6 +180,11 @@ impl Pmp {
         {
             return true;
         }
+        self.permissions(start, end, user).is_some_and(|granted| granted & permission == permission)
+    }
+
+    /// None means the first overlapping entry covers only part of the range.
+    fn permissions(&self, start: u64, end: u64, user: bool) -> Option<u8> {
         let mut enabled = self.enabled;
         while enabled != 0 {
             let index = enabled.trailing_zeros() as usize;
@@ -120,11 +192,11 @@ impl Pmp {
             let (lo, hi) = self.bounds[index];
             if start < hi && end > lo {
                 let cfg = self.configs[index];
-                return start >= lo && end <= hi
-                    && ((!user && cfg & LOCK == 0) || cfg & permission == permission);
+                let granted = if !user && cfg & LOCK == 0 { RWX } else { cfg & RWX };
+                return (start >= lo && end <= hi).then_some(granted);
             }
         }
-        !user
+        Some(if user { 0 } else { RWX })
     }
 }
 
@@ -188,5 +260,28 @@ mod tests {
         pmp.write(0x3a0, u32::from(TOR | RWX), false);
         assert!(pmp.allows(0x107c, 4, READ, false));
         assert!(!pmp.allows(0x107e, 4, READ, false));
+    }
+
+    #[test]
+    fn machine_page_permissions_refresh_after_pmp_writes() {
+        let mut pmp = Pmp::default();
+        // An unlocked, non-executable 8 KiB region still allows machine access.
+        pmp.write(0x3b0, (0x2000 >> 2) | 1023, false);
+        pmp.write(0x3a0, u32::from(NAPOT | READ), false);
+        assert!(pmp.machine_code_page(0x2000));
+        assert!(pmp.data_allows(0x2100, 4, WRITE, false));
+        assert!(!pmp.data_allows(0x2100, 4, WRITE, true));
+
+        pmp.write(0x3a0, u32::from(NAPOT | LOCK | READ), false);
+        assert!(!pmp.machine_code_page(0x2000));
+        assert!(!pmp.data_allows(0x2100, 4, WRITE, false));
+        assert!(pmp.data_allows(0x2100, 4, READ, false));
+
+        // A complete access outside the region succeeds. A partial overlap
+        // across the page boundary still faults.
+        assert!(pmp.data_allows(0x1ffc, 4, WRITE, false));
+        assert!(!pmp.data_allows(0x1ffe, 4, READ, false));
+        assert!(pmp.machine_code_page(0));
+        assert!(!pmp.machine_code_page(u32::MAX));
     }
 }

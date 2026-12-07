@@ -321,8 +321,7 @@ impl Cpu {
 
     #[inline]
     pub(crate) fn data_access_allowed(&self, addr: u32, len: u64, permission: u8) -> bool {
-        let user = self.user_data_access();
-        (!user && !self.pmp.has_active_rules()) || self.pmp.allows(addr, len, permission, user)
+        self.pmp.data_allows(addr, len, permission, self.user_data_access())
     }
 
     pub(crate) fn enter_machine(&mut self) {
