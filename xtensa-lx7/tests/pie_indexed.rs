@@ -13,7 +13,7 @@ const DATA: u32 = 0x3fc9_0000;
 fn word(op_value: u32, v: u32, vpos: u32, qs: u32, as_: u32, sel4: u32, sel8: u32) -> u32 {
     op_value
         | (v & 7) << vpos
-        | (qs & 3) << 14 | (qs >> 2) << 0
+        | (qs & 3) << 14 | (qs >> 2)
         | (as_ & 15) << 4
         | (sel4 & 1) << 19 | (sel4 >> 1) << 24
         | (sel8 & 1) << 23 | (sel8 >> 1) << 12
@@ -168,7 +168,7 @@ fn a_fault_keeps_aliased_operands_for_retry_and_reports_the_aligned_address() {
     bus.fail = false;
     pie::exec(&mut c, &mut bus, &insn).unwrap();
     let expected = u128::from(bus.expected((address - DATA) as usize));
-    assert_eq!(c.qr[2], (u128::MAX & !(u128::from(u32::MAX) << 96)) | (expected << 96));
+    assert_eq!(c.qr[2], !(u128::from(u32::MAX) << 96) | (expected << 96));
 
     let mut c = cpu(); c.qr[5] = u128::MAX; c.set_ar(4, DATA + 3);
     let before = c.qr;
