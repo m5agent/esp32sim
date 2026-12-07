@@ -23,7 +23,7 @@
 use crate::bus::Bus;
 use crate::decode::{decode_for, Comp, Insn, Op};
 use crate::exec::{exec_insn_inline, step_outcome, Trap};
-use crate::jit::{Code, Ctx, Jit, NoCode, REGION_PAGE_SIZE, STOP, TRAP};
+use crate::jit::{Code, Ctx, Jit, NoCode, STOP, TRAP};
 use crate::state::Cpu;
 use emu_core::core::pc_bit;
 
