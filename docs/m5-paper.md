@@ -23,7 +23,8 @@ first 240 bytes carry source pixels and the rest are padding.
 
 The same ET047TC1 model also accepts the RGB wiring used by EPDiy. LCD_CAM
 fetches each DE interval from GDMA trigger 5. The GPIO matrix maps the data
-lanes and routes PCLK, DE and HSYNC to XCL, XSTL and XLE. An HSYNC latch
+lanes and routes PCLK, DE and HSYNC to XCL, XSTL and XLE. EPDiy uses
+LCD_DATA_OUT8–15 for its eight physical data wires. An HSYNC latch
 commits the previous source row after a CKV pulse from RMT or GPIO. The
 board checks SPV and the panel rail, drops the leading dummy sample in a
 241-byte interval, and uses the 540 physical gate rows. EPDiy's additional

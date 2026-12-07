@@ -142,7 +142,7 @@ fn lcd_rgb_and_rmt_drive_the_paper_panel_through_the_matrix() {
     let gpio = 0x6000_4000;
     let rmt = 0x6001_6000;
     for (pin, signal) in [
-        (8, 133), (10, 134), (9, 135), (11, 136), (7, 137), (12, 138), (6, 139), (14, 140),
+        (8, 141), (10, 142), (9, 143), (11, 144), (7, 145), (12, 146), (6, 147), (14, 148),
         (13, 150), (15, 151), (16, 154), (18, 82), (17, 256), (45, 256), (46, 256),
     ] {
         bus.write32(0x6000_9004 + pin * 4, 1 << 12).unwrap();
@@ -167,7 +167,7 @@ fn lcd_rgb_and_rmt_drive_the_paper_panel_through_the_matrix() {
         if pass {
             for line in bytes.as_chunks_mut::<241>().0.iter_mut().take(540) {
                 line[0] = 0xaa; // EPDiy dummy byte never reaches the pixel data.
-                line[1] = 1; // In the programmed routing, D0 drives ET047TC1 DB6.
+                line[1] = 1; // With the EPDiy routing, LCD D8 drives ET047TC1 DB6.
             }
         }
         bus.load_bytes(lines, &bytes).unwrap();

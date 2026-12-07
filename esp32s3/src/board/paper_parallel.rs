@@ -37,6 +37,7 @@ struct RgbGate {
     clocks: VecDeque<VirtualCycle>,
     armed: bool,
     latch_high: bool,
+    source_enabled: bool,
     staged: bool,
 }
 
@@ -232,6 +233,7 @@ impl BoardModel for PaperParallel {
 
     fn lcd_rgb_levels(&mut self, cycle: VirtualCycle, pins: &LcdRgbPins, levels: LcdRgbLevels) {
         // HSYNC drives XLE; the positive edge latches the *previous* DE interval.
+        self.rgb_gate.source_enabled = pins.de & SPH != 0 && !levels.de;
         let high = pins.hsync & LE != 0 && levels.hsync;
         let rising = !std::mem::replace(&mut self.rgb_gate.latch_high, high) && high;
         if !rising || !self.panel_on || !self.rgb_gate.armed { return; }
@@ -252,22 +254,29 @@ impl BoardModel for PaperParallel {
 
     fn lcd_rgb_line(&mut self, _cycle: VirtualCycle, pins: &LcdRgbPins, width: u8, samples: &[u8]) {
         if !self.panel_on || !self.rgb_gate.armed || self.output & SPV == 0 { return; }
-        if width != 8 || pins.pclk & (1 << 16) == 0 || pins.de & SPH == 0 || pins.hsync & LE == 0
+        if width != 8 || pins.pclk & (1 << 16) == 0 || !self.rgb_gate.source_enabled || pins.hsync & LE == 0
             || !matches!(samples.len(), 240 | 241) || self.rgb_gate.staged
         {
             self.reset_rgb_gate();
             return;
         }
 
-        // Route the source data by board pin. EPDiy reverses the four 2-bit
-        // lane pairs in its matrix setup and prefixes one dummy byte to DE.
+        // EPDiy init_bus_gpio uses the upper 8 matrix selectors on S3 RGB,
+        // while a conventional 8-bit RGB setup uses the low bank. Decode a
+        // fully routed bank in physical pin order, including EPDiy's reversed
+        // 2-bit lane pairs. The leading dummy sample is not source data.
         let mut source_bits = [0; 8];
-        for (i, &pin) in DATA.iter().enumerate() {
-            let Some(bit) = pins.data[..8].iter().position(|&mask| mask & (1 << pin) != 0) else {
-                self.reset_rgb_gate();
-                return;
-            };
-            source_bits[i] = bit;
+        let wired = pins.data.as_chunks::<8>().0.iter().any(|bank| {
+            DATA.iter().zip(&mut source_bits).all(|(&pin, bit)| {
+                bank.iter().position(|&mask| mask & (1 << pin) != 0).is_some_and(|index| {
+                    *bit = index;
+                    true
+                })
+            })
+        });
+        if !wired {
+            self.reset_rgb_gate();
+            return;
         }
         let mut packed = [0; 240];
         let payload = &samples[samples.len() - packed.len()..];
