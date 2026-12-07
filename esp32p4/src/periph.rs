@@ -797,7 +797,8 @@ impl Peripherals {
     /// GPIO_STRAP_REG reads 0x30F, SPI fast flash boot (include/soc/boot_mode.h).
     pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
         Peripherals {
-            uart: std::array::from_fn(|i| Uart::new_p4(i == 5)), usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
+            // Only UART0/1 have host consumers (Soc::console_take).
+            uart: std::array::from_fn(|i| Uart::new_p4(i == 5, i < 2)), usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
             timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
@@ -1031,6 +1032,16 @@ mod tests {
             assert_eq!(p.read32(base + 0x1c) & 0xff, 0);
             assert_eq!(p.read32(base + 0x64), 0x119);
             assert_eq!(p.uart[i].baud(3 << 20, 0), Some(100_000));
+        }
+    }
+
+    #[test]
+    fn uart_transmit_without_a_console_completes_without_buffering() {
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        for (i, base) in [0x500c_a000, 0x500c_b000, 0x500c_c000, 0x500c_d000, 0x500c_e000, 0x5012_1000].into_iter().enumerate() {
+            for _ in 0..1024 { p.write32(base, 0xa5); }
+            assert_eq!(p.uart[i].tx_out.len(), if i < 2 { 1024 } else { 0 });
+            assert_ne!(p.read32(base + 4) & (1 << 14), 0, "TX_DONE on UART at {base:#x}");
         }
     }
 

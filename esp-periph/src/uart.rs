@@ -51,10 +51,15 @@ impl UartLayout {
 }
 
 // ------------------------------------------------------------------ UART
-pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64>, p4_pending: Option<[Option<u32>; 2]>, p4_lp: bool }
+pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64>, p4_pending: Option<[Option<u32>; P4_SYNC_REGS.len()]>, p4_lp: bool, capture_tx: bool }
+
+// ESP32-P4 TRM UART register map and ESP-IDF v5.5.4 P4 hw_ver1 uart_reg.h /
+// lp_uart_reg.h: UART0–4 and LP_UART have the same *_SYNC offsets.
+const P4_SYNC_REGS: [u32; 12] = [0x14, 0x20, 0x2c, 0x3c, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x64];
+
 impl Uart {
-    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None, p4_pending: None, p4_lp: false } }
-    pub fn new_p4(low_power: bool) -> Self {
+    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None, p4_pending: None, p4_lp: false, capture_tx: true } }
+    pub fn new_p4(low_power: bool, capture_tx: bool) -> Self {
         // ESP-IDF v5.5.4: P4 UART0-4 share these fields with C6; LP_UART has
         // narrower FIFO fields and no HP auto-baud register bank.
         let layout = if low_power {
@@ -63,8 +68,9 @@ impl Uart {
             UartLayout::C6
         };
         let mut uart = Self::new(layout);
-        uart.p4_pending = Some([None; 2]);
+        uart.p4_pending = Some([None; P4_SYNC_REGS.len()]);
         uart.p4_lp = low_power;
+        uart.capture_tx = capture_tx;
         uart
     }
 
@@ -75,9 +81,6 @@ impl Uart {
     fn rx_field_shift(&self) -> u32 {
         if self.p4_lp { 3 } else { 0 }
     }
-
-    // These SYNC registers have modeled effects in the UART clock domain.
-    const P4_SYNC_REGS: [u32; 2] = [0x14, 0x20];
 
     /// Bytes from the host into the receive FIFO; what does not fit is dropped and flagged RXFIFO_OVF.
     pub fn host_input(&mut self, data: &[u8]) {
@@ -215,7 +218,7 @@ impl Uart {
     }
     pub fn read(&mut self, off: u32) -> u32 {
         if let Some(pending) = &self.p4_pending {
-            if let Some(index) = Self::P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+            if let Some(index) = P4_SYNC_REGS.iter().position(|&reg| reg == off) {
                 if let Some(value) = pending[index] { return value; }
             }
         }
@@ -247,13 +250,13 @@ impl Uart {
             if off == 0x98 {
                 if v & 1 != 0 {
                     let updates = std::mem::take(pending);
-                    for (reg, value) in Self::P4_SYNC_REGS.into_iter().zip(updates) {
+                    for (reg, value) in P4_SYNC_REGS.into_iter().zip(updates) {
                         if let Some(value) = value { self.write_active(reg, value); }
                     }
                 }
                 return;
             }
-            if let Some(index) = Self::P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+            if let Some(index) = P4_SYNC_REGS.iter().position(|&reg| reg == off) {
                 pending[index] = Some(v);
                 return;
             }
@@ -264,7 +267,7 @@ impl Uart {
     fn write_active(&mut self, off: u32, v: u32) {
         match off {
             0x0 => {
-                self.tx_out.push(v as u8);
+                if self.capture_tx { self.tx_out.push(v as u8); }
                 self.int_raw |= INT_TX_DONE;
             }
             0xc => self.int_ena = v,
@@ -350,6 +353,25 @@ impl EnaLatency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p4_sync_registers_commit_together() {
+        for low_power in [false, true] {
+            let mut uart = Uart::new_p4(low_power, true);
+            for off in P4_SYNC_REGS {
+                uart.write(off, off);
+                assert_eq!(uart.read(off), off);
+                assert_eq!(uart.ram.read(off), 0);
+            }
+            uart.write(0x98, 2); // REG_UPDATE bit is clear.
+            assert_eq!(uart.ram.read(0x64), 0);
+            uart.write(0x98, 1);
+            for off in P4_SYNC_REGS {
+                assert_eq!(uart.ram.read(off), off);
+            }
+            assert_eq!(uart.read(0x98), 0);
+        }
+    }
     #[test]
     fn s3_pin_rx_timeout_expires_after_the_last_complete_character() {
         let mut uart = Uart::new(UartLayout::S3);
