@@ -29,8 +29,9 @@
 // built, and nothing calls it.
 #![cfg_attr(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "wasm32", feature = "wasm-jit-host"))), allow(dead_code))]
 use crate::block::{decode_block, ends_block, Decoded};
-use crate::bus::Bus;
+use crate::bus::{Bus, Fault};
 use crate::decode::{Insn, Op};
+use crate::pmp::{READ, WRITE};
 use crate::state::{exc, Cpu};
 use emu_core::core::pc_bit;
 use emu_core::Trap;
@@ -54,6 +55,7 @@ pub const LEAVE: u32 = 3;
 pub const HOT: u16 = if cfg!(target_arch = "wasm32") { 256 } else { 32 };
 /// Blocks per region.
 const MAX_BLOCKS: usize = 24;
+pub(crate) const REGION_PAGE_SIZE: u32 = 4096;
 
 /// Compiled code to enter (`Jit::entry`): its address, or in wasm its module and block.
 #[derive(Clone, Copy)]
@@ -97,12 +99,17 @@ extern "C" fn h_load<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32,
     // SAFETY: as `h_exec`.
     let (cpu, bus, ctx) = unsafe { (&mut *cpu, &mut *bus, &mut *ctx) };
     bus.note_pc(pc);
-    let r = match kind {
-        0 => bus.read8(va).map(|v| v as i8 as i32 as u32),
-        1 => bus.read16(va).map(|v| v as i16 as i32 as u32),
-        2 => bus.read32(va),
-        3 => bus.read8(va).map(|v| v as u32),
-        _ => bus.read16(va).map(|v| v as u32),
+    let width = match kind { 0 | 3 => 1, 2 => 4, _ => 2 };
+    let r = if !cpu.data_access_allowed(va, width, READ) {
+        Err(Fault::Unmapped)
+    } else {
+        match kind {
+            0 => bus.read8(va).map(|v| v as i8 as i32 as u32),
+            1 => bus.read16(va).map(|v| v as i16 as i32 as u32),
+            2 => bus.read32(va),
+            3 => bus.read8(va).map(u32::from),
+            _ => bus.read16(va).map(u32::from),
+        }
     };
     match r {
         Ok(v) => { cpu.retired_count += 1; v as u64 | if bus.block_break() { (STOP as u64) << 32 } else { 0 } }
@@ -118,7 +125,12 @@ extern "C" fn h_store<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32
     // SAFETY: as `h_exec`.
     let (cpu, bus, ctx) = unsafe { (&mut *cpu, &mut *bus, &mut *ctx) };
     bus.note_pc(pc);
-    let r = match kind { 0 => bus.write8(va, v as u8), 1 => bus.write16(va, v as u16), _ => bus.write32(va, v) };
+    let width = match kind { 0 => 1, 1 => 2, _ => 4 };
+    let r = if !cpu.data_access_allowed(va, width, WRITE) {
+        Err(Fault::Unmapped)
+    } else {
+        match kind { 0 => bus.write8(va, v as u8), 1 => bus.write16(va, v as u16), _ => bus.write32(va, v) }
+    };
     if r.is_err() {
         let c = exc::STORE_ACCESS_FAULT;
         cpu.trap(c, va, pc); ctx.trap = Some(Trap::Exception(c)); return TRAP;
@@ -203,7 +215,7 @@ pub(crate) fn region<B: Bus>(cpu: &Cpu, bus: &mut B, pc: u32, insns: &[Insn], vi
     let mut work = r.blocks[0].targets();
     while let Some(t) = work.pop() {
         if r.blocks.len() >= MAX_BLOCKS { break; }
-        if t >> 12 != pc >> 12 || cpu.boundary_bloom & pc_bit(t) != 0 || r.index(t).is_some() { continue; }
+        if t / REGION_PAGE_SIZE != pc / REGION_PAGE_SIZE || cpu.boundary_bloom & pc_bit(t) != 0 || r.index(t).is_some() { continue; }
         let Some(Decoded { insns, n, vidx, ver, .. }) = decode_block(cpu, bus, t) else { continue };
         let b = RBlock::new(t, &insns[..n], vidx, ver);
         work.extend(b.targets());

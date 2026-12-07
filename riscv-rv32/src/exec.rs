@@ -2,6 +2,7 @@
 
 use crate::bus::{Bus, Fault};
 use crate::decode::{decode_for, Insn, Op};
+use crate::pmp::{ProtectedBus, EXECUTE};
 use crate::state::{csr, exc, ext_ill, Cpu};
 use emu_core::{CacheOperation, ControlEvent, ControlEventKind, StepKind, StepOutcome};
 
@@ -9,7 +10,7 @@ pub use emu_core::Trap;
 
 macro_rules! ld {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $pc:expr) => {
-        match $bus.$f($addr) {
+        match ProtectedBus::<_, PMP>::new($cpu, $bus).$f($addr) {
             Ok(v) => v,
             Err(_) => { $cpu.trap(exc::LOAD_ACCESS_FAULT, $addr, $pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); }
         }
@@ -17,7 +18,7 @@ macro_rules! ld {
 }
 macro_rules! st {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $v:expr, $pc:expr) => {
-        if $bus.$f($addr, $v).is_err() {
+        if ProtectedBus::<_, PMP>::new($cpu, $bus).$f($addr, $v).is_err() {
             $cpu.trap(exc::STORE_ACCESS_FAULT, $addr, $pc);
             return Err(Trap::Exception(exc::STORE_ACCESS_FAULT));
         }
@@ -46,15 +47,14 @@ pub const CLIC_EXT_OFFSET: u32 = 16;
 #[cold]
 #[inline(never)]
 fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutcome {
-    use crate::state::{mcause, mstatus};
+    use crate::state::mcause;
     let level = (irq >> CLIC_IRQ_LEVEL_SHIFT) & 0xff;
     let (line, id) = (irq & 0x1f, (irq & 0x1f) + CLIC_EXT_OFFSET);
     cpu.insn_count += 1; cpu.cycle_count += 1;
     cpu.mepc = pc;
     cpu.mtval = 0;
     cpu.reservation = None;
-    let mpie = if cpu.mstatus & mstatus::MIE != 0 { mstatus::MPIE } else { 0 };
-    cpu.mstatus = (cpu.mstatus & !(mstatus::MIE | mstatus::MPIE)) | mpie | mstatus::MPP;
+    cpu.enter_machine();
     cpu.mcause = mcause::INTERRUPT | cpu.mil << mcause::MPIL_SHIFT | id;
     cpu.mil = level;
     if irq & CLIC_IRQ_SHV != 0 {
@@ -78,7 +78,7 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     let pc = cpu.pc;
     // The SoC's INTC decides enable/priority and hands us the line (`Core::set_irq`); the CPU
     // only gates on mstatus.MIE, or with a CLIC on MIE and its own level too.
-    if cpu.waiting || cpu.mie_enabled() {
+    if cpu.waiting || cpu.machine_irq_enabled() {
         if let Some(line) = cpu.irq {
             if cpu.clic && !cpu.clic_mode() {
                 // mtvec modes 0 and 1 (CLINT mode) on a CLIC core: what the CLIC presents (enabled, pending, above
@@ -92,7 +92,7 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
                 // (the ROM's _interrupt_handler sets MIE again at once), so its level is kept in `mil`; `trap` saves
                 // the previous one in hidden state for `mret`. mcause stays the plain ID software expects.
                 let level = (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff;
-                if cpu.mie_enabled() && level > cpu.mil.max(cpu.mintthresh) {
+                if cpu.machine_irq_enabled() && level > cpu.mil.max(cpu.mintthresh) {
                     let line = line & 0x1f;
                     cpu.insn_count += 1; cpu.cycle_count += 1;
                     cpu.trap(0x8000_0000 | (line + CLIC_EXT_OFFSET), 0, pc);   // the CLIC ID: _global_interrupt_handler subtracts 16
@@ -105,11 +105,11 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
                     // any presented interrupt ends a WFI: the privileged ISA lets WFI resume for
                     // any reason, and a core left asleep could not be woken by a lower one
                     cpu.waiting = false;
-                    if cpu.mie_enabled() && (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff > cpu.mil.max(cpu.mintthresh) { return clic_take(cpu, bus, line, pc); }
+                    if cpu.machine_irq_enabled() && (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff > cpu.mil.max(cpu.mintthresh) { return clic_take(cpu, bus, line, pc); }
                 }
             } else {
                 cpu.waiting = false;
-                if cpu.mie_enabled() {
+                if cpu.machine_irq_enabled() {
                     cpu.insn_count += 1; cpu.cycle_count += 1;
                     cpu.trap(0x8000_0000 | line, 0, pc);
                     return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(line)), control: None };
@@ -123,9 +123,14 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     }
 
     bus.note_pc(pc);
-    let bytes = match bus.fetch(pc) {
-        Ok(b) => b,
-        Err(_) => {
+    let fetch = if cpu.pmp.allows(pc, 2, EXECUTE, cpu.user_mode) {
+        bus.fetch(pc)
+    } else {
+        Err(Fault::Unmapped)
+    };
+    let bytes = match fetch {
+        Ok(b) if cpu.pmp.allows(pc, if b[0] & 3 == 3 { 4 } else { 2 }, EXECUTE, cpu.user_mode) => b,
+        _ => {
             cpu.insn_count += 1; cpu.cycle_count += 1;
             cpu.trap(exc::INSN_ACCESS_FAULT, pc, pc);
             return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Exception(exc::INSN_ACCESS_FAULT)), control: None };
@@ -145,12 +150,17 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
 }
 
 #[inline]
-pub fn exec_insn<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> { exec_insn_inline(cpu, bus, i, pc) }
+pub fn exec_insn<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
+    if cpu.user_data_access() || cpu.pmp.has_active_rules() {
+        return exec_insn_inline::<_, true>(cpu, bus, i, pc);
+    }
+    exec_insn_inline::<_, false>(cpu, bus, i, pc)
+}
 
 /// `exec_insn`, inlined where it is called: the block loop (`block::run`), whose dispatch is the
 /// whole cost of an instruction. The interpreter's step keeps the inlining the compiler chooses.
 #[inline(always)]
-pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
+pub(crate) fn exec_insn_inline<B: Bus, const PMP: bool>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
     use Op::*;
     let next = pc.wrapping_add(i.len as u32);
     let a = cpu.get(i.rs1);
@@ -267,7 +277,7 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
         Bset => cpu.set(i.rd, a | (1 << (b & 31))),
         Bseti => cpu.set(i.rd, a | (1 << (immu & 31))),
 
-        CmPush | CmPop | CmPopret | CmPopretz => return zcmp_stack(cpu, bus, i, pc),
+        CmPush | CmPop | CmPopret | CmPopretz => return zcmp_stack::<_, PMP>(cpu, bus, i, pc),
         CmMvsa01 => { let (a0, a1) = (cpu.x[10], cpu.x[11]); cpu.set(i.rs1, a0); cpu.set(i.rs2, a1); }
         CmMva01s => { let (s1, s2) = (cpu.get(i.rs1), cpu.get(i.rs2)); cpu.x[10] = s1; cpu.x[11] = s2; }
 
@@ -281,13 +291,25 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
         | EspMovxWSarBytes | EspMovxRSarBytes | EspMovxWFftBitWidth | EspMovxRFftBitWidth => return crate::pie::exec(cpu, bus, i, pc),
         EspLpSetup | EspLpSetupi | EspLpStarti | EspLpEndi | EspLpCount | EspLpCounti => return crate::hwlp::exec(cpu, i, pc),
 
-        Ecall => { cpu.trap(exc::ECALL_M, 0, pc); return Err(Trap::Exception(exc::ECALL_M)); }
+        Ecall => {
+            let cause = if cpu.user_mode { exc::ECALL_U } else { exc::ECALL_M };
+            cpu.trap(cause, 0, pc);
+            return Err(Trap::Exception(cause));
+        }
         Ebreak => { cpu.trap(exc::BREAKPOINT, pc, pc); return Err(Trap::Ebreak(pc)); }
+        Mret if cpu.user_mode => {
+            cpu.trap(exc::ILLEGAL_INSN, i.raw, pc);
+            return Err(Trap::Exception(exc::ILLEGAL_INSN));
+        }
         Mret => { cpu.mret(); return Ok(()); }
         Wfi => { cpu.waiting = true; }
 
         Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => {
             let n = immu;
+            if cpu.user_mode && n & 0x300 != 0 {
+                cpu.trap(exc::ILLEGAL_INSN, i.raw, pc);
+                return Err(Trap::Exception(exc::ILLEGAL_INSN));
+            }
             // fflags/frm/fcsr are FP state: illegal with FS = Off. EXT_ILL does not flag these on the
             // P4 rev < 3 (ESP-IDF v5.5.3 `components/riscv/vectors.S` decodes mtval for them
             // instead); on rev >= 3 it does (`Cpu::ext_ill_all_fp`).
@@ -325,7 +347,7 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
 /// writes any, so a fault leaves the registers and sp untouched.
 #[cold]
 #[inline(never)]
-fn zcmp_stack<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
+fn zcmp_stack<B: Bus, const PMP: bool>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
     use crate::decode::{rlist_reg, rlist_regs};
     let (sp, n) = (cpu.x[2], rlist_regs(i.rs2 as u32));
     let adj = i.imm as u32;

@@ -8,6 +8,7 @@
 
 use crate::bus::Bus;
 use crate::decode::{pie_q, pie_qw, pie_rm, pie_sat, Insn, Op};
+use crate::pmp::ProtectedBus;
 use crate::state::{exc, ext_ill, Cpu};
 use emu_core::Trap;
 
@@ -62,6 +63,7 @@ pub fn round_shr(p: u64, s: u32, rm: u32) -> (u64, bool) {
 
 /// Load 16 bytes at `ad`: from `ad & !15` in force-alignment mode, else as the bytes are.
 fn load128<B: Bus>(cpu: &Cpu, bus: &mut B, ad: u32) -> Result<u128, u32> {
+    let mut bus = ProtectedBus::<_, true>::new(cpu, bus);
     let mut b = [0u8; 16];
     if cpu.pie_cfg & CFG_MIS_LD == 0 {
         let base = ad & !15;
@@ -73,6 +75,7 @@ fn load128<B: Bus>(cpu: &Cpu, bus: &mut B, ad: u32) -> Result<u128, u32> {
 }
 
 fn store128<B: Bus>(cpu: &Cpu, bus: &mut B, ad: u32, v: u128) -> Result<(), u32> {
+    let mut bus = ProtectedBus::<_, true>::new(cpu, bus);
     let b = v.to_le_bytes();
     if cpu.pie_cfg & CFG_MIS_ST == 0 {
         let base = ad & !15;
@@ -231,6 +234,7 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         // TRM 4.7.2.285: one halfword (address force-aligned to 2, TRM 4.4.3.1) in all eight lanes,
         // rs1 += imm
         EspVldbc16Ip => {
+            let mut bus = ProtectedBus::<_, true>::new(cpu, bus);
             let r = if cpu.pie_cfg & CFG_MIS_LD == 0 { bus.read16(a & !1).map_err(|_| a & !1) }
                     else { bus.read8(a).and_then(|l| Ok(l as u16 | (bus.read8(a.wrapping_add(1))? as u16) << 8)).map_err(|_| a) };
             let h = match r { Ok(h) => h, Err(f) => { cpu.trap(exc::LOAD_ACCESS_FAULT, f, pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); } };
@@ -240,7 +244,7 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         // TRM 4.7.2.287: one force-aligned word broadcast over all four 32-bit lanes.
         EspVldbc32Ip => {
             let addr = a & !3;
-            let word = access!(bus.read32(addr), exc::LOAD_ACCESS_FAULT, addr) as i32;
+            let word = access!(ProtectedBus::<_, true>::new(cpu, bus).read32(addr), exc::LOAD_ACCESS_FAULT, addr) as i32;
             cpu.q[q10] = map32(|_| word);
             cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
         }
@@ -271,6 +275,7 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
             cpu.set(i.rs1, a.wrapping_add(i.imm as u32));
         }
         EspLdXaccIp | EspStUXaccIp => {
+            let mut bus = ProtectedBus::<_, true>::new(cpu, bus);
             let lo = a & !7;
             let hi = lo + 4;
             if i.op == EspLdXaccIp {

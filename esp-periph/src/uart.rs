@@ -51,14 +51,42 @@ impl UartLayout {
 }
 
 // ------------------------------------------------------------------ UART
-pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64> }
+pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, rs485: bool, timed_rx: bool, rx_timeout_at: Option<u64>, p4_pending: Option<[Option<u32>; P4_SYNC_REGS.len()]>, p4_lp: bool, capture_tx: bool }
+
+// ESP32-P4 TRM UART register map and ESP-IDF v5.5.4 P4 hw_ver1 uart_reg.h /
+// lp_uart_reg.h: UART0–4 and LP_UART have the same *_SYNC offsets.
+const P4_SYNC_REGS: [u32; 12] = [0x14, 0x20, 0x2c, 0x3c, 0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x64];
+
 impl Uart {
-    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None } }
+    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0, rs485: false, timed_rx: false, rx_timeout_at: None, p4_pending: None, p4_lp: false, capture_tx: true } }
+    pub fn new_p4(low_power: bool, capture_tx: bool) -> Self {
+        // ESP-IDF v5.5.4: P4 UART0-4 share these fields with C6; LP_UART has
+        // narrower FIFO fields and no HP auto-baud register bank.
+        let layout = if low_power {
+            UartLayout { thrhd_mask: 0x1f, rxfifo_cnt_mask: 0x1f, autobaud_en: 0, ..UartLayout::C6 }
+        } else {
+            UartLayout::C6
+        };
+        let mut uart = Self::new(layout);
+        uart.p4_pending = Some([None; P4_SYNC_REGS.len()]);
+        uart.p4_lp = low_power;
+        uart.capture_tx = capture_tx;
+        uart
+    }
+
+    fn rx_capacity(&self) -> usize {
+        if self.p4_lp { 16 } else { RX_FIFO_SIZE }
+    }
+
+    fn rx_field_shift(&self) -> u32 {
+        if self.p4_lp { 3 } else { 0 }
+    }
+
     /// Bytes from the host into the receive FIFO; what does not fit is dropped and flagged RXFIFO_OVF.
     pub fn host_input(&mut self, data: &[u8]) {
         if self.autobaud_on() { self.edges = self.edges.saturating_add(9 * data.len() as u32).min(0x3ff); }
         for &b in data {
-            if self.rx.len() >= RX_FIFO_SIZE { self.int_raw |= INT_RXFIFO_OVF; break; }
+            if self.rx.len() >= self.rx_capacity() { self.int_raw |= INT_RXFIFO_OVF; break; }
             self.rx.push_back(b);
         }
         self.refresh_rx_full();
@@ -101,7 +129,7 @@ impl Uart {
     pub fn has_queued(&self) -> bool { !self.queue.is_empty() }
     fn pump(&mut self, max: usize) -> usize {
         let mut moved = 0;
-        while moved < max && self.rx.len() < RX_FIFO_SIZE {
+        while moved < max && self.rx.len() < self.rx_capacity() {
             let Some(b) = self.queue.pop_front() else { break };
             self.rx.push_back(b);
             moved += 1;
@@ -118,7 +146,7 @@ impl Uart {
     /// only accrues while a byte could move, so a full FIFO holds the line and no burst follows when it drains.
     /// Returns whether any byte moved (the receive interrupt level may have changed).
     pub fn advance(&mut self, cycles: u64, cpu_hz: u64, baud: Option<u32>) -> bool {
-        if self.queue.is_empty() || self.rx.len() >= RX_FIFO_SIZE { self.credit = 0; return false; }
+        if self.queue.is_empty() || self.rx.len() >= self.rx_capacity() { self.credit = 0; return false; }
         let per_byte = Self::cycles_per_byte(cpu_hz, baud);
         self.credit += cycles;
         let due = (self.credit / per_byte) as usize;
@@ -130,13 +158,15 @@ impl Uart {
     /// CPU cycles until `advance` would release the next queued byte, or None when nothing can move (no queue, or a full
     /// FIFO that only a read can open). An idle core must not be fast-forwarded past it.
     pub fn input_deadline(&self, cpu_hz: u64, baud: Option<u32>) -> Option<u64> {
-        if self.queue.is_empty() || self.rx.len() >= RX_FIFO_SIZE { return None; }
+        if self.queue.is_empty() || self.rx.len() >= self.rx_capacity() { return None; }
         Some(Self::cycles_per_byte(cpu_hz, baud).saturating_sub(self.credit).max(1))
     }
     /// CONF1 rxfifo_full_thrhd (the layout says how wide); the silicon reset value is 0x60, a
     /// driver that wants every byte sets 1. RXFIFO_FULL is a level here: it stays raised while the count is at or
     /// over the threshold, so a driver that clears it before draining is woken again.
-    fn rx_full_threshold(&self) -> usize { ((self.ram.read(0x24) & self.layout.thrhd_mask) as usize).max(1) }
+    fn rx_full_threshold(&self) -> usize {
+        (((self.ram.read(0x24) >> self.rx_field_shift()) & self.layout.thrhd_mask) as usize).max(1)
+    }
     /// RXFIFO_FULL follows the FIFO level on classic silicon: it falls when a read leaves fewer bytes than the threshold,
     /// without software writing INT_CLR. The mask ROM's UART interrupt handler relies on it: when the other UART of the
     /// pair interrupts, it only reads that UART's FIFO and never clears the interrupt. (`refresh_rx_full` still re-raises it
@@ -161,7 +191,7 @@ impl Uart {
         let (n, d) = if denominator == 0 { (integer, 1) } else { (integer * denominator + numerator, denominator) };
         Some((source * 16 * d / (n * uart_div)) as u32)
     }
-    pub fn clock_config(&self) -> u32 { self.ram.read(0x78) }
+    pub fn clock_config(&self) -> u32 { self.ram.read(if self.p4_lp { 0x88 } else { 0x78 }) }
     pub fn rx_pending(&self) -> usize { self.rx.len() }
     /// Classic ESP32 has a 20-bit divider and selects APB or the 1 MHz reference tick.
     /// ESP-IDF v5.5.4: components/soc/esp32/register/soc/uart_reg.h
@@ -187,6 +217,11 @@ impl Uart {
         (core / 115_200).saturating_sub(1).min(0xfff)
     }
     pub fn read(&mut self, off: u32) -> u32 {
+        if let Some(pending) = &self.p4_pending {
+            if let Some(index) = P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+                if let Some(value) = pending[index] { return value; }
+            }
+        }
         match off {
             o if self.layout.autobaud_en != 0 && o >= self.layout.autobaud_regs && o <= self.layout.autobaud_regs + 8 => {
                 if o == self.layout.autobaud_regs + 8 { self.edges }                            // RXD_CNT
@@ -205,15 +240,34 @@ impl Uart {
             0x4 => self.int_raw,
             0x8 => self.int_raw & self.int_ena,
             0xc => self.int_ena,
-            0x1c => 0xe000_c000 | (self.rx.len() as u32 & self.layout.rxfifo_cnt_mask),   // STATUS: rxfifo_cnt, tx count 0, TXD/RTSN/DSRN idle levels as on silicon
+            0x1c => 0xe000_c000 | ((self.rx.len() as u32 & self.layout.rxfifo_cnt_mask) << self.rx_field_shift()),   // STATUS: rxfifo_cnt, tx count 0, TXD/RTSN/DSRN idle levels as on silicon
             0x98 => 0,                              // REG_UPDATE (C6 and later): the driver sets it and spins until hardware clears it
             _ => self.ram.read(off),
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
+        if let Some(pending) = &mut self.p4_pending {
+            if off == 0x98 {
+                if v & 1 != 0 {
+                    let updates = std::mem::take(pending);
+                    for (reg, value) in P4_SYNC_REGS.into_iter().zip(updates) {
+                        if let Some(value) = value { self.write_active(reg, value); }
+                    }
+                }
+                return;
+            }
+            if let Some(index) = P4_SYNC_REGS.iter().position(|&reg| reg == off) {
+                pending[index] = Some(v);
+                return;
+            }
+        }
+        self.write_active(off, v);
+    }
+
+    fn write_active(&mut self, off: u32, v: u32) {
         match off {
             0x0 => {
-                self.tx_out.push(v as u8);
+                if self.capture_tx { self.tx_out.push(v as u8); }
                 self.int_raw |= INT_TX_DONE;
             }
             0xc => self.int_ena = v,
@@ -299,6 +353,25 @@ impl EnaLatency {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p4_sync_registers_commit_together() {
+        for low_power in [false, true] {
+            let mut uart = Uart::new_p4(low_power, true);
+            for off in P4_SYNC_REGS {
+                uart.write(off, off);
+                assert_eq!(uart.read(off), off);
+                assert_eq!(uart.ram.read(off), 0);
+            }
+            uart.write(0x98, 2); // REG_UPDATE bit is clear.
+            assert_eq!(uart.ram.read(0x64), 0);
+            uart.write(0x98, 1);
+            for off in P4_SYNC_REGS {
+                assert_eq!(uart.ram.read(off), off);
+            }
+            assert_eq!(uart.read(0x98), 0);
+        }
+    }
     #[test]
     fn s3_pin_rx_timeout_expires_after_the_last_complete_character() {
         let mut uart = Uart::new(UartLayout::S3);

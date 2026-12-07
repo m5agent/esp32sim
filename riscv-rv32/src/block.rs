@@ -167,7 +167,7 @@ impl Cpu {
     fn irq_acts(&self) -> bool {
         match self.irq {
             None => false,
-            Some(line) => self.mie_enabled() && (!self.clic || (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff > self.mil.max(self.mintthresh)),
+            Some(line) => self.machine_irq_enabled() && (!self.clic || (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff > self.mil.max(self.mintthresh)),
         }
     }
 }
@@ -327,7 +327,15 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
     // and the interrupt test still passes: nothing in it could change either.
     let mut again: Option<Entry> = None;
     while used < budget {
-        let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+        let pmp_active = cpu.pmp.has_active_rules();
+        let e = if again.is_some() {
+            again.take()
+        } else if cpu.waiting || cpu.irq_acts() || cpu.user_data_access() || (pmp_active && !cpu.pmp.machine_code_page(cpu.pc)) {
+            None
+        } else {
+            let pc = cpu.pc;
+            lookup(cpu, bus, pc)
+        };
         let Some(e) = e else {
             used += 1;
             match step_one(cpu, bus) {
@@ -365,7 +373,9 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
             bus.note_pc(pc);
             cpu.insn_count += 1; cpu.cycle_count += 1;
             done += 1;
-            if let Err(t) = exec_insn_inline(cpu, bus, &i, pc) { return (used + done, Some(t)); }
+            let result = if pmp_active { exec_insn_inline::<_, true>(cpu, bus, &i, pc) }
+                         else { exec_insn_inline::<_, false>(cpu, bus, &i, pc) };
+            if let Err(t) = result { return (used + done, Some(t)); }
             cpu.retired_count += 1;
             // a hardware loop's back-edge after its last instruction, as `step_outcome` takes it;
             // the rest of the block is then not where execution goes
