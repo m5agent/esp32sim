@@ -300,6 +300,12 @@ impl Cpu {
     #[inline(always)]
     pub(crate) fn supports_user_mode(&self) -> bool { self.misa & (1 << 20) != 0 }
 
+    fn is_pmp_csr(&self, n: u32) -> bool {
+        let entries = if self.clic_std { 32 } else { 16 };
+        self.supports_user_mode()
+            && ((0x3a0..0x3a0 + entries / 4).contains(&n) || (0x3b0..0x3b0 + entries).contains(&n))
+    }
+
     pub(crate) fn user_data_access(&self) -> bool {
         self.user_mode || (self.supports_user_mode()
             && self.mstatus & (mstatus::MPP | (1 << 17)) == 1 << 17)
@@ -318,7 +324,7 @@ impl Cpu {
     pub fn read_csr(&mut self, n: u32) -> u32 {
         use csr::*;
         match n {
-            0x3a0..=0x3a3 | 0x3b0..=0x3bf if self.supports_user_mode() => self.pmp.read(n),
+            _ if self.is_pmp_csr(n) => self.pmp.read(n),
             MSTATUS => self.mstatus,
             MISA => self.misa,
             MIE => self.mie,
@@ -362,7 +368,7 @@ impl Cpu {
         match n {
             // FS is writable and SD read-only on a core with F; without F, mstatus keeps whatever
             // was written, as it always has on the C3 and C6.
-            0x3a0..=0x3a3 | 0x3b0..=0x3bf if self.supports_user_mode() => self.pmp.write(n, v),
+            _ if self.is_pmp_csr(n) => self.pmp.write(n, v),
             MSTATUS if self.has_f() => {
                 let sd = if v & mstatus::FS == mstatus::FS_DIRTY { mstatus::SD } else { 0 };
                 self.mstatus = (v & !mstatus::SD) | sd;

@@ -4,8 +4,8 @@ use crate::bus::{Bus, Fault};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Pmp {
-    configs: [u8; 16],
-    addresses: [u32; 16],
+    configs: [u8; 32],
+    addresses: [u32; 32],
     locked: bool,
 }
 
