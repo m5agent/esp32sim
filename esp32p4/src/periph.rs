@@ -797,7 +797,7 @@ impl Peripherals {
     /// GPIO_STRAP_REG reads 0x30F, SPI fast flash boot (include/soc/boot_mode.h).
     pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
         Peripherals {
-            uart: std::array::from_fn(|_| Uart::new_p4()), usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
+            uart: std::array::from_fn(|i| Uart::new_p4(i == 5)), usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
             timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
@@ -1020,9 +1020,15 @@ mod tests {
             p.write32(base + 0x14, 400);
             assert_eq!(p.read32(base + 0x14), 400);
             assert_eq!(p.uart[i].baud(3 << 20, 0), None);
+            let rx_count = if i == 5 { 1 << 3 } else { 1 };
+            p.uart[i].host_input(b"x");
+            p.write32(base + 0x20, 1 << 22); // CONF0_SYNC resets RX FIFO when applied.
+            p.write32(base + 0x98, 0);
+            assert_eq!(p.read32(base + 0x1c) & 0xff, rx_count);
             p.write32(base + 0x64, 0x119);
             p.write32(base + 0x98, 1);
             assert_eq!(p.read32(base + 0x98), 0, "UART at {base:#x}");
+            assert_eq!(p.read32(base + 0x1c) & 0xff, 0);
             assert_eq!(p.read32(base + 0x64), 0x119);
             assert_eq!(p.uart[i].baud(3 << 20, 0), Some(100_000));
         }
