@@ -22,7 +22,7 @@
 //!   faults and all.
 use crate::bus::Bus;
 use crate::decode::{decode_for, Comp, Insn, Op};
-use crate::exec::{exec_insn, exec_insn_inline, step_outcome, Trap};
+use crate::exec::{exec_insn_inline, step_outcome, Trap};
 use crate::jit::{Code, Ctx, Jit, NoCode, REGION_PAGE_SIZE, STOP, TRAP};
 use crate::pmp::EXECUTE;
 use crate::state::Cpu;
@@ -385,7 +385,8 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
             bus.note_pc(pc);
             cpu.insn_count += 1; cpu.cycle_count += 1;
             done += 1;
-            let result = if pmp_active { exec_insn(cpu, bus, &i, pc) } else { exec_insn_inline(cpu, bus, &i, pc) };
+            let result = if pmp_active { exec_insn_inline::<_, true>(cpu, bus, &i, pc) }
+                         else { exec_insn_inline::<_, false>(cpu, bus, &i, pc) };
             if let Err(t) = result { return (used + done, Some(t)); }
             cpu.retired_count += 1;
             // a hardware loop's back-edge after its last instruction, as `step_outcome` takes it;

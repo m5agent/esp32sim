@@ -1,6 +1,7 @@
 //! Physical memory protection for the ESP32-P4 HP cores.
 
 use crate::bus::{Bus, Fault};
+use crate::state::Cpu;
 
 pub(crate) const READ: u8 = 1;
 pub(crate) const WRITE: u8 = 2;
@@ -12,14 +13,17 @@ const NA4: u8 = 0x10;
 const NAPOT: u8 = 0x18;
 const LOCK: u8 = 0x80;
 const XL: u8 = 0x20;
+const RWX: u8 = READ | WRITE | EXECUTE;
 // ESP32-P4 TRM §2.10.1: 128-byte regions, with pmpaddr expressed in 4-byte words.
 const GRAIN_MASK: u32 = 31;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Pmp {
     configs: [u8; 32],
     addresses: [u32; 32],
     enabled: u32,
+    bounds: [(u64, u64); 32],
+    machine_restricted: Option<(u64, u64)>,
 }
 
 impl Pmp {
@@ -63,24 +67,14 @@ impl Pmp {
                     new &= !2; // Reserved R=0, W=1 encoding.
                 }
                 *cfg = new;
-                let bit = 1 << index;
-                self.enabled = (self.enabled & !bit) | (u32::from(new & MODE != 0) << index);
             }
         }
-    }
-
-    pub fn has_active_rules(&self) -> bool {
-        self.enabled != 0
-    }
-
-    pub fn allows(&self, addr: u32, len: u64, permission: u8, user: bool) -> bool {
-        let start = u64::from(addr);
-        let end = start + len;
-        let mut enabled = self.enabled;
-        while enabled != 0 {
-            let index = enabled.trailing_zeros() as usize;
-            enabled &= enabled - 1;
-            let cfg = self.configs[index];
+        // A write to pmpaddr can also change the lower bound of the next TOR entry.
+        // Rebuild in CSR order so the access scan preserves first-overlap priority.
+        self.enabled = 0;
+        self.machine_restricted = None;
+        for (index, &cfg) in self.configs.iter().enumerate() {
+            if cfg & MODE == 0 { continue; }
             let encoded = self.addresses[index];
             let (lo, hi) = if cfg & MODE == TOR {
                 let previous = index.checked_sub(1).map_or(0, |i| self.addresses[i]);
@@ -91,7 +85,41 @@ impl Pmp {
                 let base = (u64::from(encoded) << 2) & !(size - 1);
                 (base, base + size)
             };
-            if lo < hi && start < hi && end > lo {
+            if lo >= hi { continue; }
+            self.bounds[index] = (lo, hi);
+            self.enabled |= 1 << index;
+            if cfg & LOCK != 0 && cfg & RWX != RWX {
+                self.machine_restricted = Some(match self.machine_restricted {
+                    Some((start, end)) => (lo.min(start), hi.max(end)),
+                    None => (lo, hi),
+                });
+            }
+        }
+    }
+
+    pub fn has_active_rules(&self) -> bool {
+        self.enabled != 0
+    }
+
+    #[inline]
+    pub fn allows(&self, addr: u32, len: u64, permission: u8, user: bool) -> bool {
+        if self.enabled == 0 { return !user; }
+        let start = u64::from(addr);
+        let end = start + len;
+        // A single grain cannot partially overlap a region, even if an unlocked
+        // entry has priority. Larger accesses still need the first-overlap check.
+        if !user && (start ^ (end - 1)) < u64::from((GRAIN_MASK + 1) << 2)
+            && self.machine_restricted.is_none_or(|(lo, hi)| end <= lo || start >= hi)
+        {
+            return true;
+        }
+        let mut enabled = self.enabled;
+        while enabled != 0 {
+            let index = enabled.trailing_zeros() as usize;
+            enabled &= enabled - 1;
+            let (lo, hi) = self.bounds[index];
+            if start < hi && end > lo {
+                let cfg = self.configs[index];
                 return start >= lo && end <= hi
                     && ((!user && cfg & LOCK == 0) || cfg & permission == permission);
             }
@@ -100,34 +128,65 @@ impl Pmp {
     }
 }
 
-pub(crate) struct ProtectedBus<'a, B> {
-    pub bus: &'a mut B,
-    pub pmp: Pmp,
-    pub user: bool,
+/// Borrow the current PMP only for the data access, before the instruction can
+/// mutate or trap the CPU. No copy is needed on the interpreter or JIT path.
+pub(crate) struct ProtectedBus<'cpu, 'bus, B, const PMP: bool = true> {
+    cpu: &'cpu Cpu,
+    bus: &'bus mut B,
 }
 
 macro_rules! access {
     ($read:ident, $write:ident, $ty:ty, $len:literal) => {
-        fn $read(&mut self, addr: u32) -> Result<$ty, Fault> {
-            if !self.pmp.allows(addr, $len, READ, self.user) { return Err(Fault::Unmapped); }
+        #[inline]
+        pub fn $read(&mut self, addr: u32) -> Result<$ty, Fault> {
+            if PMP && !self.cpu.data_access_allowed(addr, $len, READ) { return Err(Fault::Unmapped); }
             self.bus.$read(addr)
         }
-        fn $write(&mut self, addr: u32, value: $ty) -> Result<(), Fault> {
-            if !self.pmp.allows(addr, $len, WRITE, self.user) { return Err(Fault::Unmapped); }
+        #[inline]
+        pub fn $write(&mut self, addr: u32, value: $ty) -> Result<(), Fault> {
+            if PMP && !self.cpu.data_access_allowed(addr, $len, WRITE) { return Err(Fault::Unmapped); }
             self.bus.$write(addr, value)
         }
     };
 }
 
-impl<B: Bus> Bus for ProtectedBus<'_, B> {
+impl<'cpu, 'bus, B: Bus, const PMP: bool> ProtectedBus<'cpu, 'bus, B, PMP> {
+    #[inline]
+    pub fn new(cpu: &'cpu Cpu, bus: &'bus mut B) -> Self { Self { cpu, bus } }
+
     access!(read8, write8, u8, 1);
     access!(read16, write16, u16, 2);
     access!(read32, write32, u32, 4);
+}
 
-    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.bus.fetch(pc) }
-    fn note_code_page(&mut self, page: u32) { self.bus.note_code_page(page); }
-    fn reserve(&mut self, addr: u32) { self.bus.reserve(addr); }
-    fn reservation_held(&mut self, addr: u32) -> bool { self.bus.reservation_held(addr) }
-    fn defer_access(&mut self, addr: u32) -> bool { self.bus.defer_access(addr) }
-    fn defer_armed(&self) -> bool { self.bus.defer_armed() }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_bounds_keep_tor_updates_and_first_overlap() {
+        let mut pmp = Pmp::default();
+        pmp.write(0x3b0, 0x1000 >> 2, false);
+        pmp.write(0x3b1, 0x1100 >> 2, false);
+        pmp.write(0x3b2, (0x1000 >> 2) | 63, false); // 512-byte NAPOT.
+        pmp.write(0x3a0, (u32::from(TOR | READ) << 8) | (u32::from(NAPOT | LOCK) << 16), false);
+
+        assert!(pmp.allows(0x1080, 4, WRITE, false)); // First match is unlocked.
+        assert!(!pmp.allows(0x1080, 4, WRITE, true));
+        assert!(!pmp.allows(0x1100, 4, READ, false)); // Locked NAPOT denies.
+        assert!(!pmp.allows(0x10fe, 4, READ, false)); // Partial first overlap.
+        assert!(pmp.allows(0x1200, 4, READ, false)); // Outside both entries.
+
+        // pmpaddr0 is OFF, but it supplies the lower bound for entry 1.
+        pmp.write(0x3b0, 0x1080 >> 2, false);
+        assert!(!pmp.allows(0x1000, 4, READ, false));
+        assert!(pmp.allows(0x1080, 4, READ, true));
+
+        // Even with no locked denial, a straddling access can partially match.
+        let mut pmp = Pmp::default();
+        pmp.write(0x3b0, 0x1080 >> 2, false);
+        pmp.write(0x3a0, u32::from(TOR | RWX), false);
+        assert!(pmp.allows(0x107c, 4, READ, false));
+        assert!(!pmp.allows(0x107e, 4, READ, false));
+    }
 }

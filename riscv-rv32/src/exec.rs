@@ -2,7 +2,7 @@
 
 use crate::bus::{Bus, Fault};
 use crate::decode::{decode_for, Insn, Op};
-use crate::pmp::EXECUTE;
+use crate::pmp::{ProtectedBus, EXECUTE};
 use crate::state::{csr, exc, ext_ill, Cpu};
 use emu_core::{CacheOperation, ControlEvent, ControlEventKind, StepKind, StepOutcome};
 
@@ -10,7 +10,7 @@ pub use emu_core::Trap;
 
 macro_rules! ld {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $pc:expr) => {
-        match $bus.$f($addr) {
+        match ProtectedBus::<_, PMP>::new($cpu, $bus).$f($addr) {
             Ok(v) => v,
             Err(_) => { $cpu.trap(exc::LOAD_ACCESS_FAULT, $addr, $pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); }
         }
@@ -18,7 +18,7 @@ macro_rules! ld {
 }
 macro_rules! st {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $v:expr, $pc:expr) => {
-        if $bus.$f($addr, $v).is_err() {
+        if ProtectedBus::<_, PMP>::new($cpu, $bus).$f($addr, $v).is_err() {
             $cpu.trap(exc::STORE_ACCESS_FAULT, $addr, $pc);
             return Err(Trap::Exception(exc::STORE_ACCESS_FAULT));
         }
@@ -151,17 +151,16 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
 
 #[inline]
 pub fn exec_insn<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
-    let user = cpu.user_data_access();
-    if user || cpu.pmp.has_active_rules() {
-        return exec_insn_inline(cpu, &mut crate::pmp::ProtectedBus { bus, pmp: cpu.pmp, user }, i, pc);
+    if cpu.user_data_access() || cpu.pmp.has_active_rules() {
+        return exec_insn_inline::<_, true>(cpu, bus, i, pc);
     }
-    exec_insn_inline(cpu, bus, i, pc)
+    exec_insn_inline::<_, false>(cpu, bus, i, pc)
 }
 
 /// `exec_insn`, inlined where it is called: the block loop (`block::run`), whose dispatch is the
 /// whole cost of an instruction. The interpreter's step keeps the inlining the compiler chooses.
 #[inline(always)]
-pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
+pub(crate) fn exec_insn_inline<B: Bus, const PMP: bool>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
     use Op::*;
     let next = pc.wrapping_add(i.len as u32);
     let a = cpu.get(i.rs1);
@@ -278,7 +277,7 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
         Bset => cpu.set(i.rd, a | (1 << (b & 31))),
         Bseti => cpu.set(i.rd, a | (1 << (immu & 31))),
 
-        CmPush | CmPop | CmPopret | CmPopretz => return zcmp_stack(cpu, bus, i, pc),
+        CmPush | CmPop | CmPopret | CmPopretz => return zcmp_stack::<_, PMP>(cpu, bus, i, pc),
         CmMvsa01 => { let (a0, a1) = (cpu.x[10], cpu.x[11]); cpu.set(i.rs1, a0); cpu.set(i.rs2, a1); }
         CmMva01s => { let (s1, s2) = (cpu.get(i.rs1), cpu.get(i.rs2)); cpu.x[10] = s1; cpu.x[11] = s2; }
 
@@ -348,7 +347,7 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
 /// writes any, so a fault leaves the registers and sp untouched.
 #[cold]
 #[inline(never)]
-fn zcmp_stack<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
+fn zcmp_stack<B: Bus, const PMP: bool>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
     use crate::decode::{rlist_reg, rlist_regs};
     let (sp, n) = (cpu.x[2], rlist_regs(i.rs2 as u32));
     let adj = i.imm as u32;
