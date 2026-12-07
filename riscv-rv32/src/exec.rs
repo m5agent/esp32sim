@@ -151,7 +151,7 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
 #[inline]
 pub fn exec_insn<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(), Trap> {
     let user = cpu.user_data_access();
-    if user || cpu.pmp.has_locked_rules() {
+    if user || cpu.pmp.has_active_rules() {
         return exec_insn_inline(cpu, &mut crate::pmp::ProtectedBus { bus, pmp: cpu.pmp, user }, i, pc);
     }
     exec_insn_inline(cpu, bus, i, pc)

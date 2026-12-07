@@ -327,7 +327,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
     // and the interrupt test still passes: nothing in it could change either.
     let mut again: Option<Entry> = None;
     while used < budget {
-        let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() || cpu.user_data_access() || cpu.pmp.has_locked_rules() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+        let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() || cpu.user_data_access() || cpu.pmp.has_active_rules() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
         let Some(e) = e else {
             used += 1;
             match step_one(cpu, bus) {

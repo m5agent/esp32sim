@@ -76,6 +76,7 @@ pub mod mstatus {
     pub const MIE: u32 = 1 << 3;
     pub const MPIE: u32 = 1 << 7;
     pub const MPP: u32 = 3 << 11;
+    pub const MPRV: u32 = 1 << 17;
     /// FP unit status, Off/Initial/Clean/Dirty, and SD = some state Dirty (RISC-V privileged ISA
     /// v1.13, "Extension Context Status in mstatus Register"). Modelled only on a core with F.
     pub const FS: u32 = 3 << 13;
@@ -306,9 +307,16 @@ impl Cpu {
             && ((0x3a0..0x3a0 + entries / 4).contains(&n) || (0x3b0..0x3b0 + entries).contains(&n))
     }
 
+    fn legal_mpp(&self, status: u32) -> u32 {
+        if self.supports_user_mode() && !matches!(status & mstatus::MPP, 0 | mstatus::MPP) {
+            return (status & !mstatus::MPP) | (self.mstatus & mstatus::MPP);
+        }
+        status
+    }
+
     pub(crate) fn user_data_access(&self) -> bool {
         self.user_mode || (self.supports_user_mode()
-            && self.mstatus & (mstatus::MPP | (1 << 17)) == 1 << 17)
+            && self.mstatus & (mstatus::MPP | mstatus::MPRV) == mstatus::MPRV)
     }
 
     pub(crate) fn enter_machine(&mut self) {
@@ -368,10 +376,10 @@ impl Cpu {
         match n {
             // FS is writable and SD read-only on a core with F; without F, mstatus keeps whatever
             // was written, as it always has on the C3 and C6.
-            _ if self.is_pmp_csr(n) => self.pmp.write(n, v),
+            _ if self.is_pmp_csr(n) => self.pmp.write(n, v, self.clic_std),
             MSTATUS if self.has_f() => {
                 let sd = if v & mstatus::FS == mstatus::FS_DIRTY { mstatus::SD } else { 0 };
-                self.mstatus = (v & !mstatus::SD) | sd;
+                self.mstatus = (self.legal_mpp(v) & !mstatus::SD) | sd;
                 // XS is read-only, the PIE and HWLP states' mirror
                 if self.has_pie() || self.has_hwlp() { self.update_xs(); }
             }
@@ -396,7 +404,7 @@ impl Cpu {
             // MPP and MPIE are mstatus's own bits seen through mcause (CLIC specification, "mcause")
             MCAUSE if self.clic_mode() => {
                 self.mcause = v & (mcause::INTERRUPT | mcause::MINHV | mcause::MPIL | mcause::CODE);
-                self.mstatus = (self.mstatus & !(mstatus::MPP | mstatus::MPIE)) | ((v & mcause::MPP) >> 17) | ((v & mcause::MPIE) >> 20);
+                self.mstatus = self.legal_mpp((self.mstatus & !(mstatus::MPP | mstatus::MPIE)) | ((v & mcause::MPP) >> 17) | ((v & mcause::MPIE) >> 20));
             }
             MCAUSE => self.mcause = v,
             MTVAL => self.mtval = v,
@@ -460,7 +468,7 @@ impl Cpu {
         if self.supports_user_mode() {
             self.user_mode = self.mstatus & mstatus::MPP == 0;
             self.mstatus &= !mstatus::MPP;
-            if self.user_mode { self.mstatus &= !(1 << 17); }
+            if self.user_mode { self.mstatus &= !mstatus::MPRV; }
         }
         self.pc = self.mepc;
     }

@@ -1091,7 +1091,7 @@ fn hwlp_off_traps_and_the_csrs_alias() {
 fn p4_user_traps_and_return_agree_in_step_and_run() {
     for block in [false, true] {
         // mret; ecall; csrr a0,mstatus; lw a0,0(a1)
-        let mut ram = FlatRam::new(BASE, 64);
+        let mut ram = FlatRam::new(BASE, 256);
         ram.mem[..16].copy_from_slice(&asm("30200073 00000073 30002573 0005a503"));
         let mut cpu = Cpu::new_esp32p4();
         let mut next = |cpu: &mut Cpu| {
@@ -1100,11 +1100,11 @@ fn p4_user_traps_and_return_agree_in_step_and_run() {
         cpu.pc = BASE;
         cpu.mtvec = BASE;
         cpu.mepc = BASE + 4;
-        cpu.mstatus = mstatus::MPIE | (1 << 17);
-        cpu.write_csr(0x3b0, (BASE >> 2) | 7); // first 64 bytes, NAPOT
+        cpu.mstatus = mstatus::MPIE | mstatus::MPRV;
+        cpu.write_csr(0x3b0, (BASE >> 2) | 15); // first 128 bytes, NAPOT
         cpu.write_csr(0x3a0, 0x1d); // read and execute
         assert_eq!(next(&mut cpu), Ok(()));
-        assert_eq!(cpu.mstatus & (mstatus::MPP | (1 << 17)), 0);
+        assert_eq!(cpu.mstatus & (mstatus::MPP | mstatus::MPRV), 0);
         assert_eq!(next(&mut cpu), Err(Trap::Exception(8)));
         assert_eq!((cpu.mepc, cpu.mcause, cpu.mstatus & mstatus::MPP), (BASE + 4, 8, 0));
         cpu.mepc += 4;
@@ -1112,12 +1112,65 @@ fn p4_user_traps_and_return_agree_in_step_and_run() {
         assert_eq!(next(&mut cpu), Err(Trap::Exception(2)));
         assert_eq!(cpu.mstatus & mstatus::MPP, 0);
         cpu.mepc += 4;
-        cpu.x[11] = BASE + 64;
+        cpu.x[11] = BASE + 128;
         assert_eq!(next(&mut cpu), Ok(()));
         assert_eq!(next(&mut cpu), Err(Trap::Exception(5)));
-        assert_eq!(cpu.mtval, BASE + 64);
+        assert_eq!(cpu.mtval, BASE + 128);
         cpu.pc = BASE + 4; // the handler is privileged
         assert_eq!(next(&mut cpu), Err(Trap::Exception(11)));
         assert_eq!(cpu.mstatus & mstatus::MPP, mstatus::MPP);
+        assert_eq!(next(&mut cpu), Ok(())); // MPP=M returns to M-mode.
+        assert_eq!(cpu.mstatus & mstatus::MPP, 0);
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(11)));
+        cpu.write_csr(csr::MSTATUS, 0);
+        cpu.mepc = BASE + 128;
+        assert_eq!(next(&mut cpu), Ok(()));
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(1))); // Unmatched U-mode fetch.
+        assert_eq!(cpu.mtval, BASE + 128);
+    }
+}
+
+#[test]
+fn p4_pmp_tor_lock_and_mprv_apply_in_step_and_run() {
+    for block in [false, true] {
+        // lw a0,0(a1); sw a0,0(a1)
+        let mut ram = FlatRam::new(BASE, 256);
+        ram.mem[..8].copy_from_slice(&asm("0005a503 00a5a023"));
+        let mut cpu = Cpu::new_esp32p4_rev3();
+        let mut next = |cpu: &mut Cpu| {
+            if block { cpu.run(&mut ram, 1).1.map_or(Ok(()), Err) } else { step(cpu, &mut ram) }
+        };
+        cpu.write_csr(0x3b0, u32::MAX);
+        assert_eq!(cpu.read_csr(0x3b0), !31);
+        cpu.write_csr(0x3a0, 0x17);
+        assert_eq!(cpu.read_csr(0x3a0), 7, "P4 does not support NA4");
+
+        cpu.write_csr(0x3b0, (BASE + 128) >> 2);
+        cpu.write_csr(0x3b1, (BASE + 256) >> 2);
+        cpu.write_csr(0x3a0, 0x8900); // locked, read-only TOR entry 1
+        cpu.write_csr(0x3b0, 0);
+        cpu.write_csr(0x3b1, 0);
+        cpu.write_csr(0x3a0, 0);
+        assert_eq!(cpu.read_csr(0x3b0), (BASE + 128) >> 2);
+        assert_eq!(cpu.read_csr(0x3b1), (BASE + 256) >> 2);
+        assert_eq!(cpu.read_csr(0x3a0), 0x8900);
+
+        cpu.pc = BASE;
+        cpu.x[11] = BASE + 128;
+        cpu.write_csr(csr::MSTATUS, mstatus::MPRV);
+        assert_eq!(next(&mut cpu), Ok(())); // M-mode fetch, U-mode load inside TOR.
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(7)));
+        assert_eq!(cpu.mtval, BASE + 128);
+        assert_eq!(cpu.mstatus & mstatus::MPP, mstatus::MPP);
+
+        cpu.pc = BASE;
+        cpu.x[11] = BASE + 124;
+        cpu.write_csr(csr::MSTATUS, mstatus::MPRV);
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(5))); // Unmatched U-mode load.
+
+        cpu.pc = BASE + 4;
+        cpu.x[11] = BASE + 128;
+        cpu.write_csr(csr::MSTATUS, mstatus::MPP);
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(7))); // Lock applies in M-mode too.
     }
 }

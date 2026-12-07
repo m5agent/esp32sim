@@ -8,8 +8,8 @@
 //! (`decode::ISA_XESPPIE`). The S31 and P4 cores have
 //! Espressif's hardware loops (`decode::ISA_HWLP`, `hwlp`).
 //!
-//! Machine mode only, no MMU, no D extension. The C3 and C6 have no F, and decode its encodings
-//! as illegal.
+//! Machine mode, with user mode and PMP on P4 HP cores. No MMU or D extension. The C3 and C6
+//! have no F and decode its encodings as illegal.
 //! Interrupts are *not* the standard `mie`/`mip` external-interrupt model: the C3 routes 62
 //! peripheral sources through its own interrupt matrix onto 31 CPU lines and vectors each one
 //! separately (`mtvec` in vectored mode), so the SoC hands us the pending line and we take it.
