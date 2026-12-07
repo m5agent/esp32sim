@@ -94,8 +94,8 @@ fn bump_flash(ver: &mut [u32], mmu: &[u32; MMU_ENTRIES], off: usize, n: usize) {
 /// their cached or uncached addresses. Caches are not modelled, so a DMA access sees what the
 /// cores wrote. A write moves the code versions of what it wrote (`ver`).
 struct DmaView<'a> { l2mem: &'a mut [u8], psram: &'a mut [u8], mmu: &'a [u32; MMU_ENTRIES], ver: &'a mut [u32] }
-/// HP UART0/1 FIFO registers (IDF v5.5.4 components/soc/esp32p4/register/soc/reg_base.h).
-const UART_FIFOS: [u32; 2] = [0x500c_a000, 0x500c_b000];
+/// HP UART0–4 and LP UART FIFO registers (IDF v5.5.4 components/soc/esp32p4/register/soc/reg_base.h).
+const UART_FIFOS: [u32; 6] = [0x500c_a000, 0x500c_b000, 0x500c_c000, 0x500c_d000, 0x500c_e000, 0x5012_1000];
 
 impl DmaView<'_> {
     /// The memory at `addr` and how many bytes of it are contiguous there, with where its code

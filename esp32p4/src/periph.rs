@@ -52,6 +52,8 @@ pub mod src {
     /// ETS_SDIO_HOST_INTR_SOURCE: the SDMMC host
     pub const SDIO_HOST: usize = 23;
     pub const UART0: usize = 31; pub const UART1: usize = 32;
+    pub const UART2: usize = 33; pub const UART3: usize = 34; pub const UART4: usize = 35;
+    pub const LP_UART: usize = 16;
     pub const TG0_T0: usize = 46; pub const TG0_T1: usize = 47;
     pub const TG1_T0: usize = 49; pub const TG1_T1: usize = 50;
     pub const SYSTIMER_TARGET0: usize = 53;
@@ -65,7 +67,7 @@ pub mod src {
     pub fn name(s: usize) -> &'static str {
         match s {
             USB_SERIAL_JTAG => "USB_SERIAL_JTAG", SDIO_HOST => "SDIO_HOST", GPSPI2 => "SPI2", I2C0 => "I2C0", I2C1 => "I2C1", LEDC => "LEDC",
-            I2S0 => "I2S0", I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+            I2S0 => "I2S0", I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", LP_UART => "LP_UART", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
             USB_OTG => "USB_OTG", _ => "?",
@@ -609,7 +611,7 @@ pub struct Peripherals {
     pub dw_dma: crate::dsi::DwDma,
     pub dma2d: esp_periph::dma2d::Dma2d,
     pub ppa: esp_periph::ppa::Ppa,
-    pub uart: [Uart; 2],
+    pub uart: [Uart; 6],
     pub usb: UsbSerialJtag,
     pub systimer: SystimerP4,
     pub timg: [TimerGroup; 2],
@@ -717,6 +719,10 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1];
     0x500ca "UART0" (uart[0]) => [src::UART0];
     0x500cb "UART1" (uart[1]) => [src::UART1];
+    0x500cc "UART2" (uart[2]) => [src::UART2];
+    0x500cd "UART3" (uart[3]) => [src::UART3];
+    0x500ce "UART4" (uart[4]) => [src::UART4];
+    0x50121 "LP_UART" (uart[5]) => [src::LP_UART];
     0x500d0 "SPI2" (spi2) => [src::GPSPI2];
     0x500d2 "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
     0x500d3 "LEDC" (ledc) => [src::LEDC];
@@ -791,7 +797,7 @@ impl Peripherals {
     /// GPIO_STRAP_REG reads 0x30F, SPI fast flash boot (include/soc/boot_mode.h).
     pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
         Peripherals {
-            uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
+            uart: std::array::from_fn(|_| Uart::new(UartLayout::C6)), usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
             timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
@@ -1006,6 +1012,17 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uart_config_update_completes_on_every_controller() {
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        for base in [0x500c_a000, 0x500c_b000, 0x500c_c000, 0x500c_d000, 0x500c_e000, 0x5012_1000] {
+            p.write32(base + 0x64, 0x119);
+            p.write32(base + 0x98, 1);
+            assert_eq!(p.read32(base + 0x98), 0, "UART at {base:#x}");
+            assert_eq!(p.read32(base + 0x64), 0x119);
+        }
+    }
 
     /// I2S1 TX on the P4's field layout and clock: 16-bit mono (BITS_MOD 18:14, MONO bit 6) is 2
     /// bytes a frame, not 4; the rate comes from HP_SYS_CLKRST PERI_CLK_CTRL15-17. 16 kHz from
