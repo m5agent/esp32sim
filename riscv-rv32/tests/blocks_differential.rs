@@ -419,7 +419,8 @@ fn p4_cached_machine_code_checks_pmp_fetch_load_and_store() {
         cpu.x[11] = DATA;
         let instructions = [i_type(0x03, 2, 10, 11, 0), j_type(0, 0), s_type(2, 11, 10, 0), j_type(0, 0)];
         let offset = (CODE - RAM) as usize;
-        for (bytes, insn) in bus.ram[offset..offset + 16].chunks_exact_mut(4).zip(instructions) {
+        let (words, _) = bus.ram[offset..offset + 16].as_chunks_mut::<4>();
+        for (bytes, insn) in words.iter_mut().zip(instructions) {
             bytes.copy_from_slice(&insn.to_le_bytes());
         }
 
