@@ -85,6 +85,51 @@ fn a_source_outside_sram_never_completes() {
     assert_eq!(dst(&mut bus), [0; 16]);
 }
 
+fn hex16(s: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() { *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap(); }
+    out
+}
+
+/// `r_swap_buf(dst, src, 16)`: copy the source forward into the destination backward.
+fn swap_buf(src: [u8; 16]) -> [u8; 16] {
+    let mut out = src;
+    out.reverse();
+    out
+}
+
+/// Bluetooth Core Vol 3 Part H, Appendix D `e()` sample, through the byte order the controller
+/// library actually uses. `ble_ll_hci_le_encrypt` carries each 128-bit value least significant
+/// octet first (HCI order), calls `r_swap_buf` on the key and plaintext, runs the block, and calls
+/// `r_swap_buf` again on the result. After the first swap the block's SRAM holds the
+/// memory-order block, so the engine's AES input is the specification's byte string.
+#[test]
+fn core_spec_e_sample_through_the_hci_byte_order() {
+    let key = hex16("4c68384139f574d836bcf34e9dfb01bf");
+    let plaintext = hex16("0213243546576879acbdcedfe0f10213");
+    let ciphertext = hex16("99ad1b5226a37e3e058e3b8e27c2c666");
+
+    let hci_key = swap_buf(key);
+    let hci_plaintext = swap_buf(plaintext);
+    let block_key = swap_buf(hci_key);            // what the block receives after the first swap
+    let block_plaintext = swap_buf(hci_plaintext);
+    assert_eq!((block_key, block_plaintext), (key, plaintext));
+
+    // Without that first swap the block would be handed HCI order and produce another block.
+    assert_ne!(bus_output(hci_plaintext, hci_key), ciphertext);
+
+    let mut bus = bus_with_plaintext(block_plaintext);
+    encrypt(&mut bus, block_key);
+    assert_eq!(dst(&mut bus), ciphertext, "the block's memory-order result");
+    assert_eq!(swap_buf(dst(&mut bus)), swap_buf(ciphertext), "the HCI event after the second swap");
+}
+
+fn bus_output(plaintext: [u8; 16], key: [u8; 16]) -> [u8; 16] {
+    let mut bus = bus_with_plaintext(plaintext);
+    encrypt(&mut bus, key);
+    dst(&mut bus)
+}
+
 /// The device is mounted inside the modem block without covering MODEM_SYSCON's own registers,
 /// which start at 0x600A9800.
 #[test]
