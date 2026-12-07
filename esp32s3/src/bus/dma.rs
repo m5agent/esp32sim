@@ -786,63 +786,174 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
-    /// LCD RGB output: consume the GDMA out-channel bound to LCD (trigger 5) at the panel's pixel rate,
-    /// assemble frames, publish each completed frame to the board and raise LCD_VSYNC.
-    /// LCD RGB output. The LCD engine's async FIFO (16 words) is kept full ahead of the pixel clock,
-    /// so a DMA link restart mid-frame (the RGB driver skips LCD_FIFO_PRESERVE_SIZE_PX pixels then)
-    /// behaves as on silicon. Frames are published to the board and raise LCD_VSYNC.
+    /// Clock the S3 RGB scanout in the same deferred CPU-cycle domain as RMT.
+    /// Blanking advances the beam without popping GDMA bytes (TRM v1.8 §29.4.1).
+    #[cold]
     pub(super) fn dma_lcd_step(&mut self, cycles: u64) {
-        if !self.periph.lcd_cam.lcd_running() { return; }
-        let (ha, va, bpp, frame_cycles) = self.periph.lcd_cam.lcd_geometry();
-        let frame_bytes = (ha * va * bpp) as usize;
-        if frame_bytes == 0 { return; }
-        const FIFO_BYTES: usize = 17 * 2;
-        self.periph.lcd_cam.lcd_acc += cycles;
-        let due = (self.periph.lcd_cam.lcd_acc as u128 * frame_bytes as u128 / frame_cycles as u128) as usize;
-        if due < 512 { return; }
-        self.periph.lcd_cam.lcd_acc = 0;
-        let log = self.periph.lcd_cam.lcd_log;
-        // 1) top the FIFO up from DMA so that it holds `due` + lookahead bytes
-        if let Some(ch) = self.periph.gdma.out_channel_for(5) {
-            let mut want = (due + FIFO_BYTES).saturating_sub(self.periph.lcd_cam.lcd_fifo.len());
-            let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
-            while want > 0 {
-                let c = self.periph.gdma.out[ch];
-                if !c.running || c.desc == 0 { break; }
-                let Ok((_, d)) = walk.read(self, c.desc) else { self.fail_dma_out(ch); break };
-                let (length, eof, buf, next) = (d.length, d.eof, d.buf, d.next);
-                let remaining = length.saturating_sub(c.buf_pos) as usize;
-                if remaining == 0 {
-                    if log { eprintln!("[lcd] desc {:#010x} done (buf {:#010x} len {} eof {}) -> next {:#010x}", c.desc, buf, length, eof, next); }
-                    let ch_ref = &mut self.periph.gdma.out[ch];
-                    self.irq_dirty = true;
-                    ch_ref.int_raw |= 1 << 0;
-                    if eof { ch_ref.int_raw |= 1 << 1; ch_ref.eof_desc = c.desc; }
-                    if next == 0 { ch_ref.running = false; ch_ref.desc = 0; ch_ref.int_raw |= 1 << 3; break; }
-                    ch_ref.desc = next; ch_ref.buf_pos = 0;
-                    continue;
+        let lcd = &mut self.periph.lcd_cam;
+        if !lcd.lcd_running() { return; }
+        let phase = lcd.rgb.phase;
+        let pclk = lcd.rgb.active.pclk_hz;
+        let credit = phase + cycles * pclk;
+        let dots = credit / CPU_HZ;
+        lcd.rgb.phase = credit % CPU_HZ;
+        if dots == 0 { return; }
+
+        let tick_start = self.cycles.saturating_sub(cycles);
+        let cycle_at = |elapsed: u64| tick_start + (elapsed * CPU_HZ).saturating_sub(phase).div_ceil(pclk);
+        let mut elapsed = 0;
+        while elapsed < dots {
+            let rgb = &self.periph.lcd_cam.rgb;
+            let t = rgb.active;
+            let (x, y) = (rgb.x, rgb.y);
+            let end = x + u32::try_from((dots - elapsed).min(u64::from(t.next_dot(y, x) - x))).unwrap();
+            self.lcd_rgb_levels_at(cycle_at(elapsed), t.signals(y, x));
+            let active = t.active_line(y) && (t.hb..t.data_end()).contains(&x);
+            if active && t.dout() {
+                self.lcd_rgb_pixels((end - x) as usize * t.bytes_per_sample());
+            }
+            elapsed += u64::from(end - x);
+            if active && end == t.data_end() {
+                self.finish_lcd_rgb_line(cycle_at(elapsed));
+            }
+            let rgb = &mut self.periph.lcd_cam.rgb;
+            rgb.x = end;
+            if end == t.ht {
+                rgb.x = 0;
+                rgb.y += 1;
+                if rgb.y == t.vt {
+                    self.finish_lcd_rgb_frame(cycle_at(elapsed));
+                    // Timing/clock updates take effect on a frame boundary.
+                    // Any fractional credit from a changed clock belongs to the old frame.
+                    if !self.periph.lcd_cam.lcd_running() || self.periph.lcd_cam.rgb.active.pclk_hz != pclk { break; }
                 }
-                let take = remaining.min(want);
-                let mut bytes = Vec::with_capacity(take);
-                if self.append_mapped_bytes(buf.wrapping_add(c.buf_pos), take, &mut bytes).is_err() {
-                    self.fail_dma_out(ch); break;
-                }
-                self.periph.lcd_cam.lcd_fifo.extend(bytes);
-                self.periph.gdma.out[ch].buf_pos += take as u32;
-                want -= take;
             }
         }
-        // 2) the panel consumes `due` bytes from the FIFO
-        let n = due.min(self.periph.lcd_cam.lcd_fifo.len());
-        for _ in 0..n { let b = self.periph.lcd_cam.lcd_fifo.pop_front().unwrap(); self.periph.lcd_cam.lcd_line.push(b); }
-        while self.periph.lcd_cam.lcd_line.len() >= frame_bytes {
-            let frame = std::mem::take(&mut self.periph.lcd_cam.lcd_line);
-            self.board.lcd_frame(ha, va, &frame[..frame_bytes]);
-            if frame.len() > frame_bytes { self.periph.lcd_cam.lcd_line.extend_from_slice(&frame[frame_bytes..]); }
-            self.periph.lcd_cam.lcd_frames += 1;
-            self.periph.lcd_cam.int_raw |= 1 << 0;                                    // LCD_VSYNC_INT
-            self.irq_dirty = true;
+        let lcd = &self.periph.lcd_cam;
+        if lcd.lcd_running() {
+            let rgb = &lcd.rgb;
+            self.lcd_rgb_levels_at(cycle_at(elapsed), rgb.active.signals(rgb.y, rgb.x));
         }
+    }
+
+    fn lcd_rgb_pins(&mut self) -> esp_soc::board::LcdRgbPins {
+        *self.periph.lcd_cam.rgb.pins.get_or_insert_with(|| {
+            // IDF v5.5.2 soc/esp32s3/include/soc/gpio_sig_map.h.
+            let routes = esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux);
+            let mask = |signal| routes.output_pins(signal).fold(0, |mask, pin| mask | (1 << pin));
+            esp_soc::board::LcdRgbPins {
+                data: std::array::from_fn(|bit| mask(133 + bit as u32)),
+                de: mask(150), hsync: mask(151), vsync: mask(152), pclk: mask(154),
+            }
+        })
+    }
+
+    fn lcd_rgb_levels_at(&mut self, cycle: u64, levels: esp_soc::board::LcdRgbLevels) {
+        if self.periph.lcd_cam.rgb.last_levels == Some(levels) { return; }
+        self.periph.lcd_cam.rgb.last_levels = Some(levels);
+        if self.board.uses_lcd_rgb_pins() {
+            let pins = self.lcd_rgb_pins();
+            self.board.lcd_rgb_levels(cycle, &pins, levels);
+        }
+    }
+
+    fn finish_lcd_rgb_line(&mut self, cycle: u64) {
+        let rgb = &mut self.periph.lcd_cam.rgb;
+        let t = rgb.active;
+        let mut line = std::mem::take(&mut rgb.line);
+        let complete = rgb.line_valid && line.len() == t.width as usize * t.bytes_per_sample();
+        rgb.frame_valid &= complete;
+        rgb.line_valid = true;
+        if complete {
+            let wide = t.bytes_per_sample() == 2;
+            if t.user & (1 << if wide { 22 } else { 19 }) != 0 {
+                for pair in line.as_chunks_mut::<2>().0 { pair.swap(0, 1); }
+            }
+            if t.user & (1 << 21) != 0 {
+                for byte in &mut line { *byte = byte.reverse_bits(); }
+                if wide { for pair in line.as_chunks_mut::<2>().0 { pair.swap(0, 1); } }
+            }
+            if wide { rgb.frame.extend_from_slice(&line); }
+        }
+        if self.board.uses_lcd_rgb_pins() {
+            let pins = self.lcd_rgb_pins();
+            let symbols = if complete { &line[..] } else { &[] };
+            self.board.lcd_rgb_line(cycle, &pins, (8 * t.bytes_per_sample()) as u8, symbols);
+        }
+        line.clear();
+        self.periph.lcd_cam.rgb.line = line;
+    }
+
+    fn finish_lcd_rgb_frame(&mut self, cycle: u64) {
+        let lcd = &mut self.periph.lcd_cam;
+        let rgb = &mut lcd.rgb;
+        let t = rgb.active;
+        if t.vb + t.height <= t.vt && t.hb + t.width <= t.ht && t.dout() && rgb.frame_valid {
+            if t.bytes_per_sample() == 2 { self.board.lcd_frame(t.width, t.height, &rgb.frame); }
+            lcd.lcd_frames += 1;
+        }
+        // LCD_LL_EVENT_VSYNC_END marks the completed RGB frame. A streaming
+        // producer can restart/reconfigure its DMA at this boundary (IDF
+        // v5.5.2 esp_lcd_panel_rgb.c). TRANS_DONE terminates finite output.
+        lcd.int_raw |= 1;
+        let repeat = lcd.ram.read(0x18) & (1 << 25) != 0;
+        if !repeat {
+            lcd.int_raw |= 1 << 1;
+            lcd.lcd_user &= !(1 << 27);
+        }
+        rgb.next_frame();
+        if rgb.active.pclk_hz != t.pclk_hz { rgb.phase = 0; }
+        self.irq_dirty = true;
+        if !repeat { self.lcd_rgb_levels_at(cycle, t.idle); }
+    }
+
+    fn lcd_rgb_pixels(&mut self, want: usize) {
+        // Preserve the hardware FIFO lookahead across an RGB GDMA link restart.
+        // IDF v5.5.2 esp_lcd_panel_rgb.c: LCD_FIFO_PRESERVE_SIZE_PX (17 halfwords).
+        const FIFO_BYTES: usize = 17 * 2;
+        self.fill_lcd_rgb_fifo(want + FIFO_BYTES);
+        let rgb = &mut self.periph.lcd_cam.rgb;
+        let available = want.min(rgb.fifo.len());
+        rgb.line_valid &= available == want;
+        rgb.line.extend(rgb.fifo.drain(..available));
+    }
+
+    fn fill_lcd_rgb_fifo(&mut self, target: usize) {
+        let Some(ch) = self.periph.gdma.out_channel_for(5) else { return; };
+        let mut want = target.saturating_sub(self.periph.lcd_cam.rgb.fifo.len());
+        if want == 0 { return; }
+        let mut bytes = std::mem::take(&mut self.periph.lcd_cam.rgb.dma_bytes);
+        let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
+        while want > 0 {
+            let c = self.periph.gdma.out[ch];
+            if c.desc == 0 { break; }
+            let Ok((_, d)) = walk.read(self, c.desc) else { self.fail_dma_out(ch); break };
+            if c.conf1 & (1 << 12) != 0 && !d.owner_dma {
+                self.fail_dma_out(ch);
+                break;
+            }
+            let take = (d.length.saturating_sub(c.buf_pos) as usize).min(want);
+            let before = bytes.len();
+            if take != 0 && self.append_mapped_bytes(d.buf.wrapping_add(c.buf_pos), take, &mut bytes).is_err() {
+                bytes.truncate(before);
+                self.fail_dma_out(ch);
+                break;
+            }
+            let out = &mut self.periph.gdma.out[ch];
+            out.buf_pos += take as u32;
+            want -= take;
+            if out.buf_pos == d.length {
+                self.irq_dirty = true;
+                out.int_raw |= 1;
+                if d.eof { out.int_raw |= 1 << 1; out.eof_desc = c.desc; }
+                out.desc = d.next;
+                out.buf_pos = 0;
+                if out.desc == 0 { out.running = false; out.int_raw |= 1 << 3; break; }
+            }
+        }
+        let rgb = &mut self.periph.lcd_cam.rgb;
+        rgb.fifo.extend(bytes.drain(..));
+        rgb.dma_bytes = bytes;
     }
 
     fn scatter_dma_in(&mut self, ch: usize, data: &[u8], eof_bytes: Option<u32>, finish: bool) -> Result<(), ()> {

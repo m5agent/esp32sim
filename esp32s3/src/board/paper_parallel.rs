@@ -1,10 +1,10 @@
 //! PaperDIY K159-B and PaperS3 C139. Wiring from the schematics and the
 //! M5GFX 28d47949 board descriptions. Display source: M5GFX Bus_EPD.inl.
 
-use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, Mutex}};
+use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, sync::{Arc, Mutex}};
 use esp_periph::{i2c::{I2cDevice, m5::{M5pm1, M5pm1State}}, sdmmc::{SdCard, SpiSdCard}};
 use esp_soc::{
-    board::{BoardEdge, BoardModel, LcdI80Pins, SpiPins, VirtualCycle},
+    board::{BoardEdge, BoardModel, LcdI80Pins, LcdRgbLevels, LcdRgbPins, SpiPins, VirtualCycle},
     devices::{bm8563::Bm8563, bmi270::Bmi270, et047tc1::Et047tc1,
               gt911::{Gt911, TouchState}, imu_motion::ImuMotion},
 };
@@ -32,6 +32,14 @@ impl I2cDevice for Clock {
     fn read(&mut self) -> u8 { self.0.borrow_mut().read() }
 }
 
+#[derive(Default)]
+struct RgbGate {
+    clocks: VecDeque<VirtualCycle>,
+    armed: bool,
+    latch_high: bool,
+    staged: bool,
+}
+
 pub struct PaperParallel {
     diy: bool,
     i2c: PaperI2c,
@@ -47,6 +55,7 @@ pub struct PaperParallel {
     output: u64,
     sd_selected: bool,
     panel_on: bool,
+    rgb_gate: RgbGate,
     padded_rows: u8,
     row_latched: bool,
     panel_dwell: Option<VirtualCycle>,
@@ -65,7 +74,7 @@ impl PaperParallel {
             touch_pending: Default::default(), touch_high: true,
             rtc: Rc::new(RefCell::new(Bm8563::new(CPU_HZ))),
             imu: Default::default(), sd: None, cycle: 0, output: 0,
-            sd_selected: false, panel_on: false, padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_terminal: None, panel_last_publish: None, panel_max_gap: 0, edges: Vec::new(),
+            sd_selected: false, panel_on: false, rgb_gate: Default::default(), padded_rows: 0, row_latched: false, panel_dwell: None, panel_idle: None, panel_terminal: None, panel_last_publish: None, panel_max_gap: 0, edges: Vec::new(),
         }
     }
 
@@ -78,6 +87,7 @@ impl PaperParallel {
         };
         let on = power && self.output & BOOST != 0;
         if self.panel_on && !on {
+            self.reset_rgb_gate();
             self.panel_dwell = None;
             self.clear_panel_publication();
             let version = self.panel.version;
@@ -85,6 +95,36 @@ impl PaperParallel {
             if self.panel.version != version { self.panel_last_publish = Some(self.cycle); }
         }
         self.panel_on = on;
+    }
+
+    fn reset_rgb_gate(&mut self) {
+        if self.rgb_gate.staged { self.panel.shift(&[]); }
+        self.rgb_gate.clocks.clear();
+        self.rgb_gate.armed = false;
+        self.rgb_gate.staged = false;
+    }
+
+    fn latch_panel_at(&mut self, cycle: VirtualCycle) {
+        self.panel_dwell = None;
+        let discharge = self.panel.pipeline_discharge_id();
+        let version = self.panel.version;
+        self.panel.latch();
+        self.row_latched = true;
+        self.arm_panel_idle(cycle);
+        self.notice_panel_discharge(discharge, cycle, true);
+        if self.panel.version != version { self.panel_last_publish = Some(cycle); }
+    }
+
+    fn gate_clock_rise(&mut self, cycle: VirtualCycle) {
+        if !self.panel_on { return; }
+        if self.output & SPV == 0 {
+            self.rgb_gate.armed = true;
+        } else if self.rgb_gate.armed {
+            // A few gate clocks precede DE and follow the last physical row.
+            // Two queued edges suffice to detect an extra step between latches.
+            if self.rgb_gate.clocks.len() == 2 { self.rgb_gate.clocks.pop_front(); }
+            self.rgb_gate.clocks.push_back(cycle);
+        }
     }
 
     fn clear_panel_publication(&mut self) {
@@ -167,6 +207,7 @@ impl BoardModel for PaperParallel {
             self.panel_dwell = None;
             self.panel_terminal = None;
             self.padded_rows = 0;
+            self.reset_rgb_gate();
             self.row_latched = true;
             // Measure the previous row before completing an inferred
             // discharge. That completion can re-arm the idle timer.
@@ -179,16 +220,65 @@ impl BoardModel for PaperParallel {
             self.panel.start_scan();
             self.notice_panel_discharge(discharge, cycle, false);
         }
+        if previous & CKV == 0 && self.output & CKV != 0 { self.gate_clock_rise(cycle); }
         if self.panel_on && previous & LE == 0 && self.output & LE != 0 {
-            self.panel_dwell = None;
-            let discharge = self.panel.pipeline_discharge_id();
-            let version = self.panel.version;
-            self.panel.latch();
-            self.row_latched = true;
-            self.arm_panel_idle(cycle);
-            self.notice_panel_discharge(discharge, cycle, true);
-            if self.panel.version != version { self.panel_last_publish = Some(cycle); }
+            self.latch_panel_at(cycle);
         }
+    }
+
+    fn uses_lcd_rgb_pins(&self) -> bool { true }
+    fn rmt_clock_pin(&self) -> Option<u8> { Some(18) }
+    fn rmt_clock_rise(&mut self, cycle: VirtualCycle) { self.gate_clock_rise(cycle); }
+
+    fn lcd_rgb_levels(&mut self, cycle: VirtualCycle, pins: &LcdRgbPins, levels: LcdRgbLevels) {
+        // HSYNC drives XLE; the positive edge latches the *previous* DE interval.
+        let high = pins.hsync & LE != 0 && levels.hsync;
+        let rising = !std::mem::replace(&mut self.rgb_gate.latch_high, high) && high;
+        if !rising || !self.panel_on || !self.rgb_gate.armed { return; }
+        let mut clocks = 0;
+        while self.rgb_gate.clocks.front().is_some_and(|&edge| edge <= cycle) {
+            self.rgb_gate.clocks.pop_front();
+            clocks += 1;
+        }
+        if self.rgb_gate.staged {
+            if clocks == 1 {
+                self.latch_panel_at(cycle);
+                self.rgb_gate.staged = false;
+            } else {
+                self.reset_rgb_gate();
+            }
+        }
+    }
+
+    fn lcd_rgb_line(&mut self, _cycle: VirtualCycle, pins: &LcdRgbPins, width: u8, samples: &[u8]) {
+        if !self.panel_on || !self.rgb_gate.armed || self.output & SPV == 0 { return; }
+        if width != 8 || pins.pclk & (1 << 16) == 0 || pins.de & SPH == 0 || pins.hsync & LE == 0
+            || !matches!(samples.len(), 240 | 241) || self.rgb_gate.staged
+        {
+            self.reset_rgb_gate();
+            return;
+        }
+
+        // Route the source data by board pin. EPDiy reverses the four 2-bit
+        // lane pairs in its matrix setup and prefixes one dummy byte to DE.
+        let mut source_bits = [0; 8];
+        for (i, &pin) in DATA.iter().enumerate() {
+            let Some(bit) = pins.data[..8].iter().position(|&mask| mask & (1 << pin) != 0) else {
+                self.reset_rgb_gate();
+                return;
+            };
+            source_bits[i] = bit;
+        }
+        let mut packed = [0; 240];
+        let payload = &samples[samples.len() - packed.len()..];
+        for (physical, &sample) in packed.iter_mut().zip(payload) {
+            for (out_bit, &in_bit) in source_bits.iter().enumerate() {
+                *physical |= ((sample >> in_bit) & 1) << out_bit;
+            }
+        }
+        self.panel.enable_pipelined_scan();
+        self.panel.shift(&packed);
+        self.rgb_gate.staged = true;
     }
 
     fn lcd_i80_data(&mut self, pins: LcdI80Pins, bytes: &[u8]) {
