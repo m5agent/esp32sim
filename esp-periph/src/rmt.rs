@@ -48,6 +48,47 @@ struct RawTxCapture {
     channels: [Vec<u32>; 4],
 }
 
+/// Opt-in clock observation for a board wired to an RMT TX pad. Offsets
+/// identify real rising edges in the current device tick, including looped TX.
+struct TxClock {
+    channel: usize,
+    invert: bool,
+    last: bool,
+    next_rise: Option<i64>,
+    rises: VecDeque<u64>,
+}
+
+impl TxClock {
+    fn reset(&mut self) {
+        self.last = self.invert;
+        self.next_rise = None;
+    }
+
+    fn advance(&mut self, cycles: i64) {
+        if let Some(left) = self.next_rise {
+            let remaining = left - cycles;
+            if remaining <= 0 {
+                self.rises.push_back((-remaining) as u64);
+                self.next_rise = None;
+            } else {
+                self.next_rise = Some(remaining);
+            }
+        }
+    }
+
+    fn symbol(&mut self, before_end: i64, first_high: bool, second_high: bool, first_cycles: i64, second_cycles: i64) {
+        let first = first_high ^ self.invert;
+        let second = second_high ^ self.invert;
+        if first && !self.last { self.rises.push_back(before_end as u64); }
+        if second_cycles != 0 && second && !first {
+            let remaining = first_cycles - before_end;
+            if remaining > 0 { self.next_rise = Some(remaining); }
+            else { self.rises.push_back((-remaining) as u64); }
+        }
+        self.last = if second_cycles == 0 { first } else { second };
+    }
+}
+
 pub struct Rmt {
     pub ch: [RmtTxCh; 4],
     pub mem: [u32; RMT_MEM_WORDS * 8],
@@ -60,11 +101,12 @@ pub struct Rmt {
     /// slot of the former `i64` clock ratio (now a `u8` after `running`), so `Rmt` keeps its layout.
     dma_fifo: Option<Box<DmaQueue>>,
     raw_tx_capture: Option<Box<RawTxCapture>>,
+    tx_clock: Option<Box<TxClock>>,
     running: u8,
     cpu_per_apb: u8,
 }
 impl Rmt {
-    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, raw_tx_capture: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
+    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, raw_tx_capture: None, tx_clock: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
     /// Capture actual consumed symbols for a board that needs pulse durations.
     /// Zero disables capture. Long frames are rejected in full by the reader.
     pub fn set_raw_tx_capture(&mut self, max_symbols: usize) {
@@ -79,6 +121,16 @@ impl Rmt {
         let symbols = self.raw_tx_capture.as_ref()?.channels.get(channel)?;
         (symbols.len() == consumed).then_some(symbols)
     }
+
+    pub fn observe_tx_clock(&mut self, route: Option<(usize, bool)>) {
+        if self.tx_clock.as_ref().map(|watch| (watch.channel, watch.invert)) == route { return; }
+        self.tx_clock = route.map(|(channel, invert)| Box::new(TxClock {
+            channel, invert, last: invert, next_rise: None, rises: VecDeque::new(),
+        }));
+    }
+
+    /// Pop a rising edge expressed in CPU cycles before the end of the last tick.
+    pub fn pop_tx_clock_rise(&mut self) -> Option<u64> { self.tx_clock.as_mut()?.rises.pop_front() }
 
     pub fn is_running(&self) -> bool { self.running != 0 }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
@@ -109,6 +161,9 @@ impl Rmt {
                     if let Some(trace) = &mut self.raw_tx_capture { trace.channels[n].clear(); }
                 }
                 if v & (1 << 7) != 0 { c.running = false; }                 // TX_STOP
+                if v & ((1 << 7) | 1) != 0 {
+                    if let Some(clock) = self.tx_clock.as_mut().filter(|clock| clock.channel == n) { clock.reset(); }
+                }
                 self.running = (self.running & !(1 << n)) | ((c.running as u8) << n);
             }
             0x78 => self.int_ena = v, 0x7c => self.int_raw &= !v,
@@ -126,6 +181,7 @@ impl Rmt {
     #[inline(always)]
     fn tick_tx<const DMA: bool>(&mut self, cycles: u64) {
         if !self.is_running() { return; }
+        if let Some(clock) = &mut self.tx_clock { clock.advance(cycles as i64); }
         for n in 0..4 {
             if !self.ch[n].running { continue; }
             if DMA && n == 3 && self.ch[n].conf0 & (1 << 25) != 0 {
@@ -197,6 +253,9 @@ impl Rmt {
             if let Some(trace) = &mut self.raw_tx_capture {
                 let symbols = &mut trace.channels[n];
                 if symbols.len() < trace.max_symbols { symbols.push(sym); }
+            }
+            if let Some(clock) = self.tx_clock.as_mut().filter(|clock| clock.channel == n) {
+                clock.symbol(c.acc_cycles, l0, l1, d0 * cycles_per_tick, d1 * cycles_per_tick);
             }
             c.acc_cycles -= (d0 + d1) * cycles_per_tick;
             c.rd += 1;

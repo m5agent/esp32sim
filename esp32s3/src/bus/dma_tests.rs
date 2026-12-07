@@ -23,6 +23,180 @@ fn arm_aes_input(bus: &mut SocBus, capacity: u32, next: u32) {
     ch.running = true; ch.peri_sel = 6; ch.desc = RX_DESC;
 }
 
+const LCD: u32 = 0x6004_1000;
+const GDMA: u32 = 0x6003_f000;
+
+fn tick_rgb(bus: &mut SocBus, cycles: u32) {
+    bus.tick(cycles);
+    bus.flush_ticks();
+}
+
+pub(super) fn start_rgb(bus: &mut SocBus, wide: bool, continuous: bool) {
+    for (addr, value) in [
+        (0x600c_001c, 1 << 8), (0x600c_0024, 0),
+        (LCD, 0xc100_0a01), // 240 MHz / 5 / 2 = 24 MHz; ten CPU cycles per dot.
+        (LCD + 0x1c, (1 << 31) | (4 << 21) | (1 << 11) | 1), // 5 lines, 2 active, 2 blank dots before DE.
+        (LCD + 0x20, (9 << 20) | (2 << 8)), // 10 dots per line, 3 active, one pre-active line.
+        (LCD + 0x24, 1 << 7), // HSYNC active high, VSYNC active low, one-dot/line pulses.
+        (LCD + 0x18, u32::from(continuous) << 25),
+        (LCD + 0x64, 3),
+        (LCD + 0x14, (1 << 27) | (1 << 24) | (u32::from(wide) << 23) | (1 << 20)),
+    ] { bus.write32(addr, value).unwrap(); }
+}
+
+#[derive(Default)]
+struct RgbCapture {
+    lines: Vec<(u64, u8, Vec<u8>)>,
+    levels: Vec<(u64, esp_soc::board::LcdRgbLevels)>,
+    frames: Vec<(u32, u32, Vec<u8>)>,
+}
+
+struct RgbProbe(std::rc::Rc<std::cell::RefCell<RgbCapture>>);
+
+impl esp_soc::board::BoardModel for RgbProbe {
+    fn name(&self) -> &'static str { "lcd-rgb-test" }
+    fn uses_lcd_rgb_pins(&self) -> bool { true }
+    fn lcd_rgb_levels(&mut self, cycle: u64, _: &esp_soc::board::LcdRgbPins, levels: esp_soc::board::LcdRgbLevels) {
+        self.0.borrow_mut().levels.push((cycle, levels));
+    }
+    fn lcd_rgb_line(&mut self, cycle: u64, _: &esp_soc::board::LcdRgbPins, width: u8, bytes: &[u8]) {
+        self.0.borrow_mut().lines.push((cycle, width, bytes.to_vec()));
+    }
+    fn lcd_frame(&mut self, w: u32, h: u32, bytes: &[u8]) {
+        self.0.borrow_mut().frames.push((w, h, bytes.to_vec()));
+    }
+}
+
+#[test]
+fn lcd_rgb_gdma_clocks_active_lines_and_finite_completion() {
+    for wide in [false, true] {
+        let mut bus = SocBus::new(1024, 0, [0; 6]);
+        let capture = std::rc::Rc::new(std::cell::RefCell::new(RgbCapture::default()));
+        bus.board = Box::new(RgbProbe(capture.clone()));
+        let stride = if wide { 2 } else { 1 };
+        let payload: Vec<_> = (1..=(6 * stride) as u8).collect();
+        bus.load_bytes(INPUT, &payload).unwrap();
+        // Deliberately split between samples/lines to exercise the GDMA FIFO.
+        let split = 3 * stride - 1;
+        let first = split as u32;
+        let second = (payload.len() - split) as u32;
+        m2m_desc(&mut bus, DESC, (1 << 31) | (first << 12) | first, INPUT, RX_DESC);
+        m2m_desc(&mut bus, RX_DESC, (3 << 30) | (second << 12) | second, INPUT + first, 0);
+        bus.write32(GDMA + 0xa8, 5).unwrap();
+        bus.write32(GDMA + 0x80, (1 << 21) | (DESC & 0xf_ffff)).unwrap();
+        start_rgb(&mut bus, wide, false);
+
+        tick_rgb(&mut bus, 149);
+        assert!(capture.borrow().lines.is_empty());
+        tick_rgb(&mut bus, 1);
+        assert_eq!(capture.borrow().lines[0], (150, (stride * 8) as u8, payload[..3 * stride].to_vec()));
+        tick_rgb(&mut bus, 100);
+        assert_eq!(capture.borrow().lines[1], (250, (stride * 8) as u8, payload[3 * stride..].to_vec()));
+        assert_eq!(bus.read32(GDMA + 0x88).unwrap(), RX_DESC);
+        assert_eq!(bus.read32(GDMA + 0x68).unwrap() & 0b1011, 0b1011);
+        {
+            let captured = capture.borrow();
+            let levels = |cycle| captured.levels.iter().find(|(event, _)| *event == cycle).unwrap().1;
+            assert!(!levels(0).vsync);
+            assert!(levels(100).hsync && levels(100).vsync);
+            assert!(!levels(110).hsync);
+            assert!(levels(120).de);
+            assert!(!levels(150).de);
+        }
+
+        tick_rgb(&mut bus, 249);
+        assert_eq!(bus.read32(LCD + 0x6c).unwrap(), 0);
+        assert!(capture.borrow().frames.is_empty());
+        tick_rgb(&mut bus, 1);
+        assert_eq!(bus.read32(LCD + 0x6c).unwrap(), 3);
+        assert_eq!(bus.periph.lcd_cam.lcd_frames, 1);
+        assert_eq!(bus.read32(LCD + 0x14).unwrap() & (1 << 27), 0);
+        if wide { assert_eq!(capture.borrow().frames.as_slice(), &[(3, 2, payload)]); }
+        bus.write32(LCD + 0x70, 3).unwrap();
+        tick_rgb(&mut bus, 500);
+        assert_eq!(bus.read32(LCD + 0x68).unwrap(), 0);
+        assert_eq!(capture.borrow().lines.len(), 2);
+    }
+}
+
+#[test]
+fn lcd_rgb_streaming_vsync_uses_pixel_time_and_keeps_start_set() {
+    let mut bus = bus_with_out(5, 8, DESC);
+    start_rgb(&mut bus, false, true);
+    for _ in 0..2 {
+        for _ in 0..499 { tick_rgb(&mut bus, 1); }
+        assert_eq!(bus.read32(LCD + 0x68).unwrap(), 0);
+        tick_rgb(&mut bus, 1);
+        assert_eq!(bus.read32(LCD + 0x68).unwrap(), 1);
+        assert_ne!(bus.read32(LCD + 0x14).unwrap() & (1 << 27), 0);
+        bus.write32(LCD + 0x70, 1).unwrap();
+    }
+    assert_eq!(bus.periph.lcd_cam.lcd_frames, 2);
+}
+
+#[test]
+fn lcd_rgb_and_rmt_drive_the_paper_panel_through_the_matrix() {
+    let mut bus = SocBus::new(16 << 20, 0, [0; 6]);
+    bus.board = crate::board::make_board("m5stack-papers3").unwrap();
+    bus.attach_board_devices();
+    let gpio = 0x6000_4000;
+    let rmt = 0x6001_6000;
+    for (pin, signal) in [
+        (8, 141), (10, 142), (9, 143), (11, 144), (7, 145), (12, 146), (6, 147), (14, 148),
+        (13, 150), (15, 151), (16, 154), (18, 82), (17, 256), (45, 256), (46, 256),
+    ] {
+        bus.write32(0x6000_9004 + pin * 4, 1 << 12).unwrap();
+        bus.write32(gpio + 0x554 + pin * 4, signal).unwrap();
+    }
+    bus.write32(gpio + 0x24, 1 << 17).unwrap();
+    bus.write32(gpio + 0x30, (1 << 13) | (1 << 14)).unwrap();
+    bus.write32(gpio + 0x14, (1 << 13) | (1 << 14)).unwrap();
+
+    for (addr, value) in [
+        (0x600c_001c, 1 << 8), (0x600c_0024, 0),
+        (LCD, 0xc100_0a01), (LCD + 0x1c, 0xc450_f806),
+        (LCD + 0x20, 0x1070_f001), (LCD + 0x24, 0x0102_0180),
+        (rmt + 0x8c0, 0x0032_803c), (rmt + 0x8c4, 0),
+        (rmt + 0xa4, 0x002c_4a00), // 549 periods of 11us, clock on GPIO18.
+        (GDMA + 0xa8, 5),
+    ] { bus.write32(addr, value).unwrap(); }
+
+    let lines = DRAM_LOW + 0x1000;
+    for pass in [true, true, true, false] {
+        let mut bytes = vec![0; 544 * 241];
+        if pass {
+            for line in bytes.as_chunks_mut::<241>().0.iter_mut().take(540) {
+                line[0] = 0xaa; // EPDiy dummy byte never reaches the pixel data.
+                line[1] = 1; // With the EPDiy routing, LCD D8 drives ET047TC1 DB6.
+            }
+        }
+        bus.load_bytes(lines, &bytes).unwrap();
+        for (i, part) in bytes.chunks(964).enumerate() {
+            let desc = DESC + 12 * i as u32;
+            let next = if (i + 1) * 964 == bytes.len() { 0 } else { desc + 12 };
+            let length = part.len() as u32;
+            m2m_desc(&mut bus, desc, (1 << 31) | (length << 12) | length, lines + i as u32 * 964, next);
+        }
+        bus.write32(LCD + 0x18, 1 << 27).unwrap();
+        bus.write32(GDMA + 0x80, (1 << 21) | (DESC & 0xf_ffff)).unwrap();
+        bus.write32(gpio + 0x8, 1 << 17).unwrap();
+        bus.write32(gpio + 0xc, 1 << 17).unwrap();
+        bus.write32(rmt + 0x24, 0x0002_0849).unwrap();
+        tick_rgb(&mut bus, 2640);
+        bus.write32(gpio + 0x8, 1 << 17).unwrap();
+        tick_rgb(&mut bus, 4080);
+        bus.write32(LCD + 0x14, 0x0b10_0000).unwrap();
+        // Stepping in separate bounded slices also exercises the RMT clock crossing.
+        for _ in 0..5700 { tick_rgb(&mut bus, 256); }
+    }
+    bus.write32(gpio + 0x18, 1 << 14).unwrap();
+    let (w, h, frame, version) = bus.board.display().unwrap();
+    assert_eq!((w, h), (540, 960));
+    assert!(version > 0);
+    assert_eq!(frame.iter().filter(|&&p| p == 0).count(), 540);
+    assert_eq!(frame.iter().filter(|&&p| p == 0xffff).count(), 540 * 959);
+}
+
 #[test]
 fn empty_streaming_descriptor_cycles_raise_error_and_stop() {
     for peripheral in [3, 4, 5] {
@@ -34,10 +208,8 @@ fn empty_streaming_descriptor_cycles_raise_error_and_stop() {
                 bus.dma_i2s_step(1);
             }
             _ => {
-                bus.periph.lcd_cam.lcd_user = 1 << 27;
-                bus.periph.lcd_cam.lcd_ctrl = 1 << 31;
-                bus.periph.lcd_cam.lcd_ctrl1 = 511 << 8;
-                bus.dma_lcd_step(1);
+                start_rgb(&mut bus, false, false);
+                tick_rgb(&mut bus, 130);
             }
         }
         assert!(!bus.periph.gdma.out[0].running, "peripheral {peripheral}");
@@ -195,10 +367,8 @@ fn streaming_dma_buffer_faults_raise_error_instead_of_emitting_zeros() {
             bus.dma_i2s_step(1);
             assert!(bus.periph.i2s0.pcm.is_empty());
         } else {
-            bus.periph.lcd_cam.lcd_user = 1 << 27;
-            bus.periph.lcd_cam.lcd_ctrl = 1 << 31;
-            bus.periph.lcd_cam.lcd_ctrl1 = 511 << 8;
-            bus.dma_lcd_step(1);
+            start_rgb(&mut bus, false, false);
+            tick_rgb(&mut bus, 130);
             assert_eq!(bus.periph.lcd_cam.lcd_frames, 0);
         }
         assert!(!bus.periph.gdma.out[0].running);

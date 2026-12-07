@@ -21,6 +21,16 @@ format from the pinned [FastEPD driver](https://github.com/bitbank2/FastEPD/blob
 Qualification requires several rows separated by LE. In both formats the
 first 240 bytes carry source pixels and the rest are padding.
 
+The same ET047TC1 model also accepts the RGB wiring used by EPDiy. LCD_CAM
+fetches each DE interval from GDMA trigger 5. The GPIO matrix maps the data
+lanes and routes PCLK, DE and HSYNC to XCL, XSTL and XLE. EPDiy uses
+LCD_DATA_OUT8–15 for its eight physical data wires. An HSYNC latch
+commits the previous source row after a CKV pulse from RMT or GPIO. The
+board checks SPV and the panel rail, drops the leading dummy sample in a
+241-byte interval, and uses the 540 physical gate rows. EPDiy's additional
+active lines provide the clocks and latch after the final image row. The
+panel uses the same digital pulse integrator for these scans.
+
 For qualified rows, black and white drive symbols move the optical level
 by five steps on a saturated 0–15 scale. Both neutral symbols leave it in
 place. The model matches each pixel's most recent eight consecutive

@@ -62,6 +62,23 @@ pub struct LcdI80Pins {
     pub width: u8,
 }
 
+/// LCD_CAM RGB outputs after GPIO matrix routing. A mask can contain mirrored pads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LcdRgbPins {
+    pub data: [u64; 16],
+    pub pclk: u64,
+    pub hsync: u64,
+    pub vsync: u64,
+    pub de: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LcdRgbLevels {
+    pub hsync: bool,
+    pub vsync: bool,
+    pub de: bool,
+}
+
 /// I2S transducers wired to the same clock pins. PCM levels are digital.
 pub struct I2sCodecs {
     pub port: usize, // TX controller
@@ -145,6 +162,14 @@ pub trait BoardModel {
     fn camera_preview(&self, _w: u32, _h: u32) -> Option<Vec<u8>> { None }
     /// A complete frame from the LCD_CAM RGB interface (RGB565 little-endian, `w`x`h`).
     fn lcd_frame(&mut self, _w: u32, _h: u32, _rgb565: &[u8]) {}
+    /// Opt in to RGB scan timing and parallel bus data at the physical pads.
+    fn uses_lcd_rgb_pins(&self) -> bool { false }
+    fn lcd_rgb_levels(&mut self, _cycle: VirtualCycle, _pins: &LcdRgbPins, _levels: LcdRgbLevels) {}
+    /// One active DE interval, packed as 8-bit samples or little-endian 16-bit samples.
+    fn lcd_rgb_line(&mut self, _cycle: VirtualCycle, _pins: &LcdRgbPins, _width: u8, _samples: &[u8]) {}
+    /// GPIO on which this board observes the rising edges of a routed RMT clock.
+    fn rmt_clock_pin(&self) -> Option<u8> { None }
+    fn rmt_clock_rise(&mut self, _cycle: VirtualCycle) {}
     /// MIPI-DSI generic or DCS command carried over the board's DSI lanes.
     fn dsi_write(&mut self, _channel: u8, _dtype: u8, _data: &[u8]) {}
     /// The panel's payload, to be read through the host's RX FIFO.
