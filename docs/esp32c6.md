@@ -438,7 +438,12 @@ no display.
 - **Watchdogs.** The LP_WDT and the TIMG watchdogs are register RAM: they never fire.
 - **WiFi** beyond one station: legacy rates only, no power save, no TSF.
 - **BLE and the LP core** have separate coverage limits. The IEEE 802.15.4 behavior above
-  covers the modeled MAC and the packet-level medium.
+  covers the modeled MAC and the packet-level medium. The one BLE block with a data path is the
+  controller's single-block AES engine at `0x600A9400` (`esp32c6/src/ble_aes.rs`): AES-128 ECB
+  over one 16-byte DMA block, with `DONE` at `+0xC4` read by `r_ble_hw_encrypt_block`. The
+  baseband (`0x600A2000`), the PHY and the `BT_MAC`/`BT_BB`/`BLE_TIMER`/`BLE_SEC` interrupt
+  sources remain register RAM, so a real controller reaches its PHY setup and then waits: the
+  MeshCore C6L Companion image no longer asserts in `bt.c` but does not advertise.
 - **Peripherals on demand**: GDMA, I2C, SPI2, RMT, ADC, TWAI, PARL_IO. Each shows up as an
   unknown register with `--log-periph` the moment a firmware wants it. The registers hello_world
   still touches without a model are PMU, IO_MUX, HP_SYSTEM, APB_SARADC and a few LP blocks —

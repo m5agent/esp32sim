@@ -22,4 +22,5 @@ pub use soc::{machine, Machine, C6};
 
 mod ble;
 
+mod ble_aes;
 mod ecc;
