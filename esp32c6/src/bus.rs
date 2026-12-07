@@ -274,6 +274,7 @@ impl SocBus {
         }
         if matches!(a, 0x6009_6070 | 0x6009_6074) { self.i2s_tx_clock(); }
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
+        if self.periph.ble_aes.pending { self.ble_aes_step(); }
         if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }
         if old_drive != (self.periph.gpio.enable, self.periph.gpio.out) {
@@ -311,6 +312,37 @@ impl SocBus {
             let out = esp_periph::gdma::SramOut { base: SRAM_LOW, bytes: &mut self.sram, channel: &mut self.periph.gdma.gdma.out[ch] };
             self.periph.sha.dma_step(&mut VersionedOut { out, ver: &mut self.code_ver[..SRAM_PAGES] });
         }
+    }
+
+    /// One Bluetooth AES block: read the plaintext the controller pointed at, encrypt it under the
+    /// key registers and write the ciphertext back. The controller starts the transaction and polls
+    /// `DONE` right after, so the transfer happens here, at the start write, and `DONE` follows it
+    /// the way the hardware sets it once the block is in memory. A pointer outside HP SRAM is a
+    /// failed DMA: no completion is reported, exactly as for an unsupported mode.
+    #[cold]
+    #[inline(never)]
+    fn ble_aes_step(&mut self) {
+        self.periph.ble_aes.pending = false;
+        let (source, destination) = (self.periph.ble_aes.source(), self.periph.ble_aes.destination());
+        let Some(input) = self.sram_block(source) else { return };
+        let output = esp_periph::crypto::aes_block(&self.periph.ble_aes.key_bytes(), &input, false);
+        if self.sram_store_block(destination, &output) { self.periph.ble_aes.complete(); }
+    }
+
+    /// Sixteen bytes of HP SRAM for a DMA engine, or `None` when the whole block is not there.
+    fn sram_block(&self, addr: u32) -> Option<[u8; 16]> {
+        let o = addr.checked_sub(SRAM_LOW)? as usize;
+        self.sram.get(o..o + 16)?.try_into().ok()
+    }
+
+    /// Write a DMA result into HP SRAM; the destination may be executed, so its page versions move.
+    /// False when the block does not fit, which the engine reports as a failed DMA.
+    fn sram_store_block(&mut self, addr: u32, block: &[u8; 16]) -> bool {
+        let Some(o) = addr.checked_sub(SRAM_LOW).map(|o| o as usize) else { return false };
+        let Some(dst) = self.sram.get_mut(o..o + 16) else { return false };
+        dst.copy_from_slice(block);
+        bump_code(&mut self.code_ver[..SRAM_PAGES], SRAM_LOW, addr, 16);
+        true
     }
 
     /// A word of SRAM for the DMA engines (descriptors and buffers live there).
