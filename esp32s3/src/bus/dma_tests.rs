@@ -31,7 +31,7 @@ fn tick_rgb(bus: &mut SocBus, cycles: u32) {
     bus.flush_ticks();
 }
 
-fn start_rgb(bus: &mut SocBus, wide: bool, continuous: bool) {
+pub(super) fn start_rgb(bus: &mut SocBus, wide: bool, continuous: bool) {
     for (addr, value) in [
         (0x600c_001c, 1 << 8), (0x600c_0024, 0),
         (LCD, 0xc100_0a01), // 240 MHz / 5 / 2 = 24 MHz; ten CPU cycles per dot.
