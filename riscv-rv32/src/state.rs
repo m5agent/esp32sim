@@ -1,5 +1,4 @@
-//! Machine-mode CPU state. Only M-mode exists on the C3, so there is no privilege stack beyond
-//! `mstatus.MPP` and no address translation.
+//! CPU state for machine mode and the ESP32-P4 HP cores’ user mode.
 
 use std::collections::HashMap;
 
@@ -59,6 +58,7 @@ pub mod exc {
     pub const ILLEGAL_INSN: u32 = 2; pub const BREAKPOINT: u32 = 3;
     pub const LOAD_MISALIGNED: u32 = 4; pub const LOAD_ACCESS_FAULT: u32 = 5;
     pub const STORE_MISALIGNED: u32 = 6; pub const STORE_ACCESS_FAULT: u32 = 7;
+    pub const ECALL_U: u32 = 8;
     pub const ECALL_M: u32 = 11;
 }
 
@@ -104,6 +104,8 @@ pub struct Cpu {
     pub pc: u32,
     pub x: [u32; 32],
     pub mstatus: u32,
+    pub(crate) user_mode: bool,
+    pub(crate) pmp: crate::pmp::Pmp,
     pub mtvec: u32,
     pub mepc: u32,
     pub mcause: u32,
@@ -203,6 +205,7 @@ impl Cpu {
     pub fn new() -> Self {
         Cpu {
             pc: RESET_VECTOR, x: [0; 32],
+            user_mode: false, pmp: Default::default(),
             mstatus: 0x1800,          // MPP = machine
             mtvec: 0, mepc: 0, mcause: 0, mtval: 0, mie: 0, mscratch: 0,
             insn_count: 0, retired_count: 0, cycle_count: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
@@ -218,7 +221,7 @@ impl Cpu {
     /// hardware loops (Xesploop, `decode::ISA_HWLP`; ESP32-P4 TRM v1.x 2.7.1, which IDF uses
     /// with SOC_CPU_HAS_HWLOOP) and a subset of legacy Xesppie are modelled. FS is
     /// Off at reset, as on any core with F.
-    pub fn new_esp32p4() -> Self { let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC; c.isa_ext = crate::decode::ISA_HWLP | crate::decode::ISA_XESPPIE; c.has_ext_ill = true; c.user_counters = true; c.clic = true; c }
+    pub fn new_esp32p4() -> Self { let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC | (1 << 20); c.isa_ext = crate::decode::ISA_HWLP | crate::decode::ISA_XESPPIE; c.has_ext_ill = true; c.user_counters = true; c.clic = true; c }
     /// An ESP32-P4 rev >= 3 HP core: the same, with the specification's CLIC CSRs and EXT_ILL
     /// flagging every FP instruction ("The FPU_EXT_ILL bug was fixed on revision 3.0 and higher",
     /// ESP-IDF v5.5.4 riscv/vectors.S:279).
@@ -295,11 +298,27 @@ impl Cpu {
     pub fn set(&mut self, r: u8, v: u32) { if r != 0 { self.x[r as usize] = v; } }
 
     #[inline(always)]
+    pub(crate) fn supports_user_mode(&self) -> bool { self.misa & (1 << 20) != 0 }
+
+    pub(crate) fn user_data_access(&self) -> bool {
+        self.user_mode || (self.supports_user_mode()
+            && self.mstatus & (mstatus::MPP | (1 << 17)) == 1 << 17)
+    }
+
+    pub(crate) fn enter_machine(&mut self) {
+        let mpie = if self.mstatus & mstatus::MIE != 0 { mstatus::MPIE } else { 0 };
+        let mpp = if self.user_mode { 0 } else { mstatus::MPP };
+        self.mstatus = (self.mstatus & !(mstatus::MIE | mstatus::MPIE | mstatus::MPP)) | mpie | mpp;
+        self.user_mode = false;
+    }
+
     pub fn mie_enabled(&self) -> bool { self.mstatus & mstatus::MIE != 0 }
+    pub(crate) fn machine_irq_enabled(&self) -> bool { self.user_mode || self.mie_enabled() }
 
     pub fn read_csr(&mut self, n: u32) -> u32 {
         use csr::*;
         match n {
+            0x3a0..=0x3a3 | 0x3b0..=0x3bf if self.supports_user_mode() => self.pmp.read(n),
             MSTATUS => self.mstatus,
             MISA => self.misa,
             MIE => self.mie,
@@ -343,6 +362,7 @@ impl Cpu {
         match n {
             // FS is writable and SD read-only on a core with F; without F, mstatus keeps whatever
             // was written, as it always has on the C3 and C6.
+            0x3a0..=0x3a3 | 0x3b0..=0x3bf if self.supports_user_mode() => self.pmp.write(n, v),
             MSTATUS if self.has_f() => {
                 let sd = if v & mstatus::FS == mstatus::FS_DIRTY { mstatus::SD } else { 0 };
                 self.mstatus = (v & !mstatus::SD) | sd;
@@ -413,8 +433,7 @@ impl Cpu {
         }
         self.mcause = if self.clic_mode() { (cause & (mcause::INTERRUPT | mcause::CODE)) | self.mil << mcause::MPIL_SHIFT } else { cause };
         self.mtval = tval;
-        let mpie = if self.mstatus & mstatus::MIE != 0 { mstatus::MPIE } else { 0 };
-        self.mstatus = (self.mstatus & !(mstatus::MIE | mstatus::MPIE)) | mpie | mstatus::MPP;
+        self.enter_machine();
         let base = if self.clic_mode() { self.mtvec & !0x3f } else { self.mtvec & !3 };
         self.pc = if self.mtvec & 3 == 1 && cause & 0x8000_0000 != 0 {
             base.wrapping_add(4 * (cause & 0x1f))
@@ -432,6 +451,11 @@ impl Cpu {
         else if self.clic { if let Some(l) = self.clint_levels.pop() { self.mil = l; } }
         let mpie = self.mstatus & mstatus::MPIE != 0;
         self.mstatus = (self.mstatus & !mstatus::MIE) | if mpie { mstatus::MIE } else { 0 } | mstatus::MPIE;
+        if self.supports_user_mode() {
+            self.user_mode = self.mstatus & mstatus::MPP == 0;
+            self.mstatus &= !mstatus::MPP;
+            if self.user_mode { self.mstatus &= !(1 << 17); }
+        }
         self.pc = self.mepc;
     }
 }

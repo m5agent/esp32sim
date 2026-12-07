@@ -32,3 +32,5 @@ pub use emu_core::{Bus, Core, Fault, FlatRam};
 pub use decode::{decode, decode_for, Insn, Op};
 pub use exec::{step, Trap};
 pub use state::Cpu;
+
+mod pmp;

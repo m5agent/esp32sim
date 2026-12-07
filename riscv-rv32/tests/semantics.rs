@@ -300,7 +300,7 @@ fn reset_keeps_the_p4_configuration() {
     cpu.write_csr(csr::MSTATUS, mstatus::FS_DIRTY);
     cpu.f[3] = 5; cpu.fcsr = 0x1f; cpu.ext_ill = 1;
     cpu.reset();
-    assert_eq!((cpu.read_csr(csr::MISA), cpu.misa, cpu.has_ext_ill), (0x4000_1125, MISA_RV32IMAFC, true));
+    assert_eq!((cpu.read_csr(csr::MISA), cpu.misa, cpu.has_ext_ill), (0x4010_1125, MISA_RV32IMAFC | (1 << 20), true));
     assert_eq!((cpu.mstatus, cpu.f[3], cpu.fcsr, cpu.ext_ill), (0x1800, 0, 0, 0));
     let mut c3 = Cpu::new();
     c3.reset();
@@ -374,7 +374,7 @@ fn clic_vectors_nests_by_level_and_mret_restores_it() {
     assert_eq!(step(&mut cpu, &mut ram), Err(Trap::Exception(11)));
     assert_eq!((cpu.pc, cpu.mil, cpu.read_csr(csr::MCAUSE) & 0x80ff_0fff), (base, 0x3f, 0x3f << 16 | 11));
     // writing mcause sets MPIL and, through the alias, mstatus.MPIE
-    cpu.write_csr(csr::MCAUSE, 0x8000_0012);
+    cpu.write_csr(csr::MCAUSE, 0xb000_0012);
     assert_eq!(cpu.mstatus & mstatus::MPIE, 0);
     cpu.pc = BASE + 0x900;
     step(&mut cpu, &mut ram).unwrap();
@@ -1085,4 +1085,39 @@ fn hwlp_off_traps_and_the_csrs_alias() {
     assert_eq!((cpu.x[11], cpu.hwlp_count[0]), (4, 5));
     // the C6 core
     assert!(decode(BASE, 0x0035_402bu32.to_le_bytes()).is_illegal());
+}
+
+#[test]
+fn p4_user_traps_and_return_agree_in_step_and_run() {
+    for block in [false, true] {
+        // mret; ecall; csrr a0,mstatus; lw a0,0(a1)
+        let mut ram = FlatRam::new(BASE, 64);
+        ram.mem[..16].copy_from_slice(&asm("30200073 00000073 30002573 0005a503"));
+        let mut cpu = Cpu::new_esp32p4();
+        let mut next = |cpu: &mut Cpu| {
+            if block { cpu.run(&mut ram, 1).1.map_or(Ok(()), Err) } else { step(cpu, &mut ram) }
+        };
+        cpu.pc = BASE;
+        cpu.mtvec = BASE;
+        cpu.mepc = BASE + 4;
+        cpu.mstatus = mstatus::MPIE | (1 << 17);
+        cpu.write_csr(0x3b0, (BASE >> 2) | 7); // first 64 bytes, NAPOT
+        cpu.write_csr(0x3a0, 0x1d); // read and execute
+        assert_eq!(next(&mut cpu), Ok(()));
+        assert_eq!(cpu.mstatus & (mstatus::MPP | (1 << 17)), 0);
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(8)));
+        assert_eq!((cpu.mepc, cpu.mcause, cpu.mstatus & mstatus::MPP), (BASE + 4, 8, 0));
+        cpu.mepc += 4;
+        assert_eq!(next(&mut cpu), Ok(()));
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(2)));
+        assert_eq!(cpu.mstatus & mstatus::MPP, 0);
+        cpu.mepc += 4;
+        cpu.x[11] = BASE + 64;
+        assert_eq!(next(&mut cpu), Ok(()));
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(5)));
+        assert_eq!(cpu.mtval, BASE + 64);
+        cpu.pc = BASE + 4; // the handler is privileged
+        assert_eq!(next(&mut cpu), Err(Trap::Exception(11)));
+        assert_eq!(cpu.mstatus & mstatus::MPP, mstatus::MPP);
+    }
 }
