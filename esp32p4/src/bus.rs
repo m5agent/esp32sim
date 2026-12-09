@@ -358,10 +358,14 @@ impl SocBus {
         let a = self.clic_view(addr & !3);
         let uart = UART_FIFOS.iter().position(|&f| f == a);
         let before = uart.map(|i| self.periph.uart[i].irq());
+        let dsi_irq = if a >> 12 == crate::dsi::HOST_BLOCK && matches!(a & 0xfff, 0x70 | 0xc0) {
+            Some(self.periph.dsi.host_irq())
+        } else { None };
         let w = match Self::mmu_reg(a) { Some((m, o)) => self.mmu_read(m, o), None => self.periph.read32(a) };
         // RXFIFO_FULL follows the FIFO level (`Uart::read`): the mask ROM's shared UART handler reads one FIFO and never
         // clears the interrupt, so a falling level must reach the CPU.
         if let (Some(i), Some(before)) = (uart, before) { self.irq_dirty |= self.periph.uart[i].irq() != before; }
+        if let Some(before) = dsi_irq { self.irq_dirty |= before != self.periph.dsi.host_irq(); }
         // A STATUS read can raise the SDMMC's busy-clear interrupt.
         if a >> 12 == 0x50083 && self.periph.sdmmc.take_read_irq() { self.irq_dirty = true; }
         match size { 1 => (w >> ((addr & 3) * 8)) & 0xff, 2 => (w >> ((addr & 2) * 8)) & 0xffff, _ => w }
@@ -382,8 +386,9 @@ impl SocBus {
             self.irq_dirty = true;
             return;
         }
-        // A sub-word store to a UART FIFO must not read (pop) a received byte to merge into.
-        let v = if size == 4 { v } else if UART_FIFOS.contains(&a) { merge(0) } else { merge(self.periph.read32(a)) };
+        // A sub-word store to a FIFO must not read (pop) received data to merge into.
+        let v = if size == 4 { v } else if UART_FIFOS.contains(&a) || a == 0x500a_0070 { merge(0) }
+                else { merge(self.periph.read32(a)) };
         let ena_port = UART_FIFOS.iter().position(|&f| f + 0xc == a);
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         let resetting = self.periph.lp.sw_reset;
@@ -391,7 +396,7 @@ impl SocBus {
         if a == crate::periph::PMU_SLEEP_REQ && self.board_power.is_some() { self.periph.request_deep_sleep(v); }
         match a >> 12 {
             crate::dsi::HOST_BLOCK => {
-                self.periph.dsi.deliver(&mut *self.board);
+                self.periph.dsi.deliver(&mut *self.board, self.cycles);
                 self.schedule_dsi();
             }
             crate::dsi::DW_DMA_BLOCK => self.schedule_dsi(),
@@ -800,6 +805,7 @@ impl SocBus {
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(false); }
         if self.periph.dw_dma.due.is_some_and(|due| due <= self.cycles) { self.scan_dsi(); }
+        self.irq_dirty |= self.periph.dsi.advance(&mut *self.board, self.cycles);
         if self.periph.i2s0.poll_active() {
             self.i2s_tx(0, cycles as u64);
             if self.periph.i2s0.rx_running() { self.i2s0_rx(cycles as u64); }
@@ -905,6 +911,85 @@ impl Bus for SocBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsi_generic_read_bta_fifo_and_lp_rx_timeout() {
+        // ESP-IDF v5.5.5 soc/esp32p4/register/hw_ver1/soc/mipi_dsi_host_reg.h.
+        const HOST: u32 = 0x500a_0000;
+        const CMD: u32 = HOST + 0x6c;
+        const PAYLOAD: u32 = HOST + 0x70;
+        const STATUS: u32 = HOST + 0x74;
+        const INT_ST1: u32 = HOST + 0xc0;
+        const INT_MSK1: u32 = HOST + 0xc8;
+        const CMD_FULL: u32 = 1 << 1;
+        const RX_EMPTY: u32 = 1 << 4;
+        const RD_BUSY: u32 = 1 << 6;
+        const LP_TIMEOUT: u32 = 1 << 1;
+        const CMD_WRITE_ERR: u32 = 1 << 8;
+        const RX_UNDERFLOW: u32 = 1 << 11;
+
+        let mut bus = SocBus::new(0x1000, [0; 6], (0, 0));
+        bus.board = Box::new(crate::tab5::Tab5::new(crate::tab5::Panel::St7123));
+        bus.write32(HOST + 0x04, 1).unwrap();
+        bus.write32(HOST + 0x08, 13 << 8).unwrap(); // 10 MHz timeout clock on Tab5
+        bus.write32(HOST + 0x78, 8).unwrap(); // 8 timeout clocks, or 288 CPU cycles
+        bus.write32(CMD, 0x0237).unwrap(); // VC0, maximum return length 2
+        bus.write32(CMD, 0xf414).unwrap(); // generic read with one argument
+
+        // BTA disabled: issuing a read does not populate the controller's RX FIFO.
+        bus.tick(300);
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RX_EMPTY);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+
+        bus.write32(HOST + 0x2c, 4).unwrap(); // BTA
+        bus.write32(CMD, 0xf414).unwrap();
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RD_BUSY | RX_EMPTY);
+        bus.write32(CMD, 0x0a06).unwrap(); // queue DCS power mode during turnaround
+        assert_ne!(bus.read32(STATUS).unwrap() & CMD_FULL, 0);
+        bus.write32(CMD, 0xf414).unwrap(); // full command FIFO
+        assert_eq!(bus.read32(INT_ST1).unwrap(), CMD_WRITE_ERR);
+        bus.tick(36);
+        assert_eq!(bus.read32(STATUS).unwrap() & (CMD_FULL | RD_BUSY | RX_EMPTY), RD_BUSY);
+        bus.tick(36);
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), 0);
+        assert_eq!(bus.read32(PAYLOAD).unwrap(), 0x2371);
+        assert_eq!(bus.read32(STATUS).unwrap() & RX_EMPTY, 0);
+        assert_eq!(bus.read32(PAYLOAD).unwrap(), 0x08);
+        assert_ne!(bus.read32(STATUS).unwrap() & RX_EMPTY, 0);
+        assert_eq!(bus.read32(PAYLOAD).unwrap(), 0);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), RX_UNDERFLOW);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+
+        // An unmatched GEN_VCID_RX drops the reply. The LP timer expires
+        // with an empty FIFO and a host interrupt independent of the bridge.
+        bus.write32(HOST + 0x30, 1).unwrap();
+        bus.write32(CMD, 0xf414).unwrap();
+        bus.tick(287);
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RD_BUSY | RX_EMPTY);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+        bus.tick(1);
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RX_EMPTY);
+        assert_ne!(bus.periph.source_status()[2] & (1 << (crate::periph::src::DSI_HOST - 64)), 0);
+        bus.write32(INT_MSK1, LP_TIMEOUT).unwrap();
+        assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::DSI_HOST - 64)), 0);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), LP_TIMEOUT);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+
+        bus.write32(HOST + 0x30, 0).unwrap();
+        bus.write32(CMD, 0xf414).unwrap();
+        bus.tick(36);
+        assert_eq!(bus.read32(PAYLOAD).unwrap(), 0x2371);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+
+        // Explicit zero disables the LP timer. Reset discards that pending read.
+        bus.write32(HOST + 0x78, 0).unwrap();
+        bus.write32(CMD, 0xf454).unwrap(); // VC1, no panel
+        bus.tick(300);
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RD_BUSY | RX_EMPTY);
+        assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
+        bus.write32(HOST + 0x04, 0).unwrap();
+        assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RX_EMPTY);
+    }
 
     #[test]
     fn rev3_dma2d_rx2_status_is_independent_of_routing_and_resets() {

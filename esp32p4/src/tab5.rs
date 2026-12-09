@@ -384,19 +384,20 @@ impl BoardModel for Tab5 {
         }
         if self.visible() != was_visible { self.version += 1; }
     }
-    fn dsi_read(&mut self, channel: u8, _dtype: u8, request: &[u8], len: usize) -> Vec<u8> {
-        if channel != 0 { return Vec::new(); }
+    fn dsi_read(&mut self, channel: u8, _dtype: u8, request: &[u8], _len: usize) -> Vec<u8> {
+        if channel != 0 || !self.powered { return Vec::new(); }
         self.reads += 1;
-        let value = match (self.active_panel(), self.page, request) {
-            (Panel::Ili9881c, 1, [0]) => 0x98,
-            (Panel::Ili9881c, 1, [1]) => 0x81,
-            (Panel::Ili9881c, 1, [2]) => 0x0c,
-            (_, 0, [0x0a]) => 0x08 | (u8::from(!self.sleeping) << 4) | (u8::from(self.on) << 2),
-            _ => 0,
-        };
-        let mut response = vec![0; len];
-        if let Some(first) = response.first_mut() { *first = value; }
-        response
+        match (self.active_panel(), self.page, request) {
+            (Panel::Ili9881c, 1, [0]) => vec![0x98],
+            (Panel::Ili9881c, 1, [1]) => vec![0x81],
+            (Panel::Ili9881c, 1, [2]) => vec![0x0c],
+            // Vendor ID probe used by M5GFX 0.2.30 in Tab5 board discovery.
+            (Panel::St7123, 0, [0xf4]) => vec![0x71, 0x23],
+            (Panel::Ili9881c, 0, [0xf4]) => vec![0, 0],
+            (Panel::St7123, 0, [0..=2]) => vec![0],
+            (_, 0, [0x0a]) => vec![0x08 | (u8::from(!self.sleeping) << 4) | (u8::from(self.on) << 2)],
+            _ => Vec::new(),
+        }
     }
     fn observes_ledc(&self) -> bool { true }
     fn ledc_output_at(&mut self, _: VirtualCycle, pwm: &dyn Fn(u8) -> Option<(f64, u32)>) { self.backlight = pwm(BACKLIGHT); }
@@ -470,18 +471,22 @@ mod tests {
         let mut dsi = crate::dsi::Dsi::default();
         let mut panel = Tab5::new(Panel::Ili9881c);
         dsi.write(0x04, 1); // power up
-        assert_ne!(dsi.read(0x74) & (1 << 4), 0);
+        dsi.write(0x2c, 1 << 2); // enable BTA
+        assert_eq!(dsi.read(0x74) & 0x50, 0x10);
         dsi.write(0x70, 0x0181_98ff);
         dsi.write(0x6c, 0x0439);
-        dsi.deliver(&mut panel);
+        dsi.deliver(&mut panel, 0);
         dsi.write(0x6c, 0x0137);
-        dsi.deliver(&mut panel);
+        dsi.deliver(&mut panel, 0);
         for (reg, expected) in [0x98, 0x81, 0x0c].into_iter().enumerate() {
             dsi.write(0x6c, 0x06 | (reg as u32) << 8);
-            dsi.deliver(&mut panel);
-            assert_eq!(dsi.read(0x74) & (1 << 4), 0);
+            dsi.deliver(&mut panel, 0);
+            assert_eq!(dsi.read(0x74) & 0x50, 0x50);
+            dsi.advance(&mut panel, dsi.next_deadline().unwrap());
+            assert_eq!(dsi.read(0x74) & 0x50, 0);
             assert_eq!(dsi.read(0x70), expected);
-            assert_ne!(dsi.read(0x74) & (1 << 4), 0);
+            assert_eq!(dsi.read(0x74) & 0x50, 0x10);
+            assert_eq!(dsi.read(0xc0), 0);
         }
     }
 }
