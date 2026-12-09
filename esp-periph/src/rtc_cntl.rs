@@ -62,7 +62,11 @@ impl RtcCntl {
 
     pub fn take_app_cpu_reset(&mut self) -> bool {
         // A simultaneous PRO reset delivers both pulses in Machine::reboot.
-        !self.sw_reset && std::mem::take(&mut self.app_cpu_reset)
+        if !self.app_cpu_reset || self.sw_reset {
+            return false;
+        }
+        self.app_cpu_reset = false;
+        true
     }
 
     pub fn latch_app_reset_cause(&mut self, cause: u32) {

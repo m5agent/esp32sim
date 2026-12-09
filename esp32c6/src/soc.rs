@@ -182,7 +182,9 @@ impl esp_soc::SocBus for SocBus {
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }
-    fn request_reset(&mut self, cause: u32) { self.periph.lpsys.request_reset(cause); }
+    fn request_reset(&mut self, cause: u32) {
+        self.periph.lpsys.request_reset(cause);
+    }
     fn cpu_reset_mask(&self) -> u32 {
         u32::from(esp_periph::rtc_cntl::cpu_reset_cause(
             self.periph.lpsys.reset_cause,

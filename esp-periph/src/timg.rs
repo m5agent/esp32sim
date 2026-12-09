@@ -331,25 +331,9 @@ impl TimerGroup {
         TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0 }
     }
     pub fn tick(&mut self, apb_ticks: u64) {
-        self.tick_counters::<2>(apb_ticks);
-    }
-
-    #[inline(always)]
-    pub fn tick_counters<const N: usize>(&mut self, apb_ticks: u64) {
-        for i in 0..N {
+        for i in 0..2 {
             self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
         }
-    }
-
-    #[inline]
-    pub fn counter_deadline<const N: usize>(&self) -> Option<u64> {
-        self.t[..N]
-            .iter()
-            .filter_map(|t| {
-                let (steps, div) = t.alarm_gap()?;
-                Some((steps * div).saturating_sub(t.prescale_acc))
-            })
-            .min()
     }
     pub fn read(&mut self, off: u32) -> u32 {
         let (i, o) = if off < 0x24 { (0usize, off) } else if off < 0x48 { (1usize, off - 0x24) } else { (2, off) };
@@ -387,7 +371,13 @@ impl Device for TimerGroup {
     /// APB ticks until the earliest armed alarm.
     fn has_deadline(&self) -> bool { true }
     fn next_deadline(&self) -> Option<u64> {
-        self.counter_deadline::<2>()
+        let mut best: Option<u64> = None;
+        for t in &self.t {
+            let Some((steps, div)) = t.alarm_gap() else { continue };
+            let apb = (steps * div).saturating_sub(t.prescale_acc);
+            best = Some(best.map_or(apb, |b| b.min(apb)));
+        }
+        best
     }
 }
 

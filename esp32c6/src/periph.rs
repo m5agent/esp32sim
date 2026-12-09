@@ -454,7 +454,8 @@ impl Device for C6TimerGroup {
 
     #[inline(always)]
     fn tick(&mut self, ticks: u64) {
-        self.0.tick_counters::<1>(ticks);
+        let TimerGroup { t, int_raw, .. } = &mut self.0;
+        t[0].step(ticks, (1 << 54) - 1, || *int_raw |= 1);
     }
 
     fn has_deadline(&self) -> bool {
@@ -462,7 +463,7 @@ impl Device for C6TimerGroup {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        self.0.counter_deadline::<1>()
+        self.0.t[0].deadline()
     }
 }
 

@@ -444,16 +444,24 @@ impl<S: Soc> Machine<S> {
     fn refresh_irq(&mut self) {
         if !*self.bus.irq_dirty() { return; }
         *self.bus.irq_dirty() = false;
-        let app_reset = S::CORES > 1 && self.bus.take_app_cpu_reset();
-        if app_reset {
-            S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
-            self.model_ready_at[1] = self.bus.cycles();
+        if S::CORES > 1 && self.bus.take_app_cpu_reset() {
+            self.deliver_app_cpu_reset();
+            return;
         }
-        if self.bus.refresh_irq() || app_reset {
-            self.present_irqs();
-        }
+        if self.bus.refresh_irq() { self.present_irqs(); }
         S::peripheral_event(&self.bus, &mut self.cores);
     }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_app_cpu_reset(&mut self) {
+        S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
+        self.model_ready_at[1] = self.bus.cycles();
+        self.bus.refresh_irq();
+        self.present_irqs();
+        S::peripheral_event(&self.bus, &mut self.cores);
+    }
+
     fn present_irqs(&mut self) {
         let mut irqs = [<S::Core as Core>::Irq::default(); 4];
         S::irqs(&self.bus, &mut irqs[..S::CORES]);

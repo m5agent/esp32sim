@@ -271,7 +271,9 @@ impl esp_soc::SocBus for SocBus {
     fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }
     fn has_board_power(&self) -> bool { self.has_board_power() }
     fn soc_power_off(&self) -> bool { self.board_power_off() }
-    fn request_reset(&mut self, cause: u32) { self.periph.rtc.request_reset(cause); }
+    fn request_reset(&mut self, cause: u32) {
+        self.periph.rtc.request_reset(cause);
+    }
     fn cpu_reset_mask(&self) -> u32 {
         if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) {
             self.periph.rtc.cpu_reset_mask | 1
@@ -333,7 +335,9 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
-    fn set_reset_cause(&mut self, c: u32) { self.periph.rtc.latch_reset_cause(c, false); }
+    fn set_reset_cause(&mut self, c: u32) {
+        self.periph.rtc.latch_reset_cause(c, false);
+    }
     fn report(&self) -> String {
         let p = &self.periph;
         let mut s = format!("[emu] i2s frames out: {} (i2s0 @ {} Hz) {} (i2s1 @ {} Hz)\n", p.i2s0.frames_out, p.i2s0.sample_rate, p.i2s1.frames_out, p.i2s1.sample_rate);

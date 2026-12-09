@@ -44,6 +44,9 @@ def main():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--extra", action="store_true", help="also measure C3 hello and Pocket Tank")
     parser.add_argument("--pocket-tank-model", type=Path)
+    parser.add_argument("--only", action="append",
+                        choices=("c6-3s", "c6-30s", "s3-3s", "c3-3s", "s3-pocket-tank"),
+                        help="measure only the selected workload, repeatable")
     args = parser.parse_args()
     variants = dict(label_dir.split("=", 1) for label_dir in args.variant)
     baseline, *candidates = variants
@@ -60,6 +63,8 @@ def main():
         workloads.extend([("c3-3s", "c3", 3, 1), ("s3-pocket-tank", "s3", 30, 1)])
     output = {}
     for workload, chip, seconds, repeats in workloads:
+        if args.only and workload not in args.only:
+            continue
         binary = "esp32sim" if chip == "s3" else f"esp32sim-{chip}"
         paths = {label: Path(directory) / binary for label, directory in variants.items()}
         identities = {label: digest(path.read_bytes()) for label, path in paths.items()}
