@@ -5,6 +5,7 @@ use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{GpSpi, Ledc, LedcLayout, Mcpwm};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffect};
 use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
+use esp_periph::timg::{MainWatchdog, TimerGroupLayout, WDT_INT};
 use esp_periph::usb_otg::{reg as dwc, Dwc2, Dwc2Config};
 pub use esp_periph::rmt::RmtDma as Rmt;
 pub use esp_periph::{read_desc, reset_cause_name, Aes, DirtyMem, DmaDesc, Efuse, Gdma, GdmaInCh, GdmaOutCh, Gpio, I2s, RegRam, RmtTxCh, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, Timer, TimerGroup, Uart, UartLayout, UsbSerialJtag,
@@ -58,6 +59,8 @@ pub const SRC_USB_OTG: usize = 38;
 pub const NUM_SOURCES: usize = 99;
 
 pub const CPU_HZ: u64 = 240_000_000;
+const APB_DIVIDER: u64 = CPU_HZ / APB_HZ;
+const RTC_DIVIDER: u64 = CPU_HZ / RTC_SLOW_HZ;
 
 // ------------------------------------------------------------------ Interrupt matrix
 /// `status` is the live source state, refreshed by `Peripherals::pre_access` before a read.
@@ -342,6 +345,12 @@ pub struct Peripherals {
     /// experiment hook: ESP_EMU_FAKE_READ=addr:or[:and],... applied to register reads
     pub fake_reads: HashMap<u32, (u32, u32)>,
     clock: ClockTree<4>,
+    event_due: u64,
+    watchdog_due: u64,
+    main_watchdogs: [MainWatchdog; 2],
+    watchdog_apb_at: u64,
+    rtc_slow_base: u64,
+    rtc_wdt_irq: u32,
     pub spi_exec: bool,       // SPI1 command pending execution against the flash array
     last_status: [u32; 4],
     pub intmatrix_dirty: bool,
@@ -362,7 +371,7 @@ pub struct Peripherals {
     rwip_irq_mask: u32,
     rwip_irq_raw: u32,
     rwip_irq_aggregate_config: u32,
-    rwip_correct_at: Option<u64>,
+    rwip_correct_at: u64,
     pub(crate) twai: crate::twai::Twai,
 }
 
@@ -378,12 +387,14 @@ pub const SIG_SDHOST_CARD_WRITE_PRT: [usize; SLOTS] = [196, 197];
 
 // Every peripheral, where it sits, and its interrupt source numbers. Entries for one block are
 // tried in order: a range-limited entry goes before the full-block one behind it.
-device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), (ClockDomain::Apb, 3), (ClockDomain::RtcSlow, 1600), (ClockDomain::Cpu, 1)];
+device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), (ClockDomain::Apb, APB_DIVIDER), (ClockDomain::RtcSlow, RTC_DIVIDER), (ClockDomain::Cpu, 1)];
     0x00 "UART0" (uart[0]) => [SRC_UART0];
     0x10 "UART1" (uart[1]) => [SRC_UART1];
     0x2e "UART2" (uart[2]) => [SRC_UART2];
     0x38 "USB_SERIAL_JTAG" (usb) => [SRC_USB_SERIAL_JTAG];
     0x23 "SYSTIMER" (systimer) => [SRC_SYSTIMER_T0, SRC_SYSTIMER_T1, SRC_SYSTIMER_T2];
+    0x1f "TIMG0_WDT" alias (main_watchdogs[0]) @ 0x48..=0x64 => [];
+    0x20 "TIMG1_WDT" alias (main_watchdogs[1]) @ 0x48..=0x64 => [];
     0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT];
     0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1, SRC_TG1_WDT];
     0x19 "LEDC" optional (ledc) => [SRC_LEDC];
@@ -391,7 +402,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x2c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM1];
     0xc2 "INTERRUPT" (intmatrix) => [];
     0x04 "GPIO" (gpio) => [SRC_GPIO];
-    0x08 "RTC" (rtc) => [SRC_RTC_CORE];
+    0x08 "RTC" alias (rtc) => [];
     0x07 "EFUSE" (efuse) => [];
     0xc0 "SYSTEM" (system) => [SRC_FROM_CPU0, SRC_FROM_CPU0 + 1, SRC_FROM_CPU0 + 2, SRC_FROM_CPU0 + 3];
     0xc4 "EXTMEM" (extmem) => [];
@@ -447,30 +458,119 @@ impl Peripherals {
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
 
-    pub(crate) fn advance_rtc_sleep(&mut self, cycles: u64) {
-        let rtc = &mut self.rtc;
-        self.clock.advance(&Self::CLOCKS, cycles, |domain, ticks| {
-            if domain == ClockDomain::RtcSlow {
-                rtc.slow_ticks += ticks;
-                // RTC_CNTL_WDT_PAUSE_IN_SLP on the S3.
-                if rtc.ram.read(0x98) & (1 << 9) == 0 { rtc.wdt_tick(ticks); }
-            }
-        });
+    pub(crate) fn rtc_slow_ticks(&self) -> u64 {
+        self.rtc_slow_base + self.clock.cycles() / RTC_DIVIDER
+    }
+
+    pub(crate) fn advance_rtc_sleep(&mut self, cycles: u64) -> bool {
+        let changed = self.advance_watchdogs();
+        let rtc_irq = self.rtc_wdt_irq;
+        self.clock.advance(&Self::CLOCKS, cycles, |_, _| {});
+        // Timer groups lose their APB clock during sleep.
+        self.watchdog_apb_at = self.clock.cycles() / APB_DIVIDER;
+        // RTC_CNTL_WDT_PAUSE_IN_SLP.
+        if self.rtc.ram.read(0x98) & (1 << 9) != 0 {
+            self.rtc.slow_ticks = self.rtc_slow_ticks();
+        } else {
+            self.advance_rtc_watchdog();
+        }
+        self.schedule_watchdogs();
+        changed || self.rtc_wdt_irq != rtc_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
     }
 
     pub(crate) fn rtc_timer_cycles(&self, ticks: u64) -> u64 {
-        let divider = CPU_HZ / RTC_SLOW_HZ;
-        ticks.saturating_mul(divider).saturating_sub(self.clock.cycles() % divider)
+        ticks
+            .saturating_mul(RTC_DIVIDER)
+            .saturating_sub(self.clock.cycles() % RTC_DIVIDER)
+    }
+
+    pub(crate) fn retain_rtc(&mut self, old: &mut Self) {
+        old.advance_rtc_watchdog();
+        std::mem::swap(&mut self.rtc, &mut old.rtc);
+        self.rtc_slow_base = self.rtc.slow_ticks;
+        self.refresh_rtc_wdt_irq();
+    }
+
+    pub(crate) fn schedule_watchdogs(&mut self) {
+        let apb = self
+            .main_watchdogs
+            .iter()
+            .filter_map(MainWatchdog::deadline)
+            .min()
+            .map(|ticks| (self.watchdog_apb_at + ticks) * APB_DIVIDER);
+        let rtc = self
+            .rtc
+            .wdt_deadline()
+            .map(|ticks| (self.rtc.slow_ticks - self.rtc_slow_base + ticks) * RTC_DIVIDER);
+        self.watchdog_due = apb.into_iter().chain(rtc).min().unwrap_or(u64::MAX);
+        self.event_due = self.watchdog_due.min(self.rwip_correct_at);
+    }
+
+    fn refresh_rtc_wdt_irq(&mut self) {
+        self.rtc_wdt_irq = (Device::irq_sources(&self.rtc) as u32) << (SRC_RTC_CORE % 32);
+    }
+
+    fn advance_rtc_watchdog(&mut self) {
+        let now = self.rtc_slow_ticks();
+        self.rtc.wdt_tick(now - self.rtc.slow_ticks);
+        self.rtc.slow_ticks = now;
+        self.refresh_rtc_wdt_irq();
+    }
+
+    #[cold]
+    fn advance_watchdogs(&mut self) -> bool {
+        let rtc_irq = self.rtc_wdt_irq;
+        self.advance_rtc_watchdog();
+        let mut irq_changed = false;
+        let now = self.clock.cycles() / APB_DIVIDER;
+        let elapsed = now - self.watchdog_apb_at;
+        self.watchdog_apb_at = now;
+        for (watchdog, timer) in self.main_watchdogs.iter_mut().zip(&mut self.timg) {
+            let before = timer.int_raw;
+            watchdog.advance(elapsed, &mut timer.int_raw);
+            irq_changed |= (before ^ timer.int_raw) & timer.int_ena & WDT_INT != 0;
+            if let Some(reset) = watchdog.take_reset() {
+                self.rtc.request_watchdog_reset(reset);
+            }
+        }
+        self.schedule_watchdogs();
+        irq_changed || rtc_irq != self.rtc_wdt_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
+    }
+
+    #[cold]
+    fn advance_scheduled_events(&mut self) -> bool {
+        let now = self.clock.cycles();
+        let mut irq_changed = false;
+        if now >= self.watchdog_due {
+            irq_changed |= self.advance_watchdogs();
+        }
+        if now >= self.rwip_correct_at {
+            self.rwip_correct_at = u64::MAX;
+            self.event_due = self.watchdog_due;
+            self.bt_power &= !BT_POWER_CORRECT_CLOCK;
+            self.rwip_irq_raw |= RWIP_IRQ_CLOCK_CORRECTED;
+            irq_changed |= self.rwip_irq_mask & RWIP_IRQ_CLOCK_CORRECTED != 0;
+        }
+        irq_changed
     }
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::with_watchdog(0, esp_periph::timg::TimerGroupLayout::S3), TimerGroup::with_watchdog(1, esp_periph::timg::TimerGroupLayout::S3)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+            timg: std::array::from_fn(|_| TimerGroup::new()), intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
-            clock: Self::new_clock(), buzzer_dc: f32::from(i16::MIN),
+            clock: Self::new_clock(),
+            event_due: u64::MAX,
+            watchdog_due: u64::MAX,
+            main_watchdogs: std::array::from_fn(|group| {
+                MainWatchdog::new(group, TimerGroupLayout::S3)
+            }),
+            watchdog_apb_at: 0,
+            rtc_slow_base: 0,
+            rtc_wdt_irq: 0,
+            buzzer_dc: f32::from(i16::MIN),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
             usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
             rwip_time: 0,
@@ -479,7 +579,7 @@ impl Peripherals {
             rwip_irq_mask: 0,
             rwip_irq_raw: 0,
             rwip_irq_aggregate_config: 0,
-            rwip_correct_at: None,
+            rwip_correct_at: u64::MAX,
             twai: Default::default(),
         }
     }
@@ -616,14 +716,35 @@ impl Peripherals {
         v
     }
 
+    #[cold]
+    fn write_watchdog(&mut self, addr: u32, value: u32) {
+        self.advance_watchdogs();
+        mmio::write32(self, addr, value);
+        self.schedule_watchdogs();
+    }
+
     pub fn write32(&mut self, addr: u32, v: u32) {
+        if matches!(
+            addr,
+            0x6000_8098..=0x6000_80b0 | 0x6001_f048..=0x6001_f064 | 0x6002_0048..=0x6002_0064
+        ) {
+            self.write_watchdog(addr, v);
+            return;
+        }
+        if addr == 0x6000_8000 && v & ((1 << 31) | (3 << 4)) != 0 {
+            self.advance_watchdogs();
+        }
+        if addr == 0x6000_800c {
+            self.advance_rtc_watchdog();
+        }
         if addr == RWIP_CONTROL {
             if v & RWIP_RESET != 0 {
                 // Link reset leaves the event aggregation configuration in place.
                 self.rwip_time = 0;
                 self.rwip_irq_mask = 0;
                 self.rwip_irq_raw = 0;
-                self.rwip_correct_at = None;
+                self.rwip_correct_at = u64::MAX;
+                self.event_due = self.watchdog_due;
             }
             mmio::write32(self, addr, v & !RWIP_RESET);
             return;
@@ -652,7 +773,8 @@ impl Peripherals {
                 // r_rwip_wakeup requests correction before clearing old
                 // interrupts. Signal the new slot only after the clock advances.
                 let now = self.clock.cycles();
-                self.rwip_correct_at = Some(now - now % RWIP_HALF_SLOT_CYCLES + RWIP_HALF_SLOT_CYCLES);
+                self.rwip_correct_at = now - now % RWIP_HALF_SLOT_CYCLES + RWIP_HALF_SLOT_CYCLES;
+                self.event_due = self.watchdog_due.min(self.rwip_correct_at);
             }
             self.bt_power = v & !BT_POWER_READY;
             if v & BT_POWER_REQUEST != 0 { self.bt_power |= BT_POWER_READY; }
@@ -664,9 +786,9 @@ impl Peripherals {
             }
             return;
         }
-        // RTC_CNTL_INT_CLR is W1C. The raw RTC bits are firmware-polled.
-        if addr == 0x6000_804c {
-            self.rtc.ram.write(0x44, self.rtc.ram.read(0x44) & !v);
+        if matches!(addr, 0x6000_8040 | 0x6000_8044 | 0x6000_804c) {
+            self.rtc.write(addr & 0xfff, v);
+            self.refresh_rtc_wdt_irq();
             return;
         }
         if let Some(off) = self.usb_fifo_offset(addr) {
@@ -745,7 +867,11 @@ impl Peripherals {
         if !(PERIPH_BASE..PERIPH_END).contains(&addr) { return false; }
         let block = (addr - PERIPH_BASE) >> 12; let off = addr & 0xfff;
         match block {
-            0x08 => self.rtc.ram.write(off, v),
+            0x08 => {
+                self.rtc.ram.write(off, v);
+                self.refresh_rtc_wdt_irq();
+                self.schedule_watchdogs();
+            }
             0xc0 => { if (0x30..=0x3c).contains(&off) { return false; } self.system.ram.write(off, v) }
             0xc4 => self.extmem.ram.write(off, v),
             0x09 => self.io_mux.write(off, v),
@@ -762,15 +888,8 @@ impl Peripherals {
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
-        for timer in &mut self.timg {
-            if let Some(reset) = timer.take_watchdog_reset() { self.rtc.request_watchdog_reset(reset); }
-        }
-        irq_changed |= self.rtc.app_cpu_reset || self.rtc.sw_reset;
-        if self.rwip_correct_at.is_some_and(|at| self.clock.cycles() >= at) {
-            self.rwip_correct_at = None;
-            self.bt_power &= !BT_POWER_CORRECT_CLOCK;
-            self.rwip_irq_raw |= RWIP_IRQ_CLOCK_CORRECTED;
-            irq_changed |= self.rwip_irq_mask & RWIP_IRQ_CLOCK_CORRECTED != 0;
+        if self.clock.cycles() >= self.event_due {
+            irq_changed |= self.advance_scheduled_events();
         }
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
@@ -783,6 +902,7 @@ impl Peripherals {
     /// Raw per-source interrupt status (4 × 32 bits).
     pub fn source_status(&self) -> [u32; 4] {
         let mut status = Dispatch::source_status(self);
+        status[1] |= self.rtc_wdt_irq;
         if self.rwip_irq_raw & self.rwip_irq_mask != 0 {
             status[0] |= 1 << SRC_RWBLE;
         }
@@ -792,13 +912,15 @@ impl Peripherals {
     /// The I2S controller carrying the board's audio output (whichever has played samples).
     pub fn audio(&self) -> &I2s { if self.i2s1.frames_out > self.i2s0.frames_out { &self.i2s1 } else { &self.i2s0 } }
 
-    /// Cycles until the next timer alarm or RWIP wake clock correction.
+    /// Cycles until the next timer alarm, watchdog stage, or RWIP wake clock correction.
     pub fn cycles_until_timer(&self) -> u32 {
-        let remaining = self.rwip_correct_at.map_or(u32::MAX, |at| {
-            at.saturating_sub(self.clock.cycles()).min(u32::MAX as u64) as u32
-        });
+        let remaining = self
+            .event_due
+            .saturating_sub(self.clock.cycles())
+            .min(u32::MAX as u64) as u32;
         Dispatch::cycles_until_deadline(self).min(remaining)
     }
+
     pub fn lines_dirty(&mut self) -> bool { let st = self.source_status(); if st != self.last_status { self.last_status = st; true } else { false } }
     /// Interrupt lines for both cores in one pass over the sources that are active.
     pub fn cpu_lines_both(&self) -> (u32, u32) {
@@ -832,6 +954,52 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mwdt_routes_irq_then_only_resets_app_cpu() {
+        let mut periph = Peripherals::new([0; 6]);
+        let timg1 = 0x6002_0000;
+        periph.write32(timg1 + 0x64, 0x50d8_3aa1);
+        periph.write32(timg1 + 0x4c, 1 << 16);
+        periph.write32(timg1 + 0x50, 5);
+        periph.write32(timg1 + 0x54, 7);
+        periph.write32(timg1 + 0x70, WDT_INT);
+        periph.write32(timg1 + 0x48, (1 << 31) | (1 << 29) | (2 << 27) | (1 << 12));
+
+        assert!(!periph.tick(5 * APB_DIVIDER - 1));
+        assert!(periph.tick(1));
+        assert_ne!(periph.source_status()[1] & (1 << (SRC_TG1_WDT % 32)), 0);
+        periph.write32(timg1 + 0x7c, WDT_INT);
+        assert_eq!(periph.source_status()[1] & (1 << (SRC_TG1_WDT % 32)), 0);
+
+        assert!(!periph.tick(7 * APB_DIVIDER - 1));
+        assert!(periph.tick(1));
+        assert!(!periph.rtc.sw_reset);
+        assert!(periph.rtc.take_app_cpu_reset());
+        assert_eq!(periph.read32(0x6000_8038) & 0xfff, (0x11 << 6) | 1);
+    }
+
+    #[test]
+    fn rwdt_retains_slow_time_and_pauses_during_sleep() {
+        let mut periph = Peripherals::new([0; 6]);
+        let rtc = 0x6000_8000;
+        periph.write32(rtc + 0xb0, 0x50d8_3aa1);
+        periph.write32(rtc + 0x9c, 2);
+        periph.write32(rtc + 0x98, (1 << 31) | (1 << 28) | (1 << 9));
+        periph.tick(RTC_DIVIDER);
+        periph.advance_rtc_sleep(10 * RTC_DIVIDER);
+
+        let mut rebooted = Peripherals::new([0; 6]);
+        rebooted.retain_rtc(&mut periph);
+        rebooted.schedule_watchdogs();
+        rebooted.write32(rtc + 0x40, 1 << 3);
+        assert_eq!(rebooted.rtc_slow_ticks(), 11);
+        assert!(!rebooted.tick(3 * RTC_DIVIDER - 1));
+        assert!(rebooted.tick(1));
+        assert_ne!(rebooted.source_status()[1] & (1 << (SRC_RTC_CORE % 32)), 0);
+        rebooted.write32(rtc + 0x4c, 1 << 3);
+        assert_eq!(rebooted.source_status()[1] & (1 << (SRC_RTC_CORE % 32)), 0);
+    }
 
     #[test]
     fn bt_wake_routes_masked_events_and_rearms_slot_correction() {

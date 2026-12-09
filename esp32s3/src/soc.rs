@@ -203,8 +203,12 @@ impl esp_soc::SocBus for SocBus {
         self.flush_ticks();
         let cause = self.periph.rtc.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
-            if self.periph.rtc.cpu_reset_mask & 2 != 0 { self.periph.rtc.app_cpu_reset = false; }
+            if self.periph.rtc.cpu_reset_mask & 2 != 0 {
+                self.periph.rtc.app_cpu_reset = false;
+            }
             self.periph.rtc.latch_reset_cause(cause, true);
+            self.periph.schedule_watchdogs();
+            self.refresh_tick_budget();
             self.irq_dirty = true;
             return cause;
         }
@@ -222,6 +226,11 @@ impl esp_soc::SocBus for SocBus {
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let sd_base = old.sd_cycle_base + old.clock_cycles();
         let p = &mut self.periph;
+        if !cold && cause != esp_periph::RST_RTCWDT_RTC {
+            p.retain_rtc(&mut old);
+        } else {
+            p.rtc.analog = old.rtc.analog;
+        }
         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
         p.wifi.link = old.wifi.link.surviving_reboot();
         // Host camera cadence and logging survive; guest capture state resets.
@@ -236,14 +245,10 @@ impl esp_soc::SocBus for SocBus {
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;
         p.spi0.psram_mr[2] = old.spi0.psram_mr[2]; p.spi1.psram_mr[2] = old.spi1.psram_mr[2];
-        if !cold && cause != esp_periph::RST_RTCWDT_RTC {
-            std::mem::swap(&mut p.rtc, &mut old.rtc);
-        } else {
-            p.rtc.analog = old.rtc.analog;
-        }
         p.rtc.app_cpu_reset = false;
         p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
         p.rtc.latch_reset_cause(cause, false);
+        p.schedule_watchdogs();
         p.usb.connected = old.usb.connected;            // the host side of the USB cable is not reset
         // The card keeps its power and its state; IDF's init resets it with CMD0. The USB-OTG
         // cable stays plugged in; the host sees the reset core's pull-up go.
@@ -268,9 +273,15 @@ impl esp_soc::SocBus for SocBus {
     fn soc_power_off(&self) -> bool { self.board_power_off() }
     fn request_reset(&mut self, cause: u32) { self.periph.rtc.request_reset(cause); }
     fn cpu_reset_mask(&self) -> u32 {
-        if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) { self.periph.rtc.cpu_reset_mask | 1 } else { 0 }
+        if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) {
+            self.periph.rtc.cpu_reset_mask | 1
+        } else {
+            0
+        }
     }
-    fn take_app_cpu_reset(&mut self) -> bool { std::mem::take(&mut self.periph.rtc.app_cpu_reset) }
+    fn take_app_cpu_reset(&mut self) -> bool {
+        self.periph.rtc.take_app_cpu_reset()
+    }
     fn reset_cause(&self) -> u32 { self.periph.rtc.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
     fn console_take(&mut self) -> [Vec<u8>; 4] {

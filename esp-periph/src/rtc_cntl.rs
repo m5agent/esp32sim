@@ -8,7 +8,9 @@ use emu_core::ClockDomain;
 pub const RST_POWERON: u32 = 1; pub const RST_SW_SYS: u32 = 3; pub const RST_RTCWDT_SYS: u32 = 9; pub const RST_SW_CPU: u32 = 12;
 pub const RST_RTCWDT_CPU: u32 = 13; pub const RST_RTCWDT_RTC: u32 = 16;
 /// Per-CPU causes from ESP-IDF v5.5.5 soc/esp32s3/include/soc/reset_reasons.h.
-pub fn cpu_reset_cause(cause: u32) -> bool { matches!(cause, 11 | RST_SW_CPU | RST_RTCWDT_CPU | 17) }
+pub fn cpu_reset_cause(cause: u32) -> bool {
+    matches!(cause, 11 | RST_SW_CPU | RST_RTCWDT_CPU | 17)
+}
 
 pub fn reset_cause_name(c: u32) -> &'static str {
     match c { 1 => "POWERON", 3 => "RTC_SW_SYS_RESET", 5 => "DEEPSLEEP", 7 => "TG0WDT_SYS_RESET", 8 => "TG1WDT_SYS_RESET", 9 => "RTCWDT_SYS_RESET", 11 => "TG0WDT_CPU_RESET",
@@ -27,28 +29,53 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
     pub fn request_reset(&mut self, cause: u32) {
-        if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; self.cpu_reset_mask = 0; }
+        if !self.sw_reset {
+            self.sw_reset = true;
+            self.reset_cause = cause;
+            self.cpu_reset_mask = 0;
+        }
     }
 
     pub fn request_watchdog_reset(&mut self, reset: WatchdogReset) {
-        if self.sw_reset { return; }
-        if reset.cpu_mask & 2 != 0 { self.reset_app_cpu(reset.cause); }
-        if reset.cpu_mask == 0 || reset.cpu_mask & 1 != 0 {
+        if self.sw_reset {
+            if cpu_reset_cause(self.reset_cause) && reset.cpu_mask & 2 != 0 && !self.app_cpu_reset {
+                self.reset_app_cpu(reset.cause);
+                self.cpu_reset_mask |= 2;
+            }
+            return;
+        }
+        if reset.cpu_mask & 2 != 0 {
+            self.reset_app_cpu(reset.cause);
+        }
+        if reset.cpu_mask == 0 {
             self.request_reset(reset.cause);
-            self.cpu_reset_mask = reset.cpu_mask;
+        } else if reset.cpu_mask & 1 != 0 {
+            self.request_reset(reset.cause);
+            self.cpu_reset_mask = 1 | (u32::from(self.app_cpu_reset) << 1);
         }
     }
 
     fn reset_app_cpu(&mut self, cause: u32) {
         self.app_cpu_reset = true;
+        self.latch_app_reset_cause(cause);
+    }
+
+    pub fn take_app_cpu_reset(&mut self) -> bool {
+        // A simultaneous PRO reset delivers both pulses in Machine::reboot.
+        !self.sw_reset && std::mem::take(&mut self.app_cpu_reset)
+    }
+
+    pub fn latch_app_reset_cause(&mut self, cause: u32) {
         let prev = self.ram.read(0x38);
-        self.ram.write(0x38, (prev & !(0x3f << 6)) | ((cause & 0x3f) << 6));
+        self.ram
+            .write(0x38, (prev & !(0x3f << 6)) | ((cause & 0x3f) << 6));
     }
 
     pub fn latch_reset_cause(&mut self, cause: u32, cpu_only: bool) {
         let prev = self.ram.read(0x38);
         let mask = if cpu_only { 0x3f } else { 0xfff };
-        self.ram.write(0x38, (prev & !mask) | ((cause | cause << 6) & mask));
+        self.ram
+            .write(0x38, (prev & !mask) | ((cause | cause << 6) & mask));
         self.reset_cause = cause;
         self.sw_reset = false;
         self.cpu_reset_mask = 0;
@@ -64,18 +91,31 @@ impl RtcCntl {
 
     pub fn wdt_deadline(&self) -> Option<u64> {
         let conf = self.ram.read(self.wdt_base);
-        if conf & (1 << 31) == 0 || conf & 0x7ff8_0000 == 0 || self.sw_reset { return None; }
-        Some(self.wdt_timeout(self.wdt_stage).saturating_sub(self.wdt_count))
+        if conf & (1 << 31) == 0 || conf & 0x7ff8_0000 == 0 || self.sw_reset {
+            return None;
+        }
+        Some(
+            self.wdt_timeout(self.wdt_stage)
+                .saturating_sub(self.wdt_count),
+        )
     }
 
     /// Advance the watchdog by RTC slow-clock ticks.
     pub fn wdt_tick(&mut self, ticks: u64) {
+        self.wdt_tick_for_cpus(ticks, 3);
+    }
+
+    pub fn wdt_tick_for_cpus(&mut self, ticks: u64, cpus: u32) {
         let conf0 = self.ram.read(self.wdt_base);
-        if conf0 & (1 << 31) == 0 || conf0 & 0x7ff8_0000 == 0 || self.sw_reset { return; }
+        if conf0 & (1 << 31) == 0 || conf0 & 0x7ff8_0000 == 0 || self.sw_reset {
+            return;
+        }
         self.wdt_count = self.wdt_count.saturating_add(ticks);
         for _ in 0..4 {
             let timeout = self.wdt_timeout(self.wdt_stage);
-            if self.wdt_count < timeout { return; }
+            if self.wdt_count < timeout {
+                return;
+            }
             self.wdt_count -= timeout;
             let action = (conf0 >> (28 - 3 * self.wdt_stage)) & 7;
             self.wdt_stage = (self.wdt_stage + 1) % 4;
@@ -85,14 +125,21 @@ impl RtcCntl {
                 2 => {
                     // RTC_CNTL_WDT_{PRO,APP}CPU_RESET_EN (ESP-IDF v5.5.5 rtc_cntl_reg.h).
                     let pro_bit = if self.wdt_base == 0x8c { 9 } else { 11 };
-                    let mask = (conf0 >> pro_bit & 1) | (conf0 >> (pro_bit - 2) & 2);
-                    if mask != 0 { self.request_watchdog_reset(WatchdogReset { cause: RST_RTCWDT_CPU, cpu_mask: mask }); }
+                    let mask = ((conf0 >> pro_bit & 1) | (conf0 >> (pro_bit - 2) & 2)) & cpus;
+                    if mask != 0 {
+                        self.request_watchdog_reset(WatchdogReset {
+                            cause: RST_RTCWDT_CPU,
+                            cpu_mask: mask,
+                        });
+                    }
                 }
                 3 => self.request_reset(RST_RTCWDT_SYS),
                 4 => self.request_reset(RST_RTCWDT_RTC),
                 _ => {}
             }
-            if self.sw_reset { return; }
+            if self.sw_reset {
+                return;
+            }
         }
         self.wdt_count %= (0..4).map(|stage| self.wdt_timeout(stage)).sum::<u64>();
         while self.wdt_count >= self.wdt_timeout(self.wdt_stage) {
@@ -125,14 +172,23 @@ impl RtcCntl {
             0x0 => {
                 // RTC_CNTL_OPTIONS0, ESP-IDF v5.5.5 esp32/esp32s3 rtc_cntl_reg.h.
                 let dual = self.wdt_base != 0x90;
-                if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); }
-                else {
+                if v & (1 << 31) != 0 {
+                    self.request_reset(RST_SW_SYS);
+                } else {
                     let cpu_mask = (v >> 5 & 1) | (u32::from(dual && v & (1 << 4) != 0) << 1);
-                    if cpu_mask != 0 { self.request_watchdog_reset(WatchdogReset { cause: RST_SW_CPU, cpu_mask }); }
+                    if cpu_mask != 0 {
+                        self.request_watchdog_reset(WatchdogReset {
+                            cause: RST_SW_CPU,
+                            cpu_mask,
+                        });
+                    }
                 }
-                self.ram.write(off, v & !((1 << 31) | (1 << 5) | (u32::from(dual) << 4)));
+                self.ram
+                    .write(off, v & !((1 << 31) | (1 << 5) | (u32::from(dual) << 4)));
             }
-            0x38 => self.ram.write(off, (v & !0xfff) | (self.ram.read(off) & 0xfff)),
+            0x38 => self
+                .ram
+                .write(off, (v & !0xfff) | (self.ram.read(off) & 0xfff)),
             0x4c if self.wdt_base != 0x8c => self.ram.write(0x44, self.ram.read(0x44) & !v),
             0xc => { if v & (1 << 31) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
             0x80c | 0x830 if self.sens_adc => self.sens_meas(off, v),

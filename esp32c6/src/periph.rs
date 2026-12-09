@@ -7,13 +7,12 @@
 //! RTC timer, store registers, watchdog), PCR, PMU and the RNG.
 
 use crate::radio::Ieee802154;
+use crate::watchdog::{Watchdogs, APB_DIVIDER, RTC_DIVIDER};
 use crate::wifi::{ModemBb, WifiMac};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
 use esp_periph::{Aes, Efuse, Gpio, GpSpi, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
-use esp_periph::rtc_cntl::RtcCntl;
-use esp_periph::timg::TimerGroupLayout;
 
 pub const CPU_HZ: u64 = 160_000_000;
 pub const PERIPH_BASE: u32 = 0x6000_0000;
@@ -177,7 +176,6 @@ pub struct LpSys {
     pub ram: RegRam,
     pub reset_cause: u32,
     pub sw_reset: bool,
-    watchdog: RtcCntl,
     /// LP_TIMER: RTC slow-clock ticks since power-on and the value latched by an UPDATE
     pub slow_ticks: u64,
     pub time_latch: u64,
@@ -185,17 +183,15 @@ pub struct LpSys {
 impl Default for LpSys { fn default() -> Self { Self::new() } }
 impl LpSys {
     pub const CLKRST: u32 = 0x000; pub const AON: u32 = 0x400; pub const WDT: u32 = 0x800; pub const TIMER: u32 = 0xc00;
-    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, watchdog: RtcCntl::with_wdt_base(0x98), slow_ticks: 0, time_latch: 0 } }
+    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0 } }
     pub fn request_reset(&mut self, cause: u32) {
-        if !self.sw_reset { self.reset_cause = cause; self.sw_reset = true; }
+        if !self.sw_reset {
+            self.reset_cause = cause;
+            self.sw_reset = true;
+        }
     }
-    pub fn read(&mut self, off: u32) -> u32 {
+    pub fn read(&self, off: u32) -> u32 {
         match off {
-            // ESP-IDF v5.5.5 soc/esp32c6/register/soc/lp_wdt_reg.h.
-            // LP_WDT shares the RTC stage, timeout, feed and protection registers with S3.
-            0x800..=0x818 => self.watchdog.read(0x98 + off - Self::WDT),
-            0x824 => (self.watchdog.read(0x44) & (1 << 3)) << 28,
-            0x828 => self.read(0x824) & self.ram.read(0x82c),
             0x010 => (self.ram.read(off) & !0x1f) | (self.reset_cause & 0x1f),   // LP_CLKRST_RESET_CAUSE
             0xc14 => self.time_latch as u32, 0xc18 => (self.time_latch >> 32) as u32,   // LP_TIMER_MAIN_BUF0
             0xc10 => self.ram.read(off) & !(1 << 28),                                   // MAIN_TIMER_UPDATE self-clears
@@ -205,8 +201,6 @@ impl LpSys {
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x800..=0x818 => self.watchdog.write(0x98 + off - Self::WDT, v),
-            0x830 => self.watchdog.write(0x4c, (v >> 28) & (1 << 3)),
             0x434 => { if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); } self.ram.write(off, v & !(1 << 31)); }   // LP_AON_SYS_CFG.HPSYS_SW_RESET
             0x438 => { if v & (1 << 28) != 0 { self.request_reset(RST_SW_CPU); } self.ram.write(off, v & !(1 << 28)); }   // LP_AON_CPUCORE0_CFG.CPU_CORE0_SW_RESET
             0xc10 => { if v & (1 << 28) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
@@ -220,17 +214,7 @@ impl Device for LpSys {
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
     fn tick(&mut self, ticks: u64) {
         self.slow_ticks += ticks;
-        self.watchdog.wdt_tick(ticks);
-        if self.watchdog.sw_reset {
-            self.watchdog.sw_reset = false;
-            self.request_reset(self.watchdog.reset_cause);
-        }
     }
-    fn irq_sources(&self) -> u64 {
-        u64::from(self.watchdog.ram.read(0x44) & (1 << 3) != 0 && self.ram.read(0x82c) & (1 << 31) != 0)
-    }
-    fn has_deadline(&self) -> bool { true }
-    fn next_deadline(&self) -> Option<u64> { self.watchdog.wdt_deadline() }
 }
 
 /// The C6's SPI flash controller is the shared `SpiMem` plus a few status registers of its own:
@@ -447,12 +431,47 @@ pub struct OptionalPeripherals {
     pub sdio: crate::sdio::SdioSlave,
 }
 
+/// C6 TIMG has one counter and a separately scheduled watchdog.
+pub struct C6TimerGroup(pub TimerGroup);
+impl Device for C6TimerGroup {
+    fn read(&mut self, off: u32) -> u32 {
+        self.0.read(off)
+    }
+
+    fn write(&mut self, off: u32, value: u32) -> WriteEffect {
+        self.0.write(off, value);
+        WriteEffect::NONE
+    }
+
+    #[inline(always)]
+    fn irq_sources(&self) -> u64 {
+        u64::from(self.0.int_raw & self.0.int_ena & 3)
+    }
+
+    fn clock(&self) -> Option<ClockDomain> {
+        Some(ClockDomain::Apb)
+    }
+
+    #[inline(always)]
+    fn tick(&mut self, ticks: u64) {
+        self.0.tick_counters::<1>(ticks);
+    }
+
+    fn has_deadline(&self) -> bool {
+        true
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.0.counter_deadline::<1>()
+    }
+}
+
 pub struct Peripherals {
     pub adc: esp_periph::sar_adc::SarAdc,
     pub uart: [Uart; 2],
     pub usb: UsbSerialJtag,
     pub systimer: Systimer,
-    pub timg: [TimerGroup; 2],
+    pub timg: [C6TimerGroup; 2],
     pub gpio: Gpio,
     pub io_mux: RegRam,
     pub i2c: esp_periph::i2c::I2c,
@@ -487,6 +506,8 @@ pub struct Peripherals {
     pub misc: Misc,
     pub spi_exec: bool,
     clock: ClockTree<4>,
+    watchdog_due: u64,
+    watchdogs: Box<Watchdogs>,
     pub ledc: Ledc,
     pub mcpwm: Mcpwm,
     /// PCNT at 0x6001_2000 (IDF v5.5.4 soc/esp32c6/register/soc/reg_base.h DR_REG_PCNT_BASE).
@@ -498,7 +519,7 @@ pub struct Peripherals {
 }
 
 // Every peripheral, where it sits (4 KB block number from 0x60000000), and its interrupt sources.
-device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 10), (ClockDomain::Apb, 2), (ClockDomain::RtcSlow, 1067), (ClockDomain::Cpu, 1)];
+device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 10), (ClockDomain::Apb, APB_DIVIDER), (ClockDomain::RtcSlow, RTC_DIVIDER), (ClockDomain::Cpu, 1)];
     0x04 "I2C0" optional (i2c) => [src::I2C_EXT0];
     0x0e "APB_SARADC" (adc) => [];
     0x00 "UART0" (uart[0]) => [src::UART0];
@@ -512,7 +533,9 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x16 "SDIO_HINF" alias (optional.sdio) => [];
     0x18 "SDIO_SLCHOST" alias (optional.sdio) delta 0x2000 => [];
     0x07 "LEDC" optional (ledc) => [src::LEDC];
+    0x08 "TIMG0_WDT" alias (watchdogs.main[0]) @ 0x48..=0x64 => [];
     0x08 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_WDT];
+    0x09 "TIMG1_WDT" alias (watchdogs.main[1]) @ 0x48..=0x64 => [];
     0x09 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_WDT];
     0x0a "SYSTIMER" (systimer) => [src::SYSTIMER_T0, src::SYSTIMER_T1, src::SYSTIMER_T2];
     0x0c "I2S" optional (optional.i2s0) => [src::I2S];
@@ -541,11 +564,12 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xa9 "BLE_AES" (ble_aes) delta -0x400 @ 0x400..=0x4ff => [];
     0xaf "I2C_ANA_MST" optional (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
     // the LP address space: PMU at 0xb0000 is generic; the four LP blocks below are one device
-    0xb0 "LP_CLKRST" (lpsys) delta -0x400 @ 0x400..=0x7ff => [src::LP_WDT];
+    0xb0 "LP_CLKRST" (lpsys) delta -0x400 @ 0x400..=0x7ff => [];
     0xb0 "EFUSE" (efuse) delta -0x800 @ 0x800..=0xbff => [];
     0xb0 "LP_TIMER" alias (lpsys) @ 0xc00..=0xfff => [];
     0xb1 "LP_AON" alias (lpsys) delta 0x400 @ 0x000..=0x3ff => [];
-    0xb1 "LP_WDT" alias (lpsys) delta -0x400 @ 0xc00..=0xfff => [];
+    0xb1 "LP_WDT" alias (watchdogs.lp) delta -0xc00 @ 0xc00..=0xc30 => [];
+    0xb1 "LP_SWD" alias (lpsys) delta -0x400 @ 0xc31..=0xfff => [];
     0xb2 "LPPERI_RNG" (rng) @ 0x808..=0x80b => [];
     0xc2 "ASSIST_DEBUG" (assist_debug) => [];
     0xc5 "INTPRI" (intc) => [src::FROM_CPU0, src::FROM_CPU0 + 1, src::FROM_CPU0 + 2, src::FROM_CPU0 + 3];
@@ -576,7 +600,7 @@ impl Peripherals {
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::with_watchdog(0, TimerGroupLayout::C6), TimerGroup::with_watchdog(1, TimerGroupLayout::C6)], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6),
+            timg: std::array::from_fn(|_| C6TimerGroup(TimerGroup::new())), gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6),
             efuse: efuse_c6(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemC6({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
@@ -585,6 +609,7 @@ impl Peripherals {
             ble_mac: Default::default(), intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
+            watchdog_due: u64::MAX, watchdogs: Box::new(Watchdogs::new()),
             optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
         }
     }
@@ -630,12 +655,11 @@ impl Peripherals {
         if addr == 0x6000_4004 && v & (1 << 5) != 0 && self.i2c.has_pinned_devices() {
             self.i2c.set_pins(self.i2c_pin(46).zip(self.i2c_pin(45)));
         }
-        if let Some(group) = match addr {
-            0x6009_6044 => Some(0),
-            0x6009_6050 => Some(1),
-            _ => None,
-        } {
-            self.timg[group].set_c6_watchdog_clock(v);
+        if matches!(addr, 0x6000_8048..=0x6000_8064 | 0x6000_9048..=0x6000_9064
+            | 0x600b_1c00..=0x600b_1c30 | 0x6009_6044 | 0x6009_6050)
+        {
+            self.write_watchdog(addr, v);
+            return;
         }
         if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }
         if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }
@@ -686,23 +710,77 @@ impl Peripherals {
 
     /// Advance every clocked device by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB-domain
     /// timers, the RTC slow clock), with delivered-tick accounting so a slow clock never drifts.
+    #[inline(always)]
     pub fn tick(&mut self, cycles: u64) -> bool {
         let changed = Dispatch::tick(self, cycles);
-        for timer in &mut self.timg {
-            if let Some(reset) = timer.take_watchdog_reset() { self.lpsys.request_reset(reset.cause); }
+        if self.clock.cycles() >= self.watchdog_due {
+            self.advance_watchdogs() | changed
+        } else {
+            changed
         }
-        changed || self.lpsys.sw_reset
+    }
+
+    #[cold]
+    fn write_watchdog(&mut self, addr: u32, value: u32) {
+        self.advance_watchdogs();
+        match addr {
+            0x6009_6044 => self.watchdogs.main[0].set_c6_clock(value),
+            0x6009_6050 => self.watchdogs.main[1].set_c6_clock(value),
+            _ => {}
+        }
+        mmio::write32(self, addr, value);
+        self.watchdog_due = self.watchdogs.deadline(self.clock.cycles());
+    }
+
+    #[cold]
+    fn advance_watchdogs(&mut self) -> bool {
+        let apb = self.clock.cycles() / APB_DIVIDER;
+        let ticks = apb - self.watchdogs.apb_at;
+        self.watchdogs.apb_at = apb;
+        let mut changed = false;
+        for (watchdog, timer) in self.watchdogs.main.iter_mut().zip(&mut self.timg) {
+            let before = timer.irq_sources();
+            watchdog.advance(ticks, &mut timer.0.int_raw);
+            changed |= before != timer.irq_sources();
+            if let Some(reset) = watchdog.take_reset() {
+                self.lpsys.request_reset(reset.cause);
+            }
+        }
+        let lp_irq = self.watchdogs.lp.enabled_irq();
+        if let Some(cause) = self.watchdogs.lp.advance(self.lpsys.slow_ticks) {
+            self.lpsys.request_reset(cause);
+        }
+        self.watchdog_due = self.watchdogs.deadline(self.clock.cycles());
+        changed || lp_irq != self.watchdogs.lp.enabled_irq() || self.lpsys.sw_reset
+    }
+
+    pub(crate) fn retain_lp_watchdog(&mut self, old: &mut Self) {
+        self.lpsys = std::mem::take(&mut old.lpsys);
+        std::mem::swap(&mut self.watchdogs.lp, &mut old.watchdogs.lp);
+        // Digital resets rebuild the ClockTree from zero. Deliver elapsed RTC
+        // ticks before scheduling the retained watchdog on the new clock.
+        let _ = self.watchdogs.lp.advance(self.lpsys.slow_ticks);
+        self.watchdog_due = self.watchdogs.deadline(self.clock.cycles());
     }
 
     /// CPU cycles until the earliest device deadline (systimer, TIMG, the radio's air-time and
     /// timer countdowns, a running RMT channel), conservative by one device tick;
     /// `u32::MAX` when nothing is armed. What a host that skips idle time may skip.
-    pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
+    pub fn cycles_until_timer(&self) -> u32 {
+        let watchdog = self.watchdog_due.saturating_sub(self.clock.cycles());
+        Dispatch::cycles_until_deadline(self).min(watchdog.min(u64::from(u32::MAX)) as u32)
+    }
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
 
     /// Which interrupt sources are asserted right now.
-    pub fn source_status(&self) -> [u32; 4] { Dispatch::source_status(self) }
+    pub fn source_status(&self) -> [u32; 4] {
+        let mut sources = Dispatch::source_status(self);
+        if self.watchdogs.lp.enabled_irq() {
+            sources[src::LP_WDT / 32] |= 1 << (src::LP_WDT % 32);
+        }
+        sources
+    }
 
     /// Refresh the interrupt matrix; returns true if any source changed.
     pub fn refresh_lines(&mut self) -> bool {

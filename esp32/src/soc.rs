@@ -162,7 +162,9 @@ impl esp_soc::SocBus for SocBus {
         self.light_sleep = false;
         let cause = self.periph.rtc.0.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
-            if self.periph.rtc.0.cpu_reset_mask & 2 != 0 { self.periph.rtc.0.app_cpu_reset = false; }
+            if self.periph.rtc.0.cpu_reset_mask & 2 != 0 {
+                self.periph.rtc.0.app_cpu_reset = false;
+            }
             self.periph.rtc.0.latch_reset_cause(cause, true);
             self.irq_dirty = true;
             return cause;
@@ -206,9 +208,15 @@ impl esp_soc::SocBus for SocBus {
     }
     fn cpu_reset_mask(&self) -> u32 {
         let rtc = &self.periph.rtc.0;
-        if esp_periph::rtc_cntl::cpu_reset_cause(rtc.reset_cause) { rtc.cpu_reset_mask | 1 } else { 0 }
+        if esp_periph::rtc_cntl::cpu_reset_cause(rtc.reset_cause) {
+            rtc.cpu_reset_mask | 1
+        } else {
+            0
+        }
     }
-    fn take_app_cpu_reset(&mut self) -> bool { std::mem::take(&mut self.periph.rtc.0.app_cpu_reset) }
+    fn take_app_cpu_reset(&mut self) -> bool {
+        self.periph.rtc.0.take_app_cpu_reset()
+    }
     fn reset_cause(&self) -> u32 {
         self.periph.rtc.0.reset_cause
     }

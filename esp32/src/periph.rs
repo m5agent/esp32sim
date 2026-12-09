@@ -773,7 +773,12 @@ impl Device for ClassicRtc {
             Device::tick(&mut self.0, ticks);
         }
     }
-    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left().into_iter().chain(self.0.wdt_deadline()).min() }
+    fn next_deadline(&self) -> Option<u64> {
+        self.sleep_ticks_left()
+            .into_iter()
+            .chain(self.0.wdt_deadline())
+            .min()
+    }
 }
 
 // ESP-IDF v5.5.4 register/soc/syscon_reg.h:273-274: SYSCON_DATE_REG resets to 0x16042000. Bit 31 is
@@ -1070,6 +1075,11 @@ impl Peripherals {
         }
     }
     pub fn write32(&mut self, addr: u32, mut v: u32) {
+        // Classic TRM §7.1: DPORT's dedicated APP reset records reason 0x0e.
+        // The DPORT state machine itself holds and releases that core.
+        if addr == 0x3ff0_002c && v & 1 != 0 && self.dport.ram.read(0x2c) & 1 == 0 {
+            self.rtc.0.latch_app_reset_cause(0x0e);
+        }
         match addr {
             RWBT_BASE_TIME => {
                 if v & RWBT_SAMPLE != 0 { self.rwbt_sample_cycles = self.clock.cycles(); }
@@ -1211,7 +1221,9 @@ impl Peripherals {
         for timer in &mut self.timg {
             let before = timer.irq_sources();
             timer.tick(ticks);
-            if let Some(reset) = timer.timer.take_watchdog_reset() { self.rtc.0.request_watchdog_reset(reset); }
+            if let Some(reset) = timer.watchdog.take_reset() {
+                self.rtc.0.request_watchdog_reset(reset);
+            }
             irq_changed |= before != timer.irq_sources();
         }
         irq_changed |= self.rtc.0.app_cpu_reset || self.rtc.0.sw_reset;

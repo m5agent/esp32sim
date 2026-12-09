@@ -336,7 +336,9 @@ impl<S: Soc> Machine<S> {
     /// Returns the reset cause that the boot ROM will report.
     pub fn reboot(&mut self) -> u32 {
         let cpu_mask = self.bus.cpu_reset_mask();
-        if cpu_mask == 0 { self.bus.board().reset_spi_sd_observation(); }
+        if cpu_mask == 0 {
+            self.bus.board().reset_spi_sd_observation();
+        }
         // where core 0 was when the reset took effect (the C6 ROM prints it as `Saved PC`)
         let pc = self.cores[0].pc();
         self.bus.note_pc(pc);
@@ -344,9 +346,13 @@ impl<S: Soc> Machine<S> {
         self.bus.note_core_pcs(&pcs);
         let cause = self.bus.reboot(self.mac);
         for (i, c) in self.cores.iter_mut().enumerate() {
-            if cpu_mask != 0 && cpu_mask & (1 << i) == 0 { continue; }
+            if cpu_mask != 0 && cpu_mask & (1 << i) == 0 {
+                continue;
+            }
             S::reset_core_with_bus(c, &mut self.bus, i);
-            if i > 0 && cpu_mask == 0 { self.core_held[i] = true; }
+            if i > 0 && cpu_mask == 0 {
+                self.core_held[i] = true;
+            }
             self.model_ready_at[i] = self.bus.cycles();
         }
         self.reboots += 1;
@@ -443,7 +449,9 @@ impl<S: Soc> Machine<S> {
             S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
             self.model_ready_at[1] = self.bus.cycles();
         }
-        if self.bus.refresh_irq() || app_reset { self.present_irqs(); }
+        if self.bus.refresh_irq() || app_reset {
+            self.present_irqs();
+        }
         S::peripheral_event(&self.bus, &mut self.cores);
     }
     fn present_irqs(&mut self) {

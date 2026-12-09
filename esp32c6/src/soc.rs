@@ -150,6 +150,9 @@ impl esp_soc::SocBus for SocBus {
             p.ble_mac.enable(old.ble_mac.observing());
             p.ana_mst.model_rfpll = true;
         }
+        if cause != esp_periph::RST_RTCWDT_RTC {
+            p.retain_lp_watchdog(&mut old);
+        }
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
         p.adc.analog = old.adc.analog;
@@ -159,7 +162,6 @@ impl esp_soc::SocBus for SocBus {
         p.usb.connected = old.usb.connected;
         // The LP domain is not reset by a CPU or system reset: the STORE registers, the RTC
         // timer and the watchdog keep running, and the ROM reads the cause from LP_CLKRST.
-        if cause != esp_periph::RST_RTCWDT_RTC { p.lpsys = old.lpsys; }
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect
@@ -182,7 +184,9 @@ impl esp_soc::SocBus for SocBus {
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }
     fn request_reset(&mut self, cause: u32) { self.periph.lpsys.request_reset(cause); }
     fn cpu_reset_mask(&self) -> u32 {
-        u32::from(esp_periph::rtc_cntl::cpu_reset_cause(self.periph.lpsys.reset_cause))
+        u32::from(esp_periph::rtc_cntl::cpu_reset_cause(
+            self.periph.lpsys.reset_cause,
+        ))
     }
     fn reset_cause(&self) -> u32 { self.periph.lpsys.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }

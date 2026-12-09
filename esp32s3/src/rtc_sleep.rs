@@ -31,7 +31,7 @@ impl SocBus {
     }
 
     pub(crate) fn rtc_timer_remaining(&self) -> Option<u64> {
-        let relative = self.rtc_sleep_target?.wrapping_sub(self.periph.rtc.slow_ticks) & TIMER_MASK;
+        let relative = self.rtc_sleep_target?.wrapping_sub(self.periph.rtc_slow_ticks()) & TIMER_MASK;
         Some(if relative & (1 << 47) == 0 { relative } else { 0 })
     }
 

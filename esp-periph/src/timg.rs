@@ -7,7 +7,6 @@ use emu_core::ClockDomain;
 // ------------------------------------------------------------------ Timer group (T0/T1 + WDT + RTC calibration)
 pub struct TimerGroup {
     ram: RegRam,
-    watchdog: Option<MainWatchdog>,
     pub t: [Timer; 2],
     pub int_raw: u32, pub int_ena: u32,
 }
@@ -23,9 +22,13 @@ pub struct WatchdogReset {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TimerGroupLayout { Classic, S3, C6 }
+pub enum TimerGroupLayout {
+    Classic,
+    S3,
+    C6,
+}
 
-struct MainWatchdog {
+pub struct MainWatchdog {
     group: usize,
     layout: TimerGroupLayout,
     clock_rate: u64,
@@ -39,27 +42,75 @@ struct MainWatchdog {
 }
 
 impl MainWatchdog {
+    pub fn new(group: usize, layout: TimerGroupLayout) -> Self {
+        Self {
+            group,
+            layout,
+            clock_rate: if layout == TimerGroupLayout::C6 {
+                80
+            } else {
+                1
+            },
+            config: 0x4c000,
+            prescaler: 1 << 16,
+            holds: [26_000_000, 134_217_727, 1_048_575, 1_048_575],
+            key: 0,
+            stage: 0,
+            elapsed: 0,
+            reset: None,
+        }
+    }
+
+    /// C6 PCR_TIMGx_WDT_CLK_CONF, ESP-IDF v5.5.5 soc/esp32c6/register/soc/pcr_reg.h.
+    pub fn set_c6_clock(&mut self, register: u32) {
+        self.clock_rate = if register & (1 << 22) != 0 {
+            [80, 160, 35, 0][(register >> 20 & 3) as usize]
+        } else {
+            0
+        };
+    }
+
+    pub fn take_reset(&mut self) -> Option<WatchdogReset> {
+        self.reset.take()
+    }
+
+    fn armed(&self) -> bool {
+        self.config & WDT_EN != 0
+            && self.config & 0x7f80_0000 != 0
+            && self.clock_rate != 0
+            && self.reset.is_none()
+    }
+
     fn divisor(&self) -> u64 {
         u64::from((self.prescaler >> 16).max(1)) * self.clock_denominator()
     }
 
     // C6 consumes 40, 80 or 17.5 MHz watchdog clocks against the fixed 80 MHz APB
     // domain used to schedule the timer group. Scale in half-MHz units to retain phase.
-    fn clock_denominator(&self) -> u64 { if self.layout == TimerGroupLayout::C6 { 160 } else { 1 } }
+    fn clock_denominator(&self) -> u64 {
+        if self.layout == TimerGroupLayout::C6 {
+            160
+        } else {
+            1
+        }
+    }
 
     fn restart(&mut self) {
         self.stage = 0;
         self.elapsed = 0;
     }
 
-    fn deadline(&self) -> Option<u64> {
-        if self.clock_rate == 0 || self.config & WDT_EN == 0 || self.config & 0x7f80_0000 == 0 || self.reset.is_some() {
-            return None;
-        }
-        Some(self.stage_ticks().saturating_sub(self.elapsed).div_ceil(self.clock_rate))
+    pub fn deadline(&self) -> Option<u64> {
+        self.armed().then(|| {
+            self.stage_ticks()
+                .saturating_sub(self.elapsed)
+                .div_ceil(self.clock_rate)
+        })
     }
 
-    fn stage_ticks(&self) -> u64 { u64::from(self.holds[self.stage].max(1)) * self.divisor() }
+    fn stage_ticks(&self) -> u64 {
+        u64::from(self.holds[self.stage].max(1)) * self.divisor()
+    }
 
     #[cold]
     fn expire(&mut self, ticks: u64, raw: &mut u32) {
@@ -68,7 +119,9 @@ impl MainWatchdog {
         // full turns are equivalent because the raw status is sticky until cleared by software.
         for _ in 0..4 {
             let limit = self.stage_ticks();
-            if self.elapsed < limit { return; }
+            if self.elapsed < limit {
+                return;
+            }
             self.elapsed -= limit;
             let action = (self.config >> (29 - self.stage * 2)) & 3;
             self.stage = (self.stage + 1) % 4;
@@ -76,22 +129,38 @@ impl MainWatchdog {
                 1 => *raw |= self.irq_bit(),
                 2 => {
                     let cpu_mask = match self.layout {
-                        TimerGroupLayout::Classic => 3,
+                        TimerGroupLayout::Classic => 1 << self.group.min(1),
                         TimerGroupLayout::S3 => (self.config >> 13 & 1) | (self.config >> 11 & 2),
                         TimerGroupLayout::C6 => self.config >> 13 & 1,
                     };
-                    if cpu_mask == 0 { continue; }
-                    self.reset = Some(WatchdogReset { cause: if self.group == 0 { 11 } else { 17 }, cpu_mask });
+                    if cpu_mask == 0 {
+                        continue;
+                    }
+                    // Classic ESP32 TRM §7.1: both groups latch 0x0b on their own CPU.
+                    let cause = if self.group == 0 || self.layout == TimerGroupLayout::Classic {
+                        0x0b
+                    } else {
+                        0x11
+                    };
+                    self.reset = Some(WatchdogReset { cause, cpu_mask });
                     return;
                 }
                 3 => {
-                    self.reset = Some(WatchdogReset { cause: if self.group == 0 { 7 } else { 8 }, cpu_mask: 0 });
+                    self.reset = Some(WatchdogReset {
+                        cause: if self.group == 0 { 7 } else { 8 },
+                        cpu_mask: 0,
+                    });
                     return;
                 }
                 _ => {}
             }
         }
-        let period = self.holds.iter().map(|&hold| u64::from(hold.max(1))).sum::<u64>() * self.divisor();
+        let period = self
+            .holds
+            .iter()
+            .map(|&hold| u64::from(hold.max(1)))
+            .sum::<u64>()
+            * self.divisor();
         self.elapsed %= period;
         while self.elapsed >= self.stage_ticks() {
             self.elapsed -= self.stage_ticks();
@@ -99,16 +168,27 @@ impl MainWatchdog {
         }
     }
 
-    fn tick(&mut self, ticks: u64, raw: &mut u32) {
-        if let Some(until) = self.deadline() {
-            let elapsed = ticks.saturating_mul(self.clock_rate);
-            if ticks < until { self.elapsed += elapsed; } else { self.expire(elapsed, raw); }
+    pub fn advance(&mut self, ticks: u64, raw: &mut u32) {
+        if !self.armed() {
+            return;
+        }
+        let elapsed = ticks.saturating_mul(self.clock_rate);
+        if elapsed < self.stage_ticks().saturating_sub(self.elapsed) {
+            self.elapsed += elapsed;
+        } else {
+            self.expire(elapsed, raw);
         }
     }
 
-    fn irq_bit(&self) -> u32 { if self.layout == TimerGroupLayout::C6 { 1 << 1 } else { WDT_INT } }
+    fn irq_bit(&self) -> u32 {
+        if self.layout == TimerGroupLayout::C6 {
+            1 << 1
+        } else {
+            WDT_INT
+        }
+    }
 
-    fn read(&self, off: u32) -> u32 {
+    pub fn read(&self, off: u32) -> u32 {
         match off {
             0x48 => self.config,
             0x4c => self.prescaler,
@@ -118,19 +198,41 @@ impl MainWatchdog {
         }
     }
 
-    fn write(&mut self, off: u32, value: u32) {
-        if off == 0x64 { self.key = value; return; }
-        if self.key != WDT_KEY { return; }
+    pub fn write(&mut self, off: u32, value: u32) {
+        if off == 0x64 {
+            self.key = value;
+            return;
+        }
+        if self.key != WDT_KEY {
+            return;
+        }
         match off {
             0x48 => {
-                if (self.config ^ value) & WDT_EN != 0 { self.restart(); }
-                self.config = if self.layout == TimerGroupLayout::C6 { value & !(1 << 22) } else { value };
+                if (self.config ^ value) & WDT_EN != 0 {
+                    self.restart();
+                }
+                self.config = if self.layout == TimerGroupLayout::C6 {
+                    value & !(1 << 22)
+                } else {
+                    value
+                };
             }
             0x4c => self.prescaler = value & 0xffff_0000,
             0x50..=0x5c => self.holds[((off - 0x50) / 4) as usize] = value,
             0x60 => self.restart(),
             _ => {}
         }
+    }
+}
+
+impl Device for MainWatchdog {
+    fn read(&mut self, off: u32) -> u32 {
+        MainWatchdog::read(self, off)
+    }
+
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        MainWatchdog::write(self, off, v);
+        WriteEffect::NONE
     }
 }
 
@@ -226,43 +328,33 @@ impl TimerGroup {
     /// than 1.6 ms round to zero ticks and never fire.
     pub fn new() -> Self {
         let t = Timer { config: 0x6000_2000, ..Timer::default() };
-        TimerGroup { ram: RegRam::new(), watchdog: None, t: [t; 2], int_raw: 0, int_ena: 0 }
-    }
-    pub fn with_watchdog(group: usize, layout: TimerGroupLayout) -> Self {
-        let mut t = Self::new();
-        t.watchdog = Some(MainWatchdog {
-            group, layout, clock_rate: if layout == TimerGroupLayout::C6 { 80 } else { 1 }, config: 0x4c000, prescaler: 1 << 16,
-            holds: [26_000_000, 134_217_727, 1_048_575, 1_048_575],
-            key: 0, stage: 0, elapsed: 0, reset: None,
-        });
-        t
-    }
-    /// C6 PCR_TIMGx_WDT_CLK_CONF from ESP-IDF v5.5.5, soc/esp32c6/register/soc/pcr_reg.h.
-    pub fn set_c6_watchdog_clock(&mut self, register: u32) {
-        if let Some(wdt) = &mut self.watchdog {
-            wdt.clock_rate = if register & (1 << 22) != 0 { [80, 160, 35, 0][(register >> 20 & 3) as usize] } else { 0 };
-        }
-    }
-    pub fn watchdog_config(&self) -> u32 { self.watchdog.as_ref().map_or(0, |wdt| wdt.config) }
-    pub fn watchdog_deadline(&self) -> Option<u64> { self.watchdog.as_ref().and_then(MainWatchdog::deadline) }
-    pub fn take_watchdog_reset(&mut self) -> Option<WatchdogReset> { self.watchdog.as_mut()?.reset.take() }
-    pub fn tick_watchdog(&mut self, ticks: u64) {
-        if let Some(wdt) = &mut self.watchdog { wdt.tick(ticks, &mut self.int_raw); }
+        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0 }
     }
     pub fn tick(&mut self, apb_ticks: u64) {
-        self.tick_watchdog(apb_ticks);
-        let timers = if self.watchdog.as_ref().is_some_and(|wdt| wdt.layout == TimerGroupLayout::C6) { 1 } else { 2 };
-        for i in 0..timers {
+        self.tick_counters::<2>(apb_ticks);
+    }
+
+    #[inline(always)]
+    pub fn tick_counters<const N: usize>(&mut self, apb_ticks: u64) {
+        for i in 0..N {
             self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
         }
+    }
+
+    #[inline]
+    pub fn counter_deadline<const N: usize>(&self) -> Option<u64> {
+        self.t[..N]
+            .iter()
+            .filter_map(|t| {
+                let (steps, div) = t.alarm_gap()?;
+                Some((steps * div).saturating_sub(t.prescale_acc))
+            })
+            .min()
     }
     pub fn read(&mut self, off: u32) -> u32 {
         let (i, o) = if off < 0x24 { (0usize, off) } else if off < 0x48 { (1usize, off - 0x24) } else { (2, off) };
         if i < 2 {
             return self.t[i].read(o);
-        }
-        if let Some(wdt) = &self.watchdog {
-            if (0x48..=0x64).contains(&off) { return wdt.read(off); }
         }
         match off {
             0x68 => (self.ram.read(off) & !(1 << 15)) | (1 << 15),                       // RTCCALICFG: always RDY
@@ -278,9 +370,6 @@ impl TimerGroup {
             self.t[i].write(o, v, (1 << 54) - 1);
             return;
         }
-        if let Some(wdt) = &mut self.watchdog {
-            if (0x48..=0x64).contains(&off) { wdt.write(off, v); return; }
-        }
         match off {
             0x70 => self.int_ena = v, 0x7c => self.int_raw &= !v,
             _ => self.ram.write(off, v),
@@ -292,22 +381,13 @@ impl Default for TimerGroup { fn default() -> Self { Self::new() } }
 impl Device for TimerGroup {
     fn read(&mut self, off: u32) -> u32 { TimerGroup::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { TimerGroup::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 {
-        let watchdog = self.watchdog.as_ref().map_or(0, MainWatchdog::irq_bit);
-        u64::from(self.int_raw & self.int_ena & (3 | watchdog))
-    }
+    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & 7) as u64 }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
     fn tick(&mut self, apb_ticks: u64) { TimerGroup::tick(self, apb_ticks) }
     /// APB ticks until the earliest armed alarm.
     fn has_deadline(&self) -> bool { true }
     fn next_deadline(&self) -> Option<u64> {
-        let mut best = self.watchdog_deadline();
-        for t in &self.t {
-            let Some((steps, div)) = t.alarm_gap() else { continue };
-            let apb = (steps * div).saturating_sub(t.prescale_acc);
-            best = Some(best.map_or(apb, |b| b.min(apb)));
-        }
-        best
+        self.counter_deadline::<2>()
     }
 }
 

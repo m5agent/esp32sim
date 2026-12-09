@@ -25,3 +25,5 @@ mod ble;
 mod ble_aes;
 mod ble_mac;
 mod ecc;
+
+mod watchdog;

@@ -3,18 +3,24 @@
 //! T0 edge/level bits 12/11 (42-53), LACT enable/direction/reload/divider (397-420),
 //! alarm enable bit 10 (433-438). Timing and reset completion are inferred.
 use emu_core::ClockDomain;
-use esp_periph::{Device, TimerGroup, WriteEffect};
-use esp_periph::timg::{Timer, TimerGroupLayout, WDT_INT};
+use esp_periph::timg::{MainWatchdog, TimerGroupLayout, WDT_INT};
+use esp_periph::{Device, Timer, TimerGroup, WriteEffect};
 
 pub struct ClassicTimer {
     pub timer: TimerGroup,
+    pub watchdog: MainWatchdog,
     lact: Timer,
     lact_rtc: u32,
 }
 
 impl ClassicTimer {
     pub fn new(group: usize) -> Self {
-        Self { timer: TimerGroup::with_watchdog(group, TimerGroupLayout::Classic), lact: Timer::default(), lact_rtc: 0 }
+        Self {
+            timer: TimerGroup::new(),
+            watchdog: MainWatchdog::new(group, TimerGroupLayout::Classic),
+            lact: Timer::default(),
+            lact_rtc: 0,
+        }
     }
 
     // Lines follow INT_RAW and the per-timer EDGE/LEVEL_INT_EN bits; INT_ENA masks only INT_ST.
@@ -36,9 +42,13 @@ impl ClassicTimer {
             }
         }
         if pending & WDT_INT != 0 {
-            let config = self.timer.watchdog_config();
-            if config & (1 << 21) != 0 { bits |= 1 << 2; }
-            if config & (1 << 22) != 0 { bits |= 1 << 6; }
+            let config = self.watchdog.read(0x48);
+            if config & (1 << 21) != 0 {
+                bits |= 1 << 2;
+            }
+            if config & (1 << 22) != 0 {
+                bits |= 1 << 6;
+            }
         }
         if pending & (1 << 3) != 0 {
             if self.lact.config & (1 << 11) != 0 {
@@ -56,6 +66,7 @@ impl Device for ClassicTimer {
     fn read(&mut self, off: u32) -> u32 {
         match off {
             0x00..=0x47 => self.timer.t[(off / 0x24) as usize].read(off % 0x24),
+            0x48..=0x64 => self.watchdog.read(off),
             0x70 => self.lact.config,
             0x74 => self.lact_rtc,
             0x78..=0x94 => self.lact.read(off - 0x74),
@@ -69,6 +80,7 @@ impl Device for ClassicTimer {
     fn write(&mut self, off: u32, value: u32) -> WriteEffect {
         match off {
             0x00..=0x47 => self.timer.t[(off / 0x24) as usize].write(off % 0x24, value, u64::MAX),
+            0x48..=0x64 => self.watchdog.write(off, value),
             0x70 => self.lact.config = value,
             0x74 => self.lact_rtc = value,
             0x78..=0x94 => self.lact.write(off - 0x74, value, u64::MAX),
@@ -93,7 +105,7 @@ impl Device for ClassicTimer {
             timer.step(ticks, u64::MAX, || *int_raw |= 1 << i);
         }
         self.lact.step(ticks, u64::MAX, || *int_raw |= 1 << 3);
-        self.timer.tick_watchdog(ticks);
+        self.watchdog.advance(ticks, &mut self.timer.int_raw);
     }
 
     fn has_deadline(&self) -> bool {
@@ -102,7 +114,13 @@ impl Device for ClassicTimer {
 
     fn next_deadline(&self) -> Option<u64> {
         // Timer::deadline saturates; the 64-bit counters can overflow TimerGroup's 54-bit product.
-        self.timer.t.iter().chain([&self.lact]).filter_map(Timer::deadline).chain(self.timer.watchdog_deadline()).min()
+        self.timer
+            .t
+            .iter()
+            .chain([&self.lact])
+            .filter_map(Timer::deadline)
+            .chain(self.watchdog.deadline())
+            .min()
     }
 }
 
