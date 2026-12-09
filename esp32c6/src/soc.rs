@@ -46,8 +46,13 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn ble_enabled(&self) -> bool { self.periph.ble_mac.enabled() || !self.ble.hooks.is_empty() }
-    fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
-    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles) }
+    fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() + self.periph.ble_mac.pending_commands() }
+    fn ble_command(&mut self, command: &str) -> Result<(), String> {
+        if self.periph.ble_mac.enabled() { return self.periph.ble_mac.command(command) }
+        self.ble.command(command, self.cycles)
+    }
+    fn capture_ble_full(&mut self) { self.periph.ble_mac.capture(); }
+    fn ble_link_observation(&self) -> Option<esp_soc::json::Json> { self.periph.ble_mac.observation() }
     fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
     fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles) }
@@ -157,6 +162,8 @@ impl esp_soc::SocBus for SocBus {
         let p = &mut self.periph;
         if old.ble_mac.enabled() {
             p.ble_mac.enable(old.ble_mac.observing());
+            p.ble_mac.scan(old.ble_mac.scanning());
+            p.ble_mac.transfer_capture(&mut old.ble_mac);
             p.ana_mst.model_rfpll = true;
         }
         if cause != esp_periph::RST_RTCWDT_RTC {
@@ -271,5 +278,12 @@ impl esp_soc::SocBus for SocBus {
         let wifi = self.periph.wifi_mac.link.report();
         if !wifi.is_empty() { r.push(wifi); }
         r.join("\n")
+    }
+}
+
+impl crate::bus::SocBus {
+    /// Allow the virtual central to actively scan the C6's primary advertisements.
+    pub fn scan_ble_full(&mut self, enabled: bool) {
+        self.periph.ble_mac.scan(enabled);
     }
 }

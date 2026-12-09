@@ -57,7 +57,6 @@ fn full_ble_mode_restricts_chips_and_excludes_hci() {
         (&["--chip", "s3", "--ble", "full"], "requires C3 or C6"),
         (&["--chip", "c3", "--ble", "--ble", "full"], "mutually exclusive"),
         (&["--chip", "c6", "--ble", "full", "--ble"], "mutually exclusive"),
-        (&["--chip", "c6", "--ble", "full", "--ble-scan"], "supports passive advertising observation only"),
     ];
     for &(args, expected) in cases {
         let result = Command::new(env!("CARGO_BIN_EXE_esp32sim")).args(args).arg("--max-insns").arg("1").output().unwrap();
@@ -68,11 +67,11 @@ fn full_ble_mode_restricts_chips_and_excludes_hci() {
 }
 
 #[test]
-fn full_ble_accepts_c6_passive_observer() {
+fn full_ble_accepts_c6_active_scan_and_observer() {
     let rom = esp_soc::rom::require("esp32c6_rev0_rom.elf");
     let result = Command::new(env!("CARGO_BIN_EXE_esp32sim"))
         .args(["--chip", "esp32c6", "--boot", "rom", "--rom"]).arg(rom)
-        .args(["--ble", "full", "--ble-observe", "--max-insns", "1", "--no-dump"])
+        .args(["--ble", "full", "--ble-observe", "--ble-scan", "--max-insns", "1", "--no-dump"])
         .output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 }

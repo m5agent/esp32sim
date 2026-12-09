@@ -123,6 +123,9 @@ pub trait SocBus: Bus {
     fn ble_enabled(&self) -> bool { false }
     fn ble_pending_commands(&self) -> usize { 0 }
     fn ble_command(&mut self, _command: &str) -> Result<(), String> { Err("BLE is not enabled".into()) }
+    /// Bounded link-layer capture for an opt-in Device Service session.
+    fn capture_ble_full(&mut self) {}
+    fn ble_link_observation(&self) -> Option<crate::json::Json> { None }
     /// Keep the virtual controller's `[ble]` lines for `ble_log_take` instead of printing them (a
     /// host without stderr, the browser). A chip without the virtual controller has none.
     fn ble_keep_log(&mut self) {}
