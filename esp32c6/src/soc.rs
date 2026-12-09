@@ -35,8 +35,17 @@ impl Soc for C6 {
 }
 
 impl esp_soc::SocBus for SocBus {
-    fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> { self.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), elf.idf_version().unwrap_or("")) }
-    fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
+    fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> {
+        if self.periph.ble_mac.enabled() { return Err("HCI BLE and full BLE are mutually exclusive".into()); }
+        self.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), elf.idf_version().unwrap_or(""))
+    }
+    fn enable_ble_full(&mut self, observe: bool) -> Result<(), String> {
+        if !self.ble.hooks.is_empty() { return Err("HCI BLE and full BLE are mutually exclusive".into()); }
+        self.periph.ble_mac.enable(observe);
+        self.periph.ana_mst.model_rfpll = true;
+        Ok(())
+    }
+    fn ble_enabled(&self) -> bool { self.periph.ble_mac.enabled() || !self.ble.hooks.is_empty() }
     fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
     fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles) }
     fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
@@ -75,7 +84,8 @@ impl esp_soc::SocBus for SocBus {
     fn next_deadline(&self) -> Option<u64> {
         let timer = match self.periph.cycles_until_timer() { u32::MAX => None, cycles => Some(cycles.max(1) as u64) };
         let board = self.board.next_deadline().map(|at| at.saturating_sub(self.cycles).max(1));
-        let deadline = timer.into_iter().chain(board).min();
+        let ble = self.periph.ble_mac.deadline().map(|at| at.saturating_sub(self.periph.clock_cycles()).max(1));
+        let deadline = timer.into_iter().chain(board).chain(ble).min();
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let deadline = if self.uart_busy { deadline.into_iter().chain(self.uart_deadline()).min() } else { deadline };
         // work_pending is false on idle rounds; it covers SPI and I2S.
@@ -130,6 +140,10 @@ impl esp_soc::SocBus for SocBus {
         let cause = self.periph.lpsys.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
+        if old.ble_mac.enabled() {
+            p.ble_mac.enable(old.ble_mac.observing());
+            p.ana_mst.model_rfpll = true;
+        }
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
         p.adc.analog = old.adc.analog;

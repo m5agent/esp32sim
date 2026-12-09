@@ -399,7 +399,9 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         if !o.ble { usage_error("--ble-nearby needs the virtual controller of --ble"); }
         if let Err(e) = esp_soc::ble::peer::Nearby::parse_all(&o.ble_nearby) { usage_error(&format!("--ble-nearby: {e}")); }
     }
-    if o.ble_full && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3"); }
+    let c6 = matches!(o.chip.as_str(), "c6" | "esp32c6");
+    if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3 or C6"); }
+    if c6 && o.ble_scan { usage_error("C6 full BLE supports passive advertising observation only"); }
     if let Some(path) = &o.script {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
         for (ln, line) in text.lines().enumerate() {
@@ -407,6 +409,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             if words.next().is_none_or(|s| s.starts_with('#')) || words.next() != Some("ble") { continue }
             let command = words.collect::<Vec<_>>().join(" ").parse::<esp_soc::ble::peer::Command>()
                 .unwrap_or_else(|e| usage_error(&format!("script: line {}: {e}", ln + 1)));
+            if c6 && o.ble_full { usage_error(&format!("script: line {}: C6 full BLE supports passive advertising observation only", ln + 1)); }
             if o.ble_full && matches!(command, esp_soc::ble::peer::Command::Discover | esp_soc::ble::peer::Command::Read(_) | esp_soc::ble::peer::Command::Write(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
             if !o.ble && !o.ble_full { usage_error(&format!("script: line {}: BLE requires --ble and the application ELF", ln + 1)); }
         }
@@ -883,6 +886,9 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
     let flash_mb = o.flash_mb.unwrap_or(if matches!(name, "arduino-nesso-n1" | "m5stack-unit-c6l") { 16 } else { 4 });
     let mac = o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc]);
     let mut m = esp32c6::machine(mac, flash_mb << 20);
+    if o.ble_full {
+        m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
+    }
     if name == "arduino-nesso-n1" {
         m.bus.periph.efuse = esp32c6::periph::nesso_n1_efuse(mac);
     }

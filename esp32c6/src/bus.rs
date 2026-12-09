@@ -824,6 +824,16 @@ impl SocBus {
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
         self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
+        if let Some(due) = self.periph.ble_mac.deadline() {
+            let now = self.periph.clock_cycles();
+            if now >= due {
+                if let Some((address, result)) = self.periph.ble_mac.service(&self.sram, now) {
+                    self.sram_store(address, &result.to_le_bytes());
+                    esp_periph::Dispatch::refresh_optional(&mut self.periph, 0xa1);
+                    self.irq_dirty = true;
+                }
+            }
+        }
         if self.board_ledc {
             let p = &self.periph;
             self.board.ledc_output_at(self.cycles, &|pin| p.ledc.output(&p.gpio, pin));
