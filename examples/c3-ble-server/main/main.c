@@ -99,7 +99,13 @@ void app_main(void)
     assert(ble_gatts_count_cfg(services) == 0);
     assert(ble_gatts_add_svcs(services) == 0);
 #ifdef CONFIG_IDF_TARGET_ESP32C6
+    // The isolated virtual central starts encryption with the pre-provisioned
+    // bond: enable LE security so the host answers LL_ENC_REQ from that LTK.
     ble_hs_cfg.store_read_cb = read_test_bond;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC;
 #endif
     ble_hs_cfg.sync_cb = advertise;
     nimble_port_freertos_init(host);

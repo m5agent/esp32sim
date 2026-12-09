@@ -29,6 +29,11 @@ const ENTRY_LOCK: u32 = 0x90c;
 const CLOCK_VALUE: u32 = 0x924;
 const CLOCK_LOAD: u32 = 0x928;
 const CLOCK_PRESET: u32 = 0x92c;
+// r_ble_lll_sched_get_realtime_info and ble_hw_rst_soft_lc_wb read the last
+// transmitted and received buffer pointers and the PHY link status.
+const REALTIME_TX: u32 = 0x960;
+const REALTIME_RX: u32 = 0x964;
+const PHY_STATUS: u32 = 0x550;
 
 const REQUEST: u32 = 1 << 31;
 // r_ble_lll_sched_update_cur_entry checks bit 29 after the busy bit. Until
@@ -103,6 +108,7 @@ struct State {
     peripheral: ble_air::Sequence,
     tx_descriptor: Option<u32>,
     rx_counter: u64,
+    realtime: (u32, u32),
     pending_read: Option<esp_soc::ble::peer::UuidRead>,
 }
 
@@ -358,6 +364,7 @@ impl BleMac {
         tick: u32,
         freq: u32,
         counter: Option<u64>,
+        realtime: &mut (u32, u32),
     ) -> Option<()> {
         let link = dma(mem.bytes, link_ptr, 52)?;
         let mut rx_ptr = word(link, 8);
@@ -374,6 +381,8 @@ impl BleMac {
         }
         let buffer_ptr = word(desc, 4);
         let buffer = dma(mem.bytes, buffer_ptr, 28 + pdu.len())?;
+        // The controller's allocator marks a free RX buffer with these
+        // sentinels; a buffer the guest has not released is left alone.
         if word(buffer, 12) & 0xffffff != 0xffffff || word(buffer, 24) & 0xffff != 0xffff {
             return None;
         }
@@ -391,15 +400,20 @@ impl BleMac {
         metadata[24..28].copy_from_slice(&(freq << 16).to_le_bytes());
         mem.write(buffer_ptr, &metadata);
         mem.write((buffer_ptr & PTR_MASK) + 28, pdu);
-        // Keep the pointer on the last descriptor when there is no next
-        // descriptor. The controller distinguishes completed from in-flight
-        // through the inverted bit in r_ble_lll_current_rx_info_get.
-        let next = word(dma(mem.bytes, rx_ptr, 8)?, 0) & PTR_MASK;
         let link = dma(mem.bytes, link_ptr, 52)?;
-        let cursor = (word(link, 8) & !PTR_MASK) | if next == 0 { rx_ptr & PTR_MASK } else { next };
-        let flags = word(link, 20) | RX_IDLE;
+        // The advertising chain owns its cursor: it is advanced here and the
+        // idle bit marks "nothing pending" for r_ble_lll_get_rxed_buffer. A
+        // connection controller advances its own cursor after consuming the
+        // descriptor, and r_ble_lll_current_rx_info_get reports a pending
+        // buffer as the inverted RX_IDLE bit.
+        let advertising = word(link, 48) == ADV_ACCESS_ADDRESS;
+        let next = if advertising { word(dma(mem.bytes, rx_ptr, 8)?, 0) & PTR_MASK } else { 0 };
+        let cursor = (word(link, 8) & !PTR_MASK)
+            | if advertising && next != 0 { next } else { rx_ptr & PTR_MASK };
+        let flags = if advertising { word(link, 20) | RX_IDLE } else { word(link, 20) & !RX_IDLE };
         mem.write((link_ptr & PTR_MASK) + 8, &cursor.to_le_bytes());
         mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
+        realtime.1 = cursor & PTR_MASK;
         Some(())
     }
 
@@ -420,7 +434,7 @@ impl BleMac {
         Some((packet[16..].to_vec(), counter))
     }
 
-    fn acknowledge_tx(mem: &mut Dma<'_>, link_ptr: u32, tx_ptr: u32) {
+    fn acknowledge_tx(mem: &mut Dma<'_>, link_ptr: u32, tx_ptr: u32, realtime: &mut (u32, u32)) {
         let Some(tx) = dma(mem.bytes, tx_ptr, 8) else {
             return;
         };
@@ -432,6 +446,7 @@ impl BleMac {
         let flags = word(link, 20) | TX_IDLE;
         mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
         mem.write(link_ptr, &cursor.to_le_bytes());
+        realtime.0 = cursor & PTR_MASK;
     }
 
     fn end(s: &mut State, at: u64, result: u32) {
@@ -485,7 +500,7 @@ impl BleMac {
                     Self::end(s, window_end, 0);
                     return false;
                 };
-                if Self::receive(mem, link_ptr, &pdu, tick, freq, None).is_none() {
+                if Self::receive(mem, link_ptr, &pdu, tick, freq, None, &mut s.realtime).is_none() {
                     Self::end(s, window_end, 0);
                     return false;
                 }
@@ -493,7 +508,9 @@ impl BleMac {
                 if pdu[0] & 15 == 5 {
                     let link = dma(mem.bytes, link_ptr, 52).unwrap();
                     let flags = word(link, 24) | CONNECT_ACCEPTED;
+                    let realtime = (word(link, 0) & PTR_MASK, word(link, 8) & PTR_MASK);
                     mem.write((link_ptr & PTR_MASK) + 24, &flags.to_le_bytes());
+                    s.realtime = realtime;
                     s.connect = false;
                     let mut peer = ble_air::Central::new(frame.end());
                     if let Some(read) = s.pending_read.take() {
@@ -567,7 +584,7 @@ impl BleMac {
                 }
                 let (fresh, ack) = s.peripheral.receive(pdu[0]);
                 if fresh {
-                    if Self::receive(mem, link_ptr, &pdu, tick, freq, Some(s.rx_counter)).is_some()
+                    if Self::receive(mem, link_ptr, &pdu, tick, freq, Some(s.rx_counter), &mut s.realtime).is_some()
                     {
                         if encrypted {
                             s.rx_counter += 1;
@@ -578,12 +595,12 @@ impl BleMac {
                 }
                 if ack {
                     if let Some(tx) = s.tx_descriptor.take() {
-                        Self::acknowledge_tx(mem, link_ptr, tx);
+                        Self::acknowledge_tx(mem, link_ptr, tx, &mut s.realtime);
                     }
                 }
                 let link = dma(mem.bytes, link_ptr, 52).unwrap();
-                // ble_single_conn_write_back records SN, NESN and sync time
-                // in the link state for the guest's scheduler recycling logic.
+                // ble_single_conn_write_back records SN, NESN and sync time in
+                // the link state for the guest's scheduler recycling logic.
                 let flags = (word(link, 20) & !(3 << 24))
                     | (u32::from(s.peripheral.sn) << 24)
                     | (u32::from(s.peripheral.nesn) << 25);
@@ -604,18 +621,25 @@ impl BleMac {
                 let tx = if s.peripheral.sent {
                     s.tx_descriptor
                 } else {
+                    // The guest stages the next TX buffer in link state +0;
+                    // the high bits are flags, not ownership. A buffer without
+                    // a payload pointer has nothing to send yet.
                     let tx = word(link, 0) & PTR_MASK;
                     let tx = dma(mem.bytes, tx, 8)
-                        .filter(|_| word(link, 0) >> 31 == 0)
                         .filter(|desc| word(desc, 4) & PTR_MASK != 0)
                         .map(|_| tx);
                     s.tx_descriptor = tx;
                     tx
                 };
+                // Empty PDUs carry the SN/NESN the controller wrote back into
+                // the link state; a staged buffer's own sequence bits are not
+                // yet current, so the header is composed from the link state.
+                let empty = vec![s.peripheral.header(1), 0];
                 let (mut pdu, counter) = tx
                     .and_then(|ptr| Self::data_packet(mem.bytes, ptr))
-                    .unwrap_or_else(|| (vec![1, 0], 0));
-                pdu[0] = s.peripheral.header(pdu[0] & 3);
+                    .unwrap_or((empty, 0));
+                let llid = match pdu[0] & 3 { 0 | 1 => 1, llid => llid };
+                pdu[0] = s.peripheral.header(llid);
                 // The guest writes direction enables, IV and session key to
                 // the link state and the counter to each TX DMA buffer.
                 if pdu.len() > 2 && word(link, 36) & TX_ENCRYPT != 0 {
@@ -659,9 +683,10 @@ impl BleMac {
                         } else {
                             if observe {
                                 eprintln!(
-                                    "[ble-window] miss freq={freq} start={} end={} entry={entry:02x?}",
+                                    "[ble-window] miss freq={freq} start={} end={} entry={:06x}",
                                     now / CYCLES_PER_US,
-                                    window_end / CYCLES_PER_US
+                                    window_end / CYCLES_PER_US,
+                                    s.current & PTR_MASK
                                 );
                             }
                             Self::end(s, window_end.max(now + CYCLES_PER_US), 0);
@@ -729,6 +754,9 @@ impl Device for BleMac {
             }
             PREVIOUS_ENTRY => s.previous,
             CLOCK_VALUE => s.clock_value(s.now),
+            PHY_STATUS => 1 << 8,
+            REALTIME_TX => s.realtime.0,
+            REALTIME_RX => s.realtime.1,
             _ => self.ram.read(off),
         }
     }
@@ -855,6 +883,53 @@ mod tests {
         mac.write(START, 1);
         assert_eq!(mac.read(CURRENT_ENTRY), REQUEST | CURRENT_VALID | 0x180);
         assert_eq!(mac.read(PREVIOUS_ENTRY), 0x180);
+    }
+
+    #[test]
+    fn realtime_info_reports_the_last_tx_and_rx_buffer_and_the_phy_status() {
+        let mut mac = BleMac::default();
+        mac.enable(false);
+        // r_ble_lll_sched_get_realtime_info accepts the current entry only
+        // while the PHY reports a link; without an RX or TX it gets zero.
+        assert_eq!(mac.read(PHY_STATUS), 1 << 8);
+        assert_eq!(mac.read(REALTIME_TX), 0);
+        assert_eq!(mac.read(REALTIME_RX), 0);
+
+        let mut ram = vec![0; 0x500];
+        // Link state at 0x200: TX cursor 0x304, RX cursor 0x308.
+        put(&mut ram, 0x200, 0x304);
+        put(&mut ram, 0x208, 0x308);
+        // TX descriptor 0x304 with payload 0x400 and an empty PDU.
+        put(&mut ram, 0x304, 0);
+        put(&mut ram, 0x308, 0x400);
+        ram[0x410..0x412].copy_from_slice(&[1, 0]);
+        // RX descriptor 0x308 with payload 0x440 and "free" sentinels.
+        put(&mut ram, 0x308, 0);
+        put(&mut ram, 0x30c, 0x440);
+        put(&mut ram, 0x440 + 12, 0x00ff_ffff);
+        put(&mut ram, 0x440 + 24, 0x0000_ffff);
+        let mut realtime = (0u32, 0u32);
+        BleMac::receive(&mut Dma { bytes: &mut ram, written: None }, 0x200, &[1, 0], 7, 2, None, &mut realtime)
+            .unwrap();
+        assert_eq!(realtime.1, 0x308, "the delivered RX descriptor stays current");
+        assert_eq!(word(&ram, 0x208) & PTR_MASK, 0x308);
+        assert_eq!(word(&ram, 0x214) & RX_IDLE, 0, "a pending buffer clears RX_IDLE");
+
+        BleMac::acknowledge_tx(&mut Dma { bytes: &mut ram, written: None }, 0x200, 0x304, &mut realtime);
+        assert_eq!(realtime.0, 0x304);
+
+        // An advertising link owns its cursor: it advances to the next
+        // descriptor and keeps RX_IDLE set for r_ble_lll_get_rxed_buffer.
+        put(&mut ram, 0x208, 0x308);
+        put(&mut ram, 0x230, ADV_ACCESS_ADDRESS);
+        put(&mut ram, 0x308, 0x30c);
+        put(&mut ram, 0x30c, 0x480);
+        put(&mut ram, 0x480 + 12, 0x00ff_ffff);
+        put(&mut ram, 0x480 + 24, 0x0000_ffff);
+        BleMac::receive(&mut Dma { bytes: &mut ram, written: None }, 0x200, &[1, 0], 7, 2, None, &mut realtime)
+            .unwrap();
+        assert_eq!(word(&ram, 0x208) & PTR_MASK, 0x30c, "the advertising cursor advances");
+        assert_eq!(word(&ram, 0x214) & RX_IDLE, RX_IDLE);
     }
 
     #[test]

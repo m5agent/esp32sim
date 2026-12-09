@@ -469,9 +469,9 @@ the virtual central, connection events and link-layer CCM are present but not
 yet verified end to end (see below).
 
 `--ble-scan` completes SCAN_REQ/SCAN_RSP exchanges. The model writes the
-received PDU and its 28-byte RX metadata into the guest's RX descriptor chain,
-advances the link-state RX cursor, and asserts BT MAC interrupt source 4. The
-guest controller then recycles the descriptor. The scan request starts 150 µs
+received PDU and its 28-byte RX metadata into the guest's current RX descriptor,
+leaves the link-state RX cursor on it, and asserts BT MAC interrupt source 4.
+The guest controller consumes and recycles the descriptor. The scan request starts 150 µs
 (T_IFS) after the advertisement ends and the response 150 µs after the request;
 the guest's own SCAN_RSP payload is returned unchanged. A stock NimBLE
 peripheral sustains this exchange on all three channels without asserting.
@@ -479,18 +479,27 @@ peripheral sustains this exchange on all three channels without asserting.
 | Inferred contract | Guest reader or writer |
 | --- | --- |
 | Link state `+8` is the RX descriptor cursor (`+92` holds the allocated RX header), `+0` the TX cursor (`+96`/`+104` the allocated TX headers); `+20` carries sequence and idle bits, `+36` the window time, `+48` the access address | `r_ble_lll_conn_reset_link_state`, `r_ble_lll_conn_update_link_state`, `r_ble_lll_conn_alloc_memory` |
-| A received buffer stores 28 bytes of metadata (packet counter, RSSI, sync tick, resolving pointer, rate/frequency) followed by the LL PDU; the descriptor's payload pointer is at `+8` of the buffer header | `r_ble_lll_get_rxed_buffer`, `r_ble_lll_adv_rx_process` |
+| A received buffer stores 28 bytes of metadata (packet counter, RSSI, sync tick, resolving pointer, rate/frequency) followed by the LL PDU; the descriptor's payload pointer is at `+8` of the buffer header | `r_ble_lll_get_rxed_buffer`, `r_ble_lll_conn_rx_process` |
+| The hardware leaves link state `+8` on the delivered buffer and clears `+20[27]` (`RX_IDLE`); the controller advances the cursor itself after `r_ble_lll_get_rxed_buffer`, which also reports a pending buffer as the inverted idle bit | `r_ble_lll_get_rxed_buffer`, `r_ble_lll_current_rx_info_get`, `r_ble_lll_conn_update_link_state` |
+| `0x960`/`0x964` hold the last transmitted and received buffer headers (pointer plus a bit-20 flag); `0x550[8]` reports the PHY link state, and `r_ble_lll_sched_get_realtime_info` fails unless `0x900` names the current entry with bits 31, 29 and 17 | `r_ble_lll_sched_get_realtime_info`, `ble_hw_rst_soft_lc_wb` |
+| The TX cursor at link state `+0` is a staged buffer, not an ownership flag: the controller transmits whatever descriptor the guest left there, and the buffer's chain node is at `+4` (next header `+ 4`) with the payload pointer at `+8` | `r_ble_lll_conn_append_tx_buffer`, `r_ble_lll_conn_txbuf_insert_after`, `r_ble_lll_conn_tx_process` |
 | The AES-CCM register bank at `0x600A9400` (`+0x28` start, `+0x30` configuration, `+0x38`/`+0x3C` source and destination, `+0x40..` session key, `+0x50`/`+0x54` counter and IV, `+0x60` header, `+0xC0` done, `+0x34` MIC status) is a memory-to-memory CCM transform | `r_ble_phy_ccm_encrypt_block`, `r_ble_phy_ccm_decrypt_block` |
 
 The virtual central sends CONNECT_IND (CSA #1, 30 ms interval, 2 s supervision)
 after the guest advertises a connectable PDU, marks the schedule entry accepted
-and follows the guest's data-channel windows with LL_VERSION_IND and ATT
-requests. That path is **not verified**: a stock NimBLE peripheral accepts the
-CONNECT_IND and then hits a `Load access fault` at `r_ble_lll_conn_insert_txbuf_ahead`
-(a null TX descriptor head at link-state `+96`) while its host queues the first
-LL control PDU, before any data-channel PDU reaches the peer. Link-layer
-encryption is likewise modeled but unverified; the CCM unit vector is checked
-against an independent OpenSSL AES-CCM implementation.
+and follows the guest's data-channel windows. A stock NimBLE peripheral on the
+C6 accepts the connection, answers the central's LL_FEATURE_REQ and
+LL_VERSION_IND, discovers the example's 128-bit GATT service with ATT
+Find-By-Type-Value, Read-By-Type and Read requests, and returns
+`Hello World says Neil`; LL_TERMINATE_IND then makes it advertise again. The
+central hops CSA #1 channels with the guest and ignores a retransmitted
+earlier discovery page instead of resetting the read.
+
+Link-layer encryption is modeled but **not verified** end to end: the C6 host in
+that example rejects the virtual central's LL_ENC_REQ with LL_REJECT_EXT_IND
+reason 0x06 (PIN or Key Missing) even with a pre-provisioned bond, so no
+LL_START_ENC exchange or encrypted ATT read has been observed. The CCM unit
+vector is checked against an independent OpenSSL AES-CCM implementation.
 
 The separate AES-128 ECB DMA engine at `0x600A9400` supports
 one 16-byte block and reports completion at `+0xC4`.
