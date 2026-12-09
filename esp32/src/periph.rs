@@ -767,10 +767,11 @@ impl Device for ClassicRtc {
         Device::clock(&self.0)
     }
     fn tick(&mut self, ticks: u64) {
-        if self.0.ram.read(0x18) & (1 << 31) != 0 && self.0.ram.read(0x8c) & (1 << 7) != 0 {
-            self.0.slow_ticks += ticks;
-        } else {
-            Device::tick(&mut self.0, ticks);
+        self.0.slow_ticks += ticks;
+        let sleeping = self.0.ram.read(0x18) & (1 << 31) != 0;
+        let pause_in_sleep = self.0.ram.read(0x8c) & (1 << 7) != 0;
+        if !(sleeping && pause_in_sleep) {
+            self.0.wdt_tick(ticks);
         }
     }
     fn next_deadline(&self) -> Option<u64> {
@@ -1380,6 +1381,25 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_rwdt_advances_awake_and_pauses_in_sleep() {
+        let mut rtc = ClassicRtc::new();
+        rtc.write(0xa4, 0x50d8_3aa1);
+        rtc.write(0x90, 3);
+        rtc.write(0x8c, (1 << 31) | (3 << 28) | (1 << 7));
+        rtc.tick(1);
+        rtc.write(0x18, 1 << 31);
+        rtc.tick(10);
+        assert_eq!(rtc.0.slow_ticks, 11);
+        assert!(!rtc.0.sw_reset);
+        rtc.write(0x18, 0);
+        rtc.tick(1);
+        assert!(!rtc.0.sw_reset);
+        rtc.tick(1);
+        assert!(rtc.0.sw_reset);
+        assert_eq!(rtc.0.reset_cause, esp_periph::RST_RTCWDT_SYS);
+    }
 
     #[test]
     fn classic_bt_link_clocks_latch_time_and_release_command_bits() {
