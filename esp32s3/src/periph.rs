@@ -349,7 +349,7 @@ pub struct Peripherals {
     watchdog_due: u64,
     main_watchdogs: [MainWatchdog; 2],
     watchdog_apb_at: u64,
-    rtc_slow_base: u64,
+    rtc_watchdog_at: u64,
     rtc_wdt_irq: u32,
     pub spi_exec: bool,       // SPI1 command pending execution against the flash array
     last_status: [u32; 4],
@@ -402,7 +402,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x2c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM1];
     0xc2 "INTERRUPT" (intmatrix) => [];
     0x04 "GPIO" (gpio) => [SRC_GPIO];
-    0x08 "RTC" alias (rtc) => [];
+    0x08 "RTC" (rtc) => [];
     0x07 "EFUSE" (efuse) => [];
     0xc0 "SYSTEM" (system) => [SRC_FROM_CPU0, SRC_FROM_CPU0 + 1, SRC_FROM_CPU0 + 2, SRC_FROM_CPU0 + 3];
     0xc4 "EXTMEM" (extmem) => [];
@@ -458,19 +458,20 @@ impl Peripherals {
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
 
-    pub(crate) fn rtc_slow_ticks(&self) -> u64 {
-        self.rtc_slow_base + self.clock.cycles() / RTC_DIVIDER
-    }
-
     pub(crate) fn advance_rtc_sleep(&mut self, cycles: u64) -> bool {
         let changed = self.advance_watchdogs();
         let rtc_irq = self.rtc_wdt_irq;
-        self.clock.advance(&Self::CLOCKS, cycles, |_, _| {});
+        let rtc = &mut self.rtc;
+        self.clock.advance(&Self::CLOCKS, cycles, |domain, ticks| {
+            if domain == ClockDomain::RtcSlow {
+                rtc.slow_ticks += ticks;
+            }
+        });
         // Timer groups lose their APB clock during sleep.
         self.watchdog_apb_at = self.clock.cycles() / APB_DIVIDER;
         // RTC_CNTL_WDT_PAUSE_IN_SLP.
         if self.rtc.ram.read(0x98) & (1 << 9) != 0 {
-            self.rtc.slow_ticks = self.rtc_slow_ticks();
+            self.rtc_watchdog_at = self.rtc.slow_ticks;
         } else {
             self.advance_rtc_watchdog();
         }
@@ -487,7 +488,7 @@ impl Peripherals {
     pub(crate) fn retain_rtc(&mut self, old: &mut Self) {
         old.advance_rtc_watchdog();
         std::mem::swap(&mut self.rtc, &mut old.rtc);
-        self.rtc_slow_base = self.rtc.slow_ticks;
+        self.rtc_watchdog_at = self.rtc.slow_ticks;
         self.refresh_rtc_wdt_irq();
     }
 
@@ -498,10 +499,10 @@ impl Peripherals {
             .filter_map(MainWatchdog::deadline)
             .min()
             .map(|ticks| (self.watchdog_apb_at + ticks) * APB_DIVIDER);
-        let rtc = self
-            .rtc
-            .wdt_deadline()
-            .map(|ticks| (self.rtc.slow_ticks - self.rtc_slow_base + ticks) * RTC_DIVIDER);
+        let rtc = self.rtc.wdt_deadline().map(|ticks| {
+            let elapsed = self.rtc.slow_ticks.saturating_sub(self.rtc_watchdog_at);
+            (self.clock.cycles() / RTC_DIVIDER + ticks.saturating_sub(elapsed)) * RTC_DIVIDER
+        });
         self.watchdog_due = apb.into_iter().chain(rtc).min().unwrap_or(u64::MAX);
         self.event_due = self.watchdog_due.min(self.rwip_correct_at);
     }
@@ -511,9 +512,9 @@ impl Peripherals {
     }
 
     fn advance_rtc_watchdog(&mut self) {
-        let now = self.rtc_slow_ticks();
-        self.rtc.wdt_tick(now - self.rtc.slow_ticks);
-        self.rtc.slow_ticks = now;
+        let now = self.rtc.slow_ticks;
+        self.rtc.wdt_tick(now.saturating_sub(self.rtc_watchdog_at));
+        self.rtc_watchdog_at = now;
         self.refresh_rtc_wdt_irq();
     }
 
@@ -568,7 +569,7 @@ impl Peripherals {
                 MainWatchdog::new(group, TimerGroupLayout::S3)
             }),
             watchdog_apb_at: 0,
-            rtc_slow_base: 0,
+            rtc_watchdog_at: 0,
             rtc_wdt_irq: 0,
             buzzer_dc: f32::from(i16::MIN),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
@@ -734,9 +735,6 @@ impl Peripherals {
         if addr == 0x6000_8000 && v & ((1 << 31) | (3 << 4)) != 0 {
             self.advance_watchdogs();
         }
-        if addr == 0x6000_800c {
-            self.advance_rtc_watchdog();
-        }
         if addr == RWIP_CONTROL {
             if v & RWIP_RESET != 0 {
                 // Link reset leaves the event aggregation configuration in place.
@@ -886,6 +884,7 @@ impl Peripherals {
 
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
+    #[inline(never)]
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
         if self.clock.cycles() >= self.event_due {
@@ -993,7 +992,7 @@ mod tests {
         rebooted.retain_rtc(&mut periph);
         rebooted.schedule_watchdogs();
         rebooted.write32(rtc + 0x40, 1 << 3);
-        assert_eq!(rebooted.rtc_slow_ticks(), 11);
+        assert_eq!(rebooted.rtc.slow_ticks, 11);
         assert!(!rebooted.tick(3 * RTC_DIVIDER - 1));
         assert!(rebooted.tick(1));
         assert_ne!(rebooted.source_status()[1] & (1 << (SRC_RTC_CORE % 32)), 0);

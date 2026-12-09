@@ -197,6 +197,23 @@ impl esp_soc::SocBus for SocBus {
         }
         Ok(img.entry)
     }
+    fn set_reset_cause(&mut self, c: u32) {
+        self.periph.rtc.latch_reset_cause(c, false);
+    }
+    fn request_reset(&mut self, cause: u32) {
+        self.periph.rtc.request_reset(cause);
+    }
+    fn cpu_reset_mask(&self) -> u32 {
+        if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) {
+            self.periph.rtc.cpu_reset_mask | 1
+        } else {
+            0
+        }
+    }
+    fn take_app_cpu_reset(&mut self) -> bool {
+        self.periph.rtc.take_app_cpu_reset()
+    }
+
     /// See ESP32-S3 TRM §7.1: CPU, digital core and RTC reset are distinct. Internal SRAM
     /// (including RTC SRAM) survives all three. Only a chip power cycle clears the backing memory.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
@@ -271,19 +288,6 @@ impl esp_soc::SocBus for SocBus {
     fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }
     fn has_board_power(&self) -> bool { self.has_board_power() }
     fn soc_power_off(&self) -> bool { self.board_power_off() }
-    fn request_reset(&mut self, cause: u32) {
-        self.periph.rtc.request_reset(cause);
-    }
-    fn cpu_reset_mask(&self) -> u32 {
-        if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) {
-            self.periph.rtc.cpu_reset_mask | 1
-        } else {
-            0
-        }
-    }
-    fn take_app_cpu_reset(&mut self) -> bool {
-        self.periph.rtc.take_app_cpu_reset()
-    }
     fn reset_cause(&self) -> u32 { self.periph.rtc.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
     fn console_take(&mut self) -> [Vec<u8>; 4] {
@@ -335,9 +339,6 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
-    fn set_reset_cause(&mut self, c: u32) {
-        self.periph.rtc.latch_reset_cause(c, false);
-    }
     fn report(&self) -> String {
         let p = &self.periph;
         let mut s = format!("[emu] i2s frames out: {} (i2s0 @ {} Hz) {} (i2s1 @ {} Hz)\n", p.i2s0.frames_out, p.i2s0.sample_rate, p.i2s1.frames_out, p.i2s1.sample_rate);

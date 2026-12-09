@@ -244,8 +244,16 @@ impl Device for RtcCntl {
     fn read(&mut self, off: u32) -> u32 { RtcCntl::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { RtcCntl::write(self, off, v); WriteEffect::NONE }
     fn irq_sources(&self) -> u64 { u64::from(self.ram.read(0x44) & self.ram.read(0x40) & (1 << 3) != 0) }
-    fn has_deadline(&self) -> bool { true }
+    fn has_deadline(&self) -> bool {
+        self.wdt_base == 0x90
+    }
     fn next_deadline(&self) -> Option<u64> { self.wdt_deadline() }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
-    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; self.wdt_tick(ticks); }
+    fn tick(&mut self, ticks: u64) {
+        self.slow_ticks += ticks;
+        // The S3 and C6 schedule watchdog stages in their peripheral sets.
+        if self.wdt_base == 0x90 {
+            self.wdt_tick(ticks);
+        }
+    }
 }
