@@ -137,6 +137,7 @@ enum Request {
 pub enum Command {
     Connect,
     CentralStop,
+    EncryptLtk([u8; 16]),
     Disconnect,
     Discover,
     Read(u16),
@@ -150,6 +151,11 @@ impl std::str::FromStr for Command {
         match parts.as_slice() {
             ["connect"] => return Ok(Self::Connect),
             ["central-stop"] => return Ok(Self::CentralStop),
+            ["encrypt-ltk", key] => {
+                let key = crate::web::hex_decode(key).and_then(|b| b.try_into().ok())
+                    .ok_or("encrypt-ltk requires 32 hexadecimal digits")?;
+                return Ok(Self::EncryptLtk(key));
+            }
             ["disconnect"] => return Ok(Self::Disconnect),
             ["discover"] => return Ok(Self::Discover),
             ["read-uuid", service, characteristic] => return Ok(Self::ReadUuid(parse_uuid(service)?, parse_uuid(characteristic)?)),
@@ -288,7 +294,7 @@ impl Peer {
     }
     pub fn command(&mut self, command: &str) -> Result<(), String> {
         let command = command.parse()?;
-        if matches!(command, Command::CentralStop | Command::Disconnect | Command::ReadUuid(..)) { return Err("central-stop/disconnect/read-uuid requires full BLE".into()) }
+        if matches!(command, Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..)) { return Err("command requires full BLE".into()) }
         self.commands.push_back(command);
         self.run_commands();
         Ok(())
@@ -306,7 +312,7 @@ impl Peer {
             }
             if !self.connected || self.guest_central { break; }
             match self.commands.pop_front().unwrap() {
-                Command::Connect | Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) => unreachable!(),
+                Command::Connect | Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..) => unreachable!(),
                 Command::Discover => self.discover(Request::Services, 1),
                 Command::Read(handle) => {
                     self.pending = Some(Request::Read(handle));

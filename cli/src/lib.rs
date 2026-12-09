@@ -401,7 +401,6 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     }
     let c6 = matches!(o.chip.as_str(), "c6" | "esp32c6");
     if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3 or C6"); }
-    if c6 && o.ble_scan { usage_error("C6 full BLE supports passive advertising observation only"); }
     if let Some(path) = &o.script {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
         for (ln, line) in text.lines().enumerate() {
@@ -409,7 +408,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             if words.next().is_none_or(|s| s.starts_with('#')) || words.next() != Some("ble") { continue }
             let command = words.collect::<Vec<_>>().join(" ").parse::<esp_soc::ble::peer::Command>()
                 .unwrap_or_else(|e| usage_error(&format!("script: line {}: {e}", ln + 1)));
-            if c6 && o.ble_full { usage_error(&format!("script: line {}: C6 full BLE supports passive advertising observation only", ln + 1)); }
+            if matches!(command, esp_soc::ble::peer::Command::EncryptLtk(..)) && !(c6 && o.ble_full) { usage_error("encrypt-ltk requires C6 full BLE"); }
+            if c6 && o.ble_full && !matches!(command, esp_soc::ble::peer::Command::Connect | esp_soc::ble::peer::Command::Disconnect | esp_soc::ble::peer::Command::CentralStop | esp_soc::ble::peer::Command::ReadUuid(..) | esp_soc::ble::peer::Command::EncryptLtk(..)) { usage_error(&format!("script: line {}: unsupported C6 full BLE command", ln + 1)); }
             if o.ble_full && matches!(command, esp_soc::ble::peer::Command::Discover | esp_soc::ble::peer::Command::Read(_) | esp_soc::ble::peer::Command::Write(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
             if !o.ble && !o.ble_full { usage_error(&format!("script: line {}: BLE requires --ble and the application ELF", ln + 1)); }
         }
@@ -888,6 +888,7 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
     let mut m = esp32c6::machine(mac, flash_mb << 20);
     if o.ble_full {
         m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
+        m.bus.scan_ble_full(o.ble_scan);
     }
     if name == "arduino-nesso-n1" {
         m.bus.periph.efuse = esp32c6::periph::nesso_n1_efuse(mac);
@@ -1280,6 +1281,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
             // from the calling service, which must be an open Unix stream socket.
             let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
             m.web = Some(esp_soc::web::WebServer::service(socket).expect("service socket"));
+            if o.ble_full && o.ble_observe { m.bus.capture_ble_full(); }
             m.host.service_flash_out = o.service_flash_out.clone();
             m.rt.enabled = true;
         }

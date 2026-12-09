@@ -29,7 +29,7 @@ impl<S: Soc> Machine<S> {
     pub(super) fn service_state_command(&mut self, w: &WebServer, field: &impl Fn(&str) -> Option<String>) -> bool {
         let Some(op) = field("op") else { return false };
         if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "state-snapshot" |
-                     "state-get" | "state-set" | "checkpoint" | "guest-progress" | "controller-report" | "sd-media" | "network-fault") { return false; }
+                     "state-get" | "state-set" | "checkpoint" | "guest-progress" | "controller-report" | "sd-media" | "network-fault" | "ble-command") { return false; }
         let Some(id) = field("id").and_then(|value| value.parse::<u32>().ok()) else { return true };
         let args = field("args").unwrap_or_default();
         let mut args: Vec<_> = args.split_ascii_whitespace().collect();
@@ -47,13 +47,22 @@ impl<S: Soc> Machine<S> {
                 let applied = self.bus.wifi_link_mut().is_some_and(|link| link.set_fault(*target == "radio", *action == "up"));
                 applied.then(|| self.service_network_state()).flatten()
             }
+            ("ble-command", _) if self.bus.ble_link_observation().is_some() => {
+                self.bus.ble_command(&args.join(" ")).ok().map(|()| Json::Null)
+            }
             ("guest-progress", []) => Some(self.guest_progress()),
             ("checkpoint", []) => Some(self.service_checkpoint()),
-            ("controller-report", []) => Some(Json::object([
-                ("checkpoint", self.service_checkpoint()),
-                ("soc", Json::Str(self.bus.report())),
-                ("board", Json::Str(self.bus.board_ref().report())),
-            ])),
+            ("controller-report", []) => {
+                let mut report = vec![
+                    ("checkpoint".into(), self.service_checkpoint()),
+                    ("soc".into(), Json::Str(self.bus.report())),
+                    ("board".into(), Json::Str(self.bus.board_ref().report())),
+                ];
+                if let Some(ble) = self.bus.ble_link_observation() {
+                    report.push(("ble".into(), ble));
+                }
+                Some(Json::Obj(report))
+            }
             ("state-snapshot", []) => Some(Json::Obj(self.service_snapshot())),
             ("state-get", [path]) => {
                 let nodes = self.service_snapshot();
@@ -190,6 +199,7 @@ impl<S: Soc> Machine<S> {
         for (name, leds, updates) in board.led_grids() {
             nodes.push((format!("/board/leds/{name}"), led_state(leds, updates)));
         }
+        if let Some(ble) = self.bus.ble_link_observation() { nodes.push(("/soc/ble".into(), ble)); }
         for (path, value) in board.service_state() { nodes.push((format!("/board/{path}"), value)); }
         if board.name() == "m5stack-atoms3u" {
             if let Some([symbols, completions, errors]) = self.bus.rmt_tx_counts(0) {

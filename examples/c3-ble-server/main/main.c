@@ -8,6 +8,29 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+#include <string.h>
+#include "host/ble_store.h"
+
+// Pre-provisioned bond for the isolated virtual LE central fixture.
+static int read_test_bond(int kind, const union ble_store_key *key, union ble_store_value *value)
+{
+    static const uint8_t peer[] = {1, 0, 0, 0, 0, 2};
+    static const uint8_t ltk[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    if (kind != BLE_STORE_OBJ_TYPE_OUR_SEC || key->sec.idx ||
+        key->sec.peer_addr.type != BLE_ADDR_PUBLIC ||
+        memcmp(key->sec.peer_addr.val, peer, sizeof(peer)) != 0) {
+        return BLE_HS_ENOENT;
+    }
+    value->sec = (struct ble_store_value_sec){
+        .peer_addr = key->sec.peer_addr, .key_size = sizeof(ltk), .ltk_present = 1, .sc = 1,
+    };
+    memcpy(value->sec.ltk, ltk, sizeof(ltk));
+    puts("server: test bond matched");
+    return 0;
+}
+#endif
+
 static const ble_uuid128_t service = BLE_UUID128_INIT(
     0x4b,0x91,0x31,0xc3,0xc9,0xc5,0xcc,0x8f,0x9e,0x45,0xb5,0x1f,0x01,0xc2,0xaf,0x4f);
 static const ble_uuid128_t characteristic = BLE_UUID128_INIT(
@@ -15,6 +38,9 @@ static const ble_uuid128_t characteristic = BLE_UUID128_INIT(
 static int read_value(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctx, void *arg)
 {
     (void)conn; (void)attr; (void)arg;
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+    puts("server: characteristic read");
+#endif
     const char value[] = "Hello World says Neil";
     return os_mbuf_append(ctx->om, value, sizeof(value)-1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
@@ -35,6 +61,11 @@ static int gap(struct ble_gap_event *event, void *arg)
         printf("server: connect status=%d\n", event->connect.status);
         if (event->connect.status) advertise();
     }
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+    else if (event->type == BLE_GAP_EVENT_ENC_CHANGE) {
+        printf("server: encryption status=%d\n", event->enc_change.status);
+    }
+#endif
     return 0;
 }
 static void advertise(void)
@@ -67,6 +98,9 @@ void app_main(void)
     ble_svc_gatt_init();
     assert(ble_gatts_count_cfg(services) == 0);
     assert(ble_gatts_add_svcs(services) == 0);
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+    ble_hs_cfg.store_read_cb = read_test_bond;
+#endif
     ble_hs_cfg.sync_cb = advertise;
     nimble_port_freertos_init(host);
 }

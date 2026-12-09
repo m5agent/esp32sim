@@ -323,10 +323,27 @@ impl SocBus {
     #[inline(never)]
     fn ble_aes_step(&mut self) {
         self.periph.ble_aes.pending = false;
+        if self.periph.ble_aes.ccm_pending {
+            self.ble_ccm_step();
+            return;
+        }
         let (source, destination) = (self.periph.ble_aes.source(), self.periph.ble_aes.destination());
         let Some(input) = self.sram_block(source) else { return };
         let output = esp_periph::crypto::aes_block(&self.periph.ble_aes.key_bytes(), &input, false);
         if self.sram_store_block(destination, &output) { self.periph.ble_aes.complete(); }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ble_ccm_step(&mut self) {
+        let request = self.periph.ble_aes.ccm_transaction();
+        let Some(offset) = request.source.checked_sub(SRAM_LOW).map(|o| o as usize) else { return };
+        let Some(input) = self.sram.get(offset..offset + request.input_length()) else { return };
+        let Some(output) = request.transform(input) else {
+            self.periph.ble_aes.ccm_complete(false);
+            return;
+        };
+        if self.sram_store(request.destination, &output) { self.periph.ble_aes.ccm_complete(true); }
     }
 
     /// Sixteen bytes of HP SRAM for a DMA engine, or `None` when the whole block is not there.
@@ -816,6 +833,21 @@ impl SocBus {
         if before != self.periph.pcnt.irq() { self.irq_dirty = true; }
     }
 
+    #[cold]
+    fn service_ble_mac(&mut self) {
+        let now = self.periph.clock_cycles();
+        if self.periph.ble_mac.deadline().is_none_or(|due| now < due) { return }
+        let mut mem = crate::ble_mac::Dma { bytes: &mut self.sram, written: None };
+        let irq = self.periph.ble_mac.service(&mut mem, now);
+        if let Some((start, end)) = mem.written {
+            bump_code(&mut self.code_ver[..SRAM_PAGES], SRAM_LOW, SRAM_LOW + start, (end - start) as usize);
+        }
+        if irq {
+            esp_periph::Dispatch::refresh_optional(&mut self.periph, 0xa1);
+            self.irq_dirty = true;
+        }
+    }
+
     fn devices(&mut self, cycles: u32) {
         if self.periph.work_pending { self.pending_work(cycles); }
         // Board time advances before peripheral callbacks; inputs are delivered after them.
@@ -824,16 +856,7 @@ impl SocBus {
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
         self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
-        if let Some(due) = self.periph.ble_mac.deadline() {
-            let now = self.periph.clock_cycles();
-            if now >= due {
-                if let Some((address, result)) = self.periph.ble_mac.service(&self.sram, now) {
-                    self.sram_store(address, &result.to_le_bytes());
-                    esp_periph::Dispatch::refresh_optional(&mut self.periph, 0xa1);
-                    self.irq_dirty = true;
-                }
-            }
-        }
+        if self.periph.ble_mac.enabled() { self.service_ble_mac(); }
         if self.board_ledc {
             let p = &self.periph;
             self.board.ledc_output_at(self.cycles, &|pin| p.ledc.output(&p.gpio, pin));

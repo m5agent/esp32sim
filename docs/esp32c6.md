@@ -464,8 +464,35 @@ inferred from the C6 rev0 ROM and the linked C6 ESP-IDF v5.5.5 controller.
 
 The RFPLL handshake takes one ROM polling interval (20 modeled µs). The
 receiver observes the 1M PHY packet bytes on primary channels 37–39. Over-air
-timing, whitening, CRC, active scanning, connections, and link-layer CCM are
-outside this lane. The separate AES-128 ECB DMA engine at `0x600A9400` supports
+timing, whitening, CRC, RX descriptor delivery and active scanning are modeled;
+the virtual central, connection events and link-layer CCM are present but not
+yet verified end to end (see below).
+
+`--ble-scan` completes SCAN_REQ/SCAN_RSP exchanges. The model writes the
+received PDU and its 28-byte RX metadata into the guest's RX descriptor chain,
+advances the link-state RX cursor, and asserts BT MAC interrupt source 4. The
+guest controller then recycles the descriptor. The scan request starts 150 µs
+(T_IFS) after the advertisement ends and the response 150 µs after the request;
+the guest's own SCAN_RSP payload is returned unchanged. A stock NimBLE
+peripheral sustains this exchange on all three channels without asserting.
+
+| Inferred contract | Guest reader or writer |
+| --- | --- |
+| Link state `+8` is the RX descriptor cursor (`+92` holds the allocated RX header), `+0` the TX cursor (`+96`/`+104` the allocated TX headers); `+20` carries sequence and idle bits, `+36` the window time, `+48` the access address | `r_ble_lll_conn_reset_link_state`, `r_ble_lll_conn_update_link_state`, `r_ble_lll_conn_alloc_memory` |
+| A received buffer stores 28 bytes of metadata (packet counter, RSSI, sync tick, resolving pointer, rate/frequency) followed by the LL PDU; the descriptor's payload pointer is at `+8` of the buffer header | `r_ble_lll_get_rxed_buffer`, `r_ble_lll_adv_rx_process` |
+| The AES-CCM register bank at `0x600A9400` (`+0x28` start, `+0x30` configuration, `+0x38`/`+0x3C` source and destination, `+0x40..` session key, `+0x50`/`+0x54` counter and IV, `+0x60` header, `+0xC0` done, `+0x34` MIC status) is a memory-to-memory CCM transform | `r_ble_phy_ccm_encrypt_block`, `r_ble_phy_ccm_decrypt_block` |
+
+The virtual central sends CONNECT_IND (CSA #1, 30 ms interval, 2 s supervision)
+after the guest advertises a connectable PDU, marks the schedule entry accepted
+and follows the guest's data-channel windows with LL_VERSION_IND and ATT
+requests. That path is **not verified**: a stock NimBLE peripheral accepts the
+CONNECT_IND and then hits a `Load access fault` at `r_ble_lll_conn_insert_txbuf_ahead`
+(a null TX descriptor head at link-state `+96`) while its host queues the first
+LL control PDU, before any data-channel PDU reaches the peer. Link-layer
+encryption is likewise modeled but unverified; the CCM unit vector is checked
+against an independent OpenSSL AES-CCM implementation.
+
+The separate AES-128 ECB DMA engine at `0x600A9400` supports
 one 16-byte block and reports completion at `+0xC4`.
 
 ## Not there yet

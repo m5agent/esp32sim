@@ -70,8 +70,8 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--no-reboot` | stop at the first chip reset instead of rebooting from ROM |
 | `--flash-at OFFSET=FILE` (repeatable) | write a file into flash at a hex offset — a data partition's contents (the panel's `demo` partition takes `energydata.json`) |
 | `--stub SYMBOL[=value]` (repeatable) | return `value` (default 0) immediately when execution reaches the function's entry; numeric function addresses require a `0x` prefix; accepts decimal, `0x` hex, `true` (1) or `false` (0); rejects invalid values |
-| `--ble full` | experimental register-level BLE controller for C3 and C6. C6 covers legacy advertising for a passive receiver. C3 also supports active scanning and one virtual central |
-| `--ble-scan` | enable a virtual active scanner in C3 full mode; sends SCAN_REQ and observes guest-configured SCAN_RSP |
+| `--ble full` | experimental register-level BLE controller for C3 and C6. C6 covers legacy advertising receive descriptors, active scanning and a virtual central (the C6 central and encryption paths are not yet verified). C3 covers advertising, active scanning and one virtual central |
+| `--ble-scan` | enable a virtual active scanner in C3 or C6 full mode; sends SCAN_REQ and observes guest-configured SCAN_RSP |
 | `--ble-observe` | passive full-mode PDU log. C6 reports modeled microseconds, channel, access address and raw PDU. C3 reports half-microseconds, type, AdvA, decoded AD and raw PDU |
 | `--ble` | opt-in virtual BLE controller on S3/C3/C6; requires the matching application `--elf` |
 | `--ble-nearby SPEC` (repeatable) | a Bluetooth LE device around the station, heard but not connectable: the guest's scans report it (ADV_SCAN_IND, plus SCAN_RSP for an active scan) next to the virtual peer — `name=Thermo,rssi=-60` (`name` 1 to 26 bytes, a Complete Local Name after the Flags; `adv` / `rsp` the advertising data / scan response as hex, at most 31 bytes each, `adv` instead of `name`; `addr` aa:bb:cc:dd:ee:ff, default a random static address derived from the data, a random one not with the reserved top bits 10; `type` random (default) or public; `rssi` -127 to 20 dBm or 127 for not available, default -60; a `name` cannot hold `,`, use `adv` for one that does); reported as scannable and not connectable (ADV_SCAN_IND); up to 32, each on an address of its own, needs `--ble` |
@@ -469,9 +469,17 @@ does not support function substitutions; reported cycle time is not radio timing
 
 `--ble full` selects the experimental link-controller register model and is
 mutually exclusive with `--ble`. It runs the original guest controller without
-ELF hooks. On C6, it enables [RFPLL calibration and legacy advertising](esp32c6.md#ble-controller-and-legacy-advertising).
-The passive receiver writes `[ble-observer]` lines to stderr with the received
-bytes. The following active scan and virtual central controls apply to C3.
+ELF hooks. On C6, it enables [RFPLL calibration, legacy advertising and active
+scanning](esp32c6.md#ble-controller-and-legacy-advertising). The passive
+receiver writes `[ble-observer]` lines to stderr with the received bytes.
+On C6, `[ble-central]` lines report the virtual scanner's SCAN_REQ, and
+`--ble-scan` completes SCAN_REQ/SCAN_RSP exchanges through the guest's own RX
+descriptors on channels 37–39. The C6 virtual central (`ble connect`,
+`ble read-uuid`, `ble disconnect`, `ble central-stop`) and link-layer CCM are
+modeled but not yet verified end to end: a stock NimBLE peripheral accepts the
+CONNECT_IND and then panics in its controller while inserting the first LL
+control PDU, before any data-channel PDU reaches the peer. The following
+active scan and virtual central description applies to C3.
 
 On C3 the model implements initialization, clock capture, timer IRQs and legacy advertising on
 channels 37–39. Completion IRQs let the guest schedule its next event. `--ble-observe`
@@ -492,6 +500,11 @@ For example, pass this file with `--ble full --script connection.txt`:
 0.7 ble read-uuid 4fafc201-1fb5-459e-8fcc-c5c9c331914b beb5483e-36e1-4688-b7f5-ea07361b26a8
 3.1 ble central-stop
 ```
+
+On C6, `ble encrypt-ltk KEY` (32 hex digits) starts the link-layer encryption
+procedure with that long-term key; the model is present but unverified. The C6
+central commands are rejected on C3 and the C3-only `discover`/`read`/`write`
+commands are rejected in C6 full mode.
 
 The model supports one unencrypted 1M CSA#1 link, a fixed 30 ms interval and
 2 s supervision timeout, default ATT MTU 23 and no L2CAP fragmentation. It replies
