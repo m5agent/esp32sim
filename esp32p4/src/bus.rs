@@ -386,8 +386,8 @@ impl SocBus {
             self.irq_dirty = true;
             return;
         }
-        // A sub-word store to a FIFO must not read (pop) received data to merge into.
-        let v = if size == 4 { v } else if UART_FIFOS.contains(&a) || a == 0x500a_0070 { merge(0) }
+        // Skip the read half of sub-word stores to FIFOs and read-to-clear DSI status.
+        let v = if size == 4 { v } else if UART_FIFOS.contains(&a) || matches!(a, 0x500a_0070 | 0x500a_00c0) { merge(0) }
                 else { merge(self.periph.read32(a)) };
         let ena_port = UART_FIFOS.iter().position(|&f| f + 0xc == a);
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
@@ -969,6 +969,10 @@ mod tests {
         assert_eq!(bus.read32(INT_ST1).unwrap(), 0);
         bus.tick(1);
         assert_eq!(bus.read32(STATUS).unwrap() & (RD_BUSY | RX_EMPTY), RX_EMPTY);
+        assert_ne!(bus.periph.source_status()[2] & (1 << (crate::periph::src::DSI_HOST - 64)), 0);
+        // INT_ST1 is read-only; byte and half-word stores cannot acknowledge the interrupt.
+        bus.write8(INT_ST1, 0).unwrap();
+        bus.write16(INT_ST1 + 2, 0).unwrap();
         assert_ne!(bus.periph.source_status()[2] & (1 << (crate::periph::src::DSI_HOST - 64)), 0);
         bus.write32(INT_MSK1, LP_TIMEOUT).unwrap();
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::DSI_HOST - 64)), 0);
