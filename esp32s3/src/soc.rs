@@ -203,6 +203,7 @@ impl esp_soc::SocBus for SocBus {
         self.flush_ticks();
         let cause = self.periph.rtc.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
+            if self.periph.rtc.cpu_reset_mask & 2 != 0 { self.periph.rtc.app_cpu_reset = false; }
             self.periph.rtc.latch_reset_cause(cause, true);
             self.irq_dirty = true;
             return cause;

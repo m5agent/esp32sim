@@ -162,6 +162,7 @@ impl esp_soc::SocBus for SocBus {
         self.light_sleep = false;
         let cause = self.periph.rtc.0.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
+            if self.periph.rtc.0.cpu_reset_mask & 2 != 0 { self.periph.rtc.0.app_cpu_reset = false; }
             self.periph.rtc.0.latch_reset_cause(cause, true);
             self.irq_dirty = true;
             return cause;

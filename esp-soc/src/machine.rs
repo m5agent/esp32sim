@@ -230,6 +230,7 @@ impl<S: Soc> Machine<S> {
     pub fn set_approximate_jit_frontiers(&mut self, enabled: bool) -> Result<(), String> {
         if self.approximate_jit_timing.is_none() || self.insns() != 0 { return Err("configure JIT timing before frontiers and before execution".into()); }
         self.approximate_jit_frontiers = enabled;
+        self.model_ready_at.fill(self.bus.cycles());
         Ok(())
     }
     /// Whether the approximate scheduler owns instruction and memory prices.
@@ -331,9 +332,8 @@ impl<S: Soc> Machine<S> {
     /// Cold boot from the mask ROM reset vector (needs ROM + flash image with bootloader).
     pub fn boot_rom(&mut self) { S::reset_core(&mut self.cores[0], 0); }
 
-    /// Chip reset (software / watchdog): cores back to the reset vector, digital peripherals
-    /// re-initialised; SRAM, RTC memories, efuses and the RTC-domain registers survive, as on
-    /// silicon. Returns the reset cause that the ROM will report.
+    /// Deliver the pending software or watchdog reset to its affected cores and bus domains.
+    /// Returns the reset cause that the boot ROM will report.
     pub fn reboot(&mut self) -> u32 {
         let cpu_mask = self.bus.cpu_reset_mask();
         if cpu_mask == 0 { self.bus.board().reset_spi_sd_observation(); }
@@ -351,7 +351,6 @@ impl<S: Soc> Machine<S> {
         }
         self.reboots += 1;
         self.last_reset_reason = Some(cause);
-        self.model_ready_at.fill(self.bus.cycles());
         if let Some(model) = &mut self.cost {
             let facts = LifecycleFacts { kind: LifecycleKind::ChipReset, chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
             if let Err(reason) = model.lifecycle(&facts) {

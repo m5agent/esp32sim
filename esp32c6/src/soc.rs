@@ -181,6 +181,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }
     fn request_reset(&mut self, cause: u32) { self.periph.lpsys.request_reset(cause); }
+    fn cpu_reset_mask(&self) -> u32 {
+        u32::from(esp_periph::rtc_cntl::cpu_reset_cause(self.periph.lpsys.reset_cause))
+    }
     fn reset_cause(&self) -> u32 { self.periph.lpsys.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
     fn console_take(&mut self) -> [Vec<u8>; 4] { [std::mem::take(&mut self.periph.usb.tx_out), std::mem::take(&mut self.periph.uart[0].tx_out), std::mem::take(&mut self.periph.uart[1].tx_out), Vec::new()] }
