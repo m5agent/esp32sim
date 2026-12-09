@@ -439,15 +439,23 @@ impl<S: Soc> Machine<S> {
     }
 
     // ------------------------------------------------------------------ interrupts
-    /// After a device change: re-derive the lines and present them to every core.
     #[inline]
     fn refresh_irq(&mut self) {
-        if !*self.bus.irq_dirty() { return; }
-        *self.bus.irq_dirty() = false;
+        self.refresh_after_device_work(false);
+    }
+
+    /// Deliver pending APP resets independently of IRQ changes, then refresh
+    /// the interrupt lines if a device ran or the bus marked them dirty.
+    #[inline]
+    fn refresh_after_device_work(&mut self, ticked: bool) {
         if S::CORES > 1 && self.bus.take_app_cpu_reset() {
             self.deliver_app_cpu_reset();
             return;
         }
+        if !ticked && !*self.bus.irq_dirty() {
+            return;
+        }
+        *self.bus.irq_dirty() = false;
         if self.bus.refresh_irq() { self.present_irqs(); }
         S::peripheral_event(&self.bus, &mut self.cores);
     }
@@ -1129,11 +1137,7 @@ impl<S: Soc> Machine<S> {
         // device models only change state when they run, so the lines are re-derived after a
         // flush or a register write and never on a fixed cadence
         let ticked = self.bus.tick(cycles as u32) != 0;
-        if *self.bus.irq_dirty() || ticked {
-            *self.bus.irq_dirty() = false;
-            if self.bus.refresh_irq() { self.present_irqs(); }
-            S::peripheral_event(&self.bus, &mut self.cores);
-        }
+        self.refresh_after_device_work(ticked);
         let script_stopped = self.after_round_rest();
         self.observe_round();
         script_stopped

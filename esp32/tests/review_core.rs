@@ -144,3 +144,51 @@ fn spi1_ctrl2_and_clock_do_not_alias_the_shared_user_and_clock_slots() {
     assert_eq!(bus.read32(0x3ff4_2018).unwrap(), 0x0000_2222, "CLOCK");
     assert_eq!(bus.read32(0x3ff4_201c).unwrap(), 0xa000_0000, "USER");
 }
+
+#[test]
+fn classic_mwdt_cpu_reset_reaches_only_target_while_both_cores_idle() {
+    const IRAM: u32 = 0x4008_0000;
+    const RESET: u32 = 0x4000_0400;
+    const SPIN: [u8; 3] = [0x06, 0xff, 0xff]; // j .
+    for (target, group) in [(0, 0x3ff5_f000), (1, 0x3ff6_0000)] {
+        let mut m = esp32::machine([0; 6], 4 << 20);
+        m.quantum = 1;
+        m.bus.load_bytes(IRAM, &SPIN).unwrap();
+        m.bus.load_bytes(RESET, &SPIN).unwrap();
+        m.cores[0].pc = IRAM;
+        m.bus.write32(0x3ff4_8070, 1 << 27).unwrap(); // PLL, 80 MHz APB
+        m.bus.write32(0x3ff0_003c, 2).unwrap(); // 240 MHz CPU
+        m.bus.write32(0x3ff0_0030, 1).unwrap(); // APP clock enable
+        m.bus.write32(0x3ff0_002c, 0).unwrap(); // APP release from reset
+        assert!(matches!(m.run(64), esp_soc::Stop::MaxInsns));
+        for cpu in &mut m.cores {
+            cpu.pc = IRAM;
+            cpu.waiting = true;
+            assert!(cpu.ccount > 0);
+        }
+        let other = 1 - target;
+        let other_ccount = m.cores[other].ccount;
+
+        m.bus.write32(group + 0x64, 0x50d8_3aa1).unwrap();
+        m.bus.write32(group + 0x4c, 1 << 16).unwrap();
+        m.bus.write32(group + 0x50, 5).unwrap();
+        m.bus.write32(group + 0x48, (1 << 31) | (2 << 29)).unwrap();
+        m.max_cycles = (m.bus.cycles / 3 + 5) * 3;
+        let stop = m.run(u64::MAX); // No MMIO after the watchdog is armed.
+        if target == 0 {
+            assert!(matches!(stop, esp_soc::Stop::SwReset));
+            assert_eq!(m.reboot(), 0x0b);
+        } else {
+            assert!(matches!(stop, esp_soc::Stop::Halted));
+            assert_eq!(m.reboots, 0);
+        }
+
+        assert_eq!(m.cores[target].pc, RESET);
+        assert_eq!(m.cores[target].ccount, 0);
+        assert!(!m.cores[target].waiting);
+        assert_eq!(m.cores[other].pc, IRAM);
+        assert!(m.cores[other].ccount > other_ccount);
+        assert!(m.cores[other].waiting);
+        assert!(!m.bus.periph.rtc.0.app_cpu_reset);
+    }
+}

@@ -972,3 +972,47 @@ fn warm_reset_domains_keep_rtc_memory_and_psram() {
     assert_eq!(m.bus.read32(RTC_SLOW), Ok(0x5678));
     assert_eq!(m.bus.psram[0], 0x9a);
 }
+
+#[test]
+fn s3_mwdt_cpu_reset_reaches_only_selected_core_while_both_cores_idle() {
+    const TIMG1: u32 = 0x6002_0000;
+    for (target, enable) in [(0, 1 << 13), (1, 1 << 12)] {
+        let mut m = machine();
+        m.quantum = 1;
+        m.bus.load_bytes(RESET, &SPIN).unwrap();
+        park(&mut m, 0, IRAM, &SPIN);
+        m.bus.write32(0x600c_0000, 2).unwrap(); // CORE_1_CLKGATE_EN
+        assert!(matches!(m.run(64), Stop::MaxInsns));
+        for cpu in &mut m.cores {
+            cpu.pc = IRAM;
+            cpu.waiting = true;
+            assert!(cpu.ccount > 0);
+        }
+        let other = 1 - target;
+        let other_ccount = m.cores[other].ccount;
+
+        m.bus.write32(TIMG1 + 0x64, 0x50d8_3aa1).unwrap();
+        m.bus.write32(TIMG1 + 0x4c, 1 << 16).unwrap();
+        m.bus.write32(TIMG1 + 0x50, 5).unwrap();
+        m.bus
+            .write32(TIMG1 + 0x48, (1 << 31) | (2 << 29) | enable)
+            .unwrap();
+        m.max_cycles = (m.bus.cycles / 3 + 5) * 3;
+        let stop = m.run(u64::MAX);
+        if target == 0 {
+            assert!(matches!(stop, Stop::SwReset));
+            assert_eq!(m.reboot(), 0x11);
+        } else {
+            assert!(matches!(stop, Stop::Halted));
+            assert_eq!(m.reboots, 0);
+        }
+
+        assert_eq!(m.cores[target].pc, RESET);
+        assert_eq!(m.cores[target].ccount, 0);
+        assert!(!m.cores[target].waiting);
+        assert_eq!(m.cores[other].pc, IRAM);
+        assert!(m.cores[other].ccount > other_ccount);
+        assert!(m.cores[other].waiting);
+        assert!(!m.bus.periph.rtc.app_cpu_reset);
+    }
+}
