@@ -1,12 +1,20 @@
-//! C6 BLE link-controller scheduler and legacy advertising transmit DMA.
+//! C6 BLE link-controller scheduler and legacy advertising DMA.
 //! The offsets are inferred from the C6 controller library in ESP-IDF v5.5.5
 //! (`components/bt/controller/lib_esp32c6`); the C3 uses a different scheduler.
+use crate::ble_air::{self, ADV_ACCESS_ADDRESS, ADV_CRC, Frame, IFS_US};
+use crate::ble_ccm::{COUNTER_MASK, Cipher, MIC_LEN};
 use crate::periph::CPU_HZ;
 use esp_periph::{Device, RegRam, WriteEffect};
+use esp_soc::json::Json;
+use std::collections::VecDeque;
 
 const CYCLES_PER_US: u64 = CPU_HZ / 1_000_000;
+// IDF v5.5.5 r_ble_phy_get_actual_tx_time subtracts the 1M PHY mode
+// packet-start offset (40 us) plus the RX address delay (4 us).
+const RX_SYNC_OFFSET_US: u32 = 40 + 4;
 
 const START: u32 = 0x028;
+const STOP: u32 = 0x02c;
 const CLOCK_ENABLE: u32 = 0x030;
 const INT_ENABLE: u32 = 0x304;
 const INT_CLEAR: u32 = 0x308;
@@ -29,12 +37,53 @@ const CURRENT_VALID: u32 = 1 << 29;
 const PTR_MASK: u32 = (1 << 20) - 1;
 const EVENT_END: u32 = 1 << 21;
 const ENTRY_RESULT: u32 = 40;
-const ADV_ACCESS_ADDRESS: u32 = 0x8e89bed6;
+// Bit 27 is inverted by r_ble_lll_current_rx_info_get.
+const RX_IDLE: u32 = 1 << 27;
+const TX_IDLE: u32 = 1 << 26;
+const FIRST_RX: u32 = 1 << 11;
+const TX_ENCRYPT: u32 = 1 << 28;
+const RX_DECRYPT: u32 = 1 << 29;
+const MIC_FAILURE: u32 = 1 << 28; // schedule link-state word +16
+const CONNECT_ACCEPTED: u32 = 1 << 21;
+
+#[derive(Default)]
+enum Event {
+    #[default]
+    Start,
+    Request(Frame),
+    ScanResponse {
+        channel: u8,
+        start: u64,
+    },
+    CentralReceive(Frame),
+    PeripheralSend {
+        channel: u8,
+        start: u64,
+    },
+    End(u32),
+}
 
 #[derive(Default)]
 pub(crate) struct BleMac {
     ram: RegRam,
     state: Option<Box<State>>,
+    trace: Option<Box<Trace>>,
+}
+
+#[derive(Default)]
+struct Trace {
+    lines: VecDeque<String>,
+    dropped: u64,
+}
+
+impl Trace {
+    fn push(&mut self, line: String) {
+        if self.lines.len() == 128 {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line);
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +96,14 @@ struct State {
     current: u32,
     previous: u32,
     deadline: Option<u64>,
-    end: bool,
+    event: Event,
+    scan: bool,
+    connect: bool,
+    peer: Option<ble_air::Central>,
+    peripheral: ble_air::Sequence,
+    tx_descriptor: Option<u32>,
+    rx_counter: u64,
+    pending_read: Option<esp_soc::ble::peer::UuidRead>,
 }
 
 impl State {
@@ -62,6 +118,32 @@ struct Advertising<'a> {
     header: u8,
     addr: [u8; 6],
     data: &'a [u8],
+}
+
+impl Advertising<'_> {
+    fn pdu(&self) -> Vec<u8> {
+        let mut pdu = Vec::with_capacity(8 + self.data.len());
+        pdu.extend_from_slice(&[self.header, (self.data.len() + 6) as u8]);
+        pdu.extend_from_slice(&self.addr);
+        pdu.extend_from_slice(self.data);
+        pdu
+    }
+}
+
+pub(crate) struct Dma<'a> {
+    pub(crate) bytes: &'a mut [u8],
+    /// The inclusive range to invalidate if a guest aliases DMA RAM to code.
+    pub(crate) written: Option<(u32, u32)>,
+}
+
+impl Dma<'_> {
+    fn write(&mut self, ptr: u32, bytes: &[u8]) {
+        let ptr = ptr & PTR_MASK;
+        let end = ptr + bytes.len() as u32;
+        self.bytes[ptr as usize..end as usize].copy_from_slice(bytes);
+        let (lo, hi) = self.written.unwrap_or((ptr, end));
+        self.written = Some((ptr.min(lo), end.max(hi)));
+    }
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -88,6 +170,75 @@ impl BleMac {
     pub(crate) fn enabled(&self) -> bool {
         self.state.is_some()
     }
+    pub(crate) fn scan(&mut self, enabled: bool) {
+        if let Some(s) = &mut self.state {
+            s.scan = enabled;
+        }
+    }
+    pub(crate) fn capture(&mut self) {
+        self.trace = Some(Box::default());
+    }
+    pub(crate) fn transfer_capture(&mut self, previous: &mut Self) {
+        self.trace = previous.trace.take();
+    }
+    pub(crate) fn observation(&self) -> Option<Json> {
+        let trace = self.trace.as_ref()?;
+        Some(Json::object([
+            ("active-scan", Json::Bool(self.scanning())),
+            ("dropped", Json::counter(trace.dropped)),
+            (
+                "events",
+                Json::Arr(trace.lines.iter().cloned().map(Json::Str).collect()),
+            ),
+        ]))
+    }
+    pub(crate) fn scanning(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| s.scan)
+    }
+    pub(crate) fn command(&mut self, command: &str) -> Result<(), String> {
+        use esp_soc::ble::peer::Command;
+        let s = self.state.as_mut().ok_or("full BLE is disabled")?;
+        match command.parse()? {
+            Command::Connect if s.peer.is_none() => s.connect = true,
+            Command::Connect => return Err("central is already connected".into()),
+            Command::EncryptLtk(ltk) => s
+                .peer
+                .as_mut()
+                .ok_or("central is not connected")?
+                .start_encryption(ltk)?,
+            Command::Disconnect => s
+                .peer
+                .as_mut()
+                .ok_or("central is not connected")?
+                .disconnect(),
+            Command::CentralStop => s.peer.as_mut().ok_or("central is not connected")?.stop(),
+            Command::ReadUuid(service, characteristic) => {
+                let read = esp_soc::ble::peer::UuidRead::new(service, characteristic);
+                if let Some(peer) = s.peer.as_mut() {
+                    peer.start_read(read)?;
+                } else if s.pending_read.is_none() {
+                    s.pending_read = Some(read);
+                } else {
+                    return Err("a BLE read is already pending".into());
+                }
+            }
+            _ => {
+                return Err(
+                    "C6 full BLE supports connect, disconnect, central-stop and read-uuid".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn pending_commands(&self) -> usize {
+        self.state.as_ref().map_or(0, |s| {
+            usize::from(s.connect)
+                + usize::from(
+                    s.pending_read.is_some()
+                        || s.peer.as_ref().is_some_and(ble_air::Central::pending_read),
+                )
+        })
+    }
     pub(crate) fn observing(&self) -> bool {
         self.state.as_ref().is_some_and(|s| s.observe)
     }
@@ -95,6 +246,8 @@ impl BleMac {
         if let Some(s) = self.state.as_mut() {
             **s = State {
                 observe: s.observe,
+                scan: s.scan,
+                connect: s.connect,
                 now,
                 clock_at: now,
                 ..State::default()
@@ -109,14 +262,19 @@ impl BleMac {
     }
     pub(crate) fn deadline(&self) -> Option<u64> {
         let s = self.state.as_ref()?;
-        if self.ram.read(ENTRY_LOCK) & REQUEST != 0 && !s.end {
+        if self.ram.read(ENTRY_LOCK) & REQUEST != 0 && matches!(s.event, Event::Start) {
             None
         } else {
             s.deadline
         }
     }
 
-    fn advertising<'a>(&self, entry: &[u8], sram: &'a [u8]) -> Option<Advertising<'a>> {
+    fn advertising<'a>(
+        &self,
+        entry: &[u8],
+        sram: &'a [u8],
+        response: bool,
+    ) -> Option<Advertising<'a>> {
         // r_ble_lll_adv_sched_first_pri_event: frequency code in [14:8].
         let channel = match (word(entry, 20) >> 8) & 0x7f {
             0 => 37,
@@ -135,13 +293,18 @@ impl BleMac {
         if own_addr > 1 {
             return None;
         }
-        let tx = dma(sram, word(link, 0), 8)?;
+        let tx = dma(sram, word(link, if response { 4 } else { 0 }), 8)?;
         let packet = dma(sram, word(tx, 4), 18)?;
         // The legacy TX buffer holds the LL header and AD data; the hardware
         // inserts AdvA from the address registers (r_ble_phy_set_dev_address).
         let header = packet[16];
         let length = packet[17] as usize;
-        if !matches!(header & 0xf, 0 | 2 | 6) || !(6..=37).contains(&length) {
+        if !(if response {
+            header & 0xf == 4
+        } else {
+            matches!(header & 0xf, 0 | 2 | 6)
+        }) || !(6..=37).contains(&length)
+        {
             return None;
         }
         let data = &dma(sram, word(tx, 4), 18 + length - 6)?[18..];
@@ -157,66 +320,394 @@ impl BleMac {
         })
     }
 
-    /// Called on a scheduler deadline. Completion returns the SRAM writeback
-    /// address and result. The bus commits the DMA write before presenting IRQ.
-    pub(crate) fn service(&mut self, sram: &[u8], now: u64) -> Option<(u32, u32)> {
-        let s = self.state.as_mut()?;
-        s.now = now;
-        s.deadline?;
-        let Some(entry) = dma(sram, s.current, 52) else {
-            s.current = 0;
-            s.deadline = None;
-            s.end = false;
-            return None;
-        };
-        if s.end {
-            s.previous = s.current;
-            s.current = word(entry, 0) & PTR_MASK;
-            s.end = false;
-            s.deadline = (s.current != 0).then_some(now);
-            s.irq |= EVENT_END;
-            // The driver sets result bit 13 when rearming a schedule.
-            // r_ble_lll_recycle_sch_in_task expects it cleared by writeback.
-            // r_ble_lll_adv_recycle_sch_item treats bits 0/1/30/31 as errors.
-            return Some((crate::bus::SRAM_LOW + s.previous + ENTRY_RESULT, 0));
+    fn note(trace: &mut Option<Box<Trace>>, line: String) {
+        if let Some(trace) = trace {
+            trace.push(line);
+        } else {
+            eprintln!("{line}");
         }
+    }
 
-        // r_ble_lll_sched_resume_skipped_entry compares +8 with the 1-MHz
-        // link-controller clock. Wrap comparisons use signed 32-bit deltas.
-        let start = word(entry, 8).wrapping_sub(s.clock_value(now)) as i32;
-        if start > 0 {
-            s.deadline = Some(now + start as u64 * CYCLES_PER_US);
-            return None;
-        }
-
-        let observe = s.observe;
-        let packet = self.advertising(entry, sram);
-        let s = self.state.as_mut().unwrap();
-        let Some(packet) = packet else {
-            // Leave an unsupported exchange uncompleted. The guest must
-            // handle it via its normal timeout or controller-reset path.
-            s.current = 0;
-            s.deadline = None;
-            return None;
-        };
-        // 1M PHY: preamble, access address, two-byte header and three-byte CRC.
-        let airtime = (16 + packet.data.len()) as u64 * 8;
-        let remaining = word(entry, 48).wrapping_sub(s.clock_value(now)) as i32;
-        s.end = true;
-        s.deadline = Some(now + airtime.max(remaining.max(0) as u64) * CYCLES_PER_US);
-        if observe {
-            let mut pdu = Vec::with_capacity(8 + packet.data.len());
-            pdu.extend_from_slice(&[packet.header, (packet.data.len() + 6) as u8]);
-            pdu.extend_from_slice(&packet.addr);
-            pdu.extend_from_slice(packet.data);
-            eprintln!(
-                "[ble-observer] rx channel={} us={} aa={ADV_ACCESS_ADDRESS:08x} pdu={}",
-                packet.channel,
-                now / CYCLES_PER_US,
-                esp_soc::ble::peer::hex(&pdu)
+    fn observe(
+        trace: &mut Option<Box<Trace>>,
+        enabled: bool,
+        who: &str,
+        frame: &Frame,
+        pdu: &[u8],
+    ) {
+        if enabled {
+            Self::note(
+                trace,
+                format!(
+                    "[ble-{who}] rx channel={} us={} aa={:08x} pdu={}",
+                    frame.channel,
+                    frame.start,
+                    frame.aa,
+                    esp_soc::ble::peer::hex(pdu)
+                ),
             );
         }
-        None
+    }
+
+    /// Write the packet into the guest's current RX DMA header. The descriptor
+    /// points four bytes past its software header, just like the TX descriptor.
+    fn receive(
+        mem: &mut Dma<'_>,
+        link_ptr: u32,
+        pdu: &[u8],
+        tick: u32,
+        freq: u32,
+        counter: Option<u64>,
+    ) -> Option<()> {
+        let link = dma(mem.bytes, link_ptr, 52)?;
+        let mut rx_ptr = word(link, 8);
+        if usize::from(pdu[1]) > ((rx_ptr >> 20) & 0xff) as usize {
+            return None;
+        }
+
+        let mut desc = dma(mem.bytes, rx_ptr, 8)?;
+        // r_ble_lll_adv_alloc_rxbuf begins with a header without a payload
+        // buffer; this is the guest's insertion sentinel.
+        if word(desc, 4) & PTR_MASK == 0 {
+            rx_ptr = word(desc, 0);
+            desc = dma(mem.bytes, rx_ptr, 8)?;
+        }
+        let buffer_ptr = word(desc, 4);
+        let buffer = dma(mem.bytes, buffer_ptr, 28 + pdu.len())?;
+        if word(buffer, 12) & 0xffffff != 0xffffff || word(buffer, 24) & 0xffff != 0xffff {
+            return None;
+        }
+
+        // r_ble_lll_get_rxed_buffer detects RX by these fields changing
+        // from their sentinel values. r_ble_lll_adv_rx_process reads RSSI,
+        // sync timestamp, resolving pointer, rate and frequency, then LL PDU.
+        let mut metadata = [0; 28];
+        if let Some(counter) = counter {
+            metadata[..8].copy_from_slice(&counter.to_le_bytes());
+        }
+        metadata[15] = (-40i8) as u8;
+        metadata[16..20].copy_from_slice(&tick.wrapping_add(RX_SYNC_OFFSET_US).to_le_bytes());
+        metadata[20..24].copy_from_slice(&PTR_MASK.to_le_bytes());
+        metadata[24..28].copy_from_slice(&(freq << 16).to_le_bytes());
+        mem.write(buffer_ptr, &metadata);
+        mem.write((buffer_ptr & PTR_MASK) + 28, pdu);
+        // Keep the pointer on the last descriptor when there is no next
+        // descriptor. The controller distinguishes completed from in-flight
+        // through the inverted bit in r_ble_lll_current_rx_info_get.
+        let next = word(dma(mem.bytes, rx_ptr, 8)?, 0) & PTR_MASK;
+        let link = dma(mem.bytes, link_ptr, 52)?;
+        let cursor = (word(link, 8) & !PTR_MASK) | if next == 0 { rx_ptr & PTR_MASK } else { next };
+        let flags = word(link, 20) | RX_IDLE;
+        mem.write((link_ptr & PTR_MASK) + 8, &cursor.to_le_bytes());
+        mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
+        Some(())
+    }
+
+    fn link_cipher(sram: &[u8], ptr: u32) -> Option<Cipher> {
+        let link = dma(sram, ptr, 68)?;
+        Some(Cipher {
+            key: link[52..68].try_into().unwrap(),
+            iv: link[28..36].try_into().unwrap(),
+        })
+    }
+
+    fn data_packet(sram: &[u8], ptr: u32) -> Option<(Vec<u8>, u64)> {
+        let tx = dma(sram, ptr, 8)?;
+        let ptr = word(tx, 4);
+        let length = dma(sram, ptr, 18)?[17] as usize;
+        let packet = dma(sram, ptr, 18 + length)?;
+        let counter = u64::from_le_bytes(packet[..8].try_into().unwrap()) & COUNTER_MASK;
+        Some((packet[16..].to_vec(), counter))
+    }
+
+    fn acknowledge_tx(mem: &mut Dma<'_>, link_ptr: u32, tx_ptr: u32) {
+        let Some(tx) = dma(mem.bytes, tx_ptr, 8) else {
+            return;
+        };
+        let Some(link) = dma(mem.bytes, link_ptr, 52) else {
+            return;
+        };
+        let next = word(tx, 0) & PTR_MASK;
+        let cursor = (word(link, 0) & !PTR_MASK) | if next == 0 { tx_ptr } else { next };
+        let flags = word(link, 20) | TX_IDLE;
+        mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
+        mem.write(link_ptr, &cursor.to_le_bytes());
+    }
+
+    fn end(s: &mut State, at: u64, result: u32) {
+        s.event = Event::End(result);
+        s.deadline = Some(at);
+    }
+
+    /// Returns true when a descriptor completion needs to be propagated
+    /// through the interrupt matrix. DMA writes precede interrupt assertion.
+    pub(crate) fn service(&mut self, mem: &mut Dma<'_>, now: u64) -> bool {
+        let Some(s) = self.state.as_mut() else {
+            return false;
+        };
+        s.now = now;
+        let Some(due) = s.deadline else { return false };
+        let Some(entry) = dma(mem.bytes, s.current, 52) else {
+            s.current = 0;
+            s.deadline = None;
+            s.event = Event::Start;
+            return false;
+        };
+        let start = word(entry, 8).wrapping_sub(s.clock_value(now)) as i32;
+        let remaining = word(entry, 48).wrapping_sub(s.clock_value(now)) as i32;
+        let window_end = now + remaining.max(0) as u64 * CYCLES_PER_US;
+        let link_ptr = word(entry, 4);
+        let freq = (word(entry, 20) >> 8) & 0x7f;
+        let observe = s.observe;
+        match std::mem::take(&mut s.event) {
+            Event::End(result) => {
+                s.previous = s.current;
+                s.current = word(entry, 0) & PTR_MASK;
+                s.deadline = (s.current != 0).then_some(now);
+                // Clear the scheduler's rearm bit before interrupt delivery.
+                mem.write(s.previous + ENTRY_RESULT, &result.to_le_bytes());
+                s.irq |= EVENT_END;
+                return true;
+            }
+            Event::Request(frame) => {
+                let Some(ad) = self.advertising(entry, mem.bytes, false) else {
+                    Self::end(self.state.as_mut().unwrap(), window_end, 0);
+                    return false;
+                };
+                let pdu = frame.receive(ad.channel, ADV_ACCESS_ADDRESS, ADV_CRC);
+                let s = self.state.as_mut().unwrap();
+                let tick = s
+                    .clock_value(now)
+                    .wrapping_sub((now / CYCLES_PER_US - frame.start) as u32);
+                let Some(pdu) =
+                    pdu.filter(|p| p[8..14] == ad.addr && p[0] >> 7 == ad.header >> 6 & 1)
+                else {
+                    Self::end(s, window_end, 0);
+                    return false;
+                };
+                if Self::receive(mem, link_ptr, &pdu, tick, freq, None).is_none() {
+                    Self::end(s, window_end, 0);
+                    return false;
+                }
+                Self::observe(&mut self.trace, observe, "central", &frame, &pdu);
+                if pdu[0] & 15 == 5 {
+                    let link = dma(mem.bytes, link_ptr, 52).unwrap();
+                    let flags = word(link, 24) | CONNECT_ACCEPTED;
+                    mem.write((link_ptr & PTR_MASK) + 24, &flags.to_le_bytes());
+                    s.connect = false;
+                    let mut peer = ble_air::Central::new(frame.end());
+                    if let Some(read) = s.pending_read.take() {
+                        let _ = peer.start_read(read);
+                    }
+                    s.peripheral = ble_air::Sequence::default();
+                    s.tx_descriptor = None;
+                    s.rx_counter = 0;
+                    s.peer = Some(peer);
+                    Self::end(s, due, 0);
+                } else {
+                    let start = frame.end() + IFS_US;
+                    s.event = Event::ScanResponse {
+                        channel: frame.channel,
+                        start,
+                    };
+                    s.deadline = Some(start * CYCLES_PER_US);
+                }
+            }
+            Event::ScanResponse { channel, start } => {
+                let response = self
+                    .advertising(entry, mem.bytes, true)
+                    .filter(|ad| ad.channel == channel)
+                    .map(|ad| ad.pdu());
+                let end = response.map_or(now, |pdu| {
+                    let frame = Frame::transmit(channel, ADV_ACCESS_ADDRESS, ADV_CRC, start, &pdu);
+                    if let Some(bytes) = frame.receive(channel, ADV_ACCESS_ADDRESS, ADV_CRC) {
+                        Self::observe(&mut self.trace, observe, "observer", &frame, &bytes);
+                    }
+                    frame.end() * CYCLES_PER_US
+                });
+                Self::end(self.state.as_mut().unwrap(), window_end.max(end), 0);
+            }
+            Event::CentralReceive(frame) => {
+                let link = dma(mem.bytes, link_ptr, 52).unwrap();
+                let crc = word(link, 36) & 0xff_ffff;
+                let aa = word(link, 48);
+                let Some(mut pdu) = frame.receive(ble_air::channel(freq).unwrap_or(255), aa, crc)
+                else {
+                    Self::end(s, window_end, 0);
+                    return false;
+                };
+                let tick = s
+                    .clock_value(now)
+                    .wrapping_sub((now / CYCLES_PER_US - frame.start) as u32);
+                Self::observe(&mut self.trace, observe, "central", &frame, &pdu);
+                let rx_enabled = word(link, 36) & RX_DECRYPT != 0;
+                let encrypted = pdu.len() > 2 && rx_enabled;
+                let fresh = ((pdu[0] >> 3) & 1) == s.peripheral.nesn;
+                if encrypted {
+                    let counter = if fresh {
+                        s.rx_counter
+                    } else {
+                        s.rx_counter.saturating_sub(1)
+                    };
+                    let Some(body) = Self::link_cipher(mem.bytes, link_ptr)
+                        .and_then(|cipher| cipher.open(counter, true, pdu[0], &pdu[2..]))
+                    else {
+                        let flags = word(link, 16) | MIC_FAILURE;
+                        mem.write((link_ptr & PTR_MASK) + 16, &flags.to_le_bytes());
+                        Self::note(
+                            &mut self.trace,
+                            format!("[ble-ccm] controller MIC failure counter={counter}"),
+                        );
+                        Self::end(s, due, FIRST_RX);
+                        return false;
+                    };
+                    pdu.truncate(2);
+                    pdu[1] -= MIC_LEN as u8;
+                    pdu.extend_from_slice(&body);
+                }
+                let (fresh, ack) = s.peripheral.receive(pdu[0]);
+                if fresh {
+                    if Self::receive(mem, link_ptr, &pdu, tick, freq, Some(s.rx_counter)).is_some()
+                    {
+                        if encrypted {
+                            s.rx_counter += 1;
+                        }
+                    } else {
+                        s.peripheral.nesn ^= 1;
+                    }
+                }
+                if ack {
+                    if let Some(tx) = s.tx_descriptor.take() {
+                        Self::acknowledge_tx(mem, link_ptr, tx);
+                    }
+                }
+                let link = dma(mem.bytes, link_ptr, 52).unwrap();
+                // ble_single_conn_write_back records SN, NESN and sync time
+                // in the link state for the guest's scheduler recycling logic.
+                let flags = (word(link, 20) & !(3 << 24))
+                    | (u32::from(s.peripheral.sn) << 24)
+                    | (u32::from(s.peripheral.nesn) << 25);
+                mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
+                mem.write((link_ptr & PTR_MASK) + 24, &tick.to_le_bytes());
+                mem.write(s.current + 36, &tick.wrapping_add(RX_SYNC_OFFSET_US).to_le_bytes());
+                let start = frame.end() + IFS_US;
+                s.deadline = Some(start * CYCLES_PER_US);
+                s.event = Event::PeripheralSend {
+                    channel: frame.channel,
+                    start,
+                };
+            }
+            Event::PeripheralSend { channel, start } => {
+                let link = dma(mem.bytes, link_ptr, 52).unwrap();
+                let crc = word(link, 36) & 0xff_ffff;
+                let aa = word(link, 48);
+                let tx = if s.peripheral.sent {
+                    s.tx_descriptor
+                } else {
+                    let tx = word(link, 0) & PTR_MASK;
+                    let tx = dma(mem.bytes, tx, 8)
+                        .filter(|_| word(link, 0) >> 31 == 0)
+                        .filter(|desc| word(desc, 4) & PTR_MASK != 0)
+                        .map(|_| tx);
+                    s.tx_descriptor = tx;
+                    tx
+                };
+                let (mut pdu, counter) = tx
+                    .and_then(|ptr| Self::data_packet(mem.bytes, ptr))
+                    .unwrap_or_else(|| (vec![1, 0], 0));
+                pdu[0] = s.peripheral.header(pdu[0] & 3);
+                // The guest writes direction enables, IV and session key to
+                // the link state and the counter to each TX DMA buffer.
+                if pdu.len() > 2 && word(link, 36) & TX_ENCRYPT != 0 {
+                    if let Some(cipher) = Self::link_cipher(mem.bytes, link_ptr) {
+                        let body = cipher.seal(counter, false, pdu[0], &pdu[2..]);
+                        pdu.truncate(2);
+                        pdu[1] = body.len() as u8;
+                        pdu.extend_from_slice(&body);
+                    }
+                }
+                let frame = Frame::transmit(channel, aa, crc, start, &pdu);
+                Self::observe(&mut self.trace, observe, "observer", &frame, &pdu);
+                s.peripheral.sent = true;
+                if let Some(line) = s.peer.as_mut().and_then(|peer| peer.receive(&frame)) {
+                    Self::note(&mut self.trace, line);
+                }
+                Self::end(s, frame.end() * CYCLES_PER_US, FIRST_RX);
+            }
+            Event::Start if start > 0 => {
+                s.deadline = Some(now + start as u64 * CYCLES_PER_US);
+            }
+            Event::Start => {
+                let scan = s.scan;
+                let connect = s.connect;
+                let Some(ad) = self.advertising(entry, mem.bytes, false) else {
+                    let s = self.state.as_mut().unwrap();
+                    if let Some(peer) = s.peer.as_mut().filter(|_| {
+                        dma(mem.bytes, link_ptr, 52)
+                            .is_some_and(|link| word(link, 48) == ble_air::DATA_ACCESS_ADDRESS)
+                    }) {
+                        let frame = ble_air::channel(freq).and_then(|channel| {
+                            peer.next_frame(
+                                now / CYCLES_PER_US,
+                                window_end / CYCLES_PER_US,
+                                channel,
+                            )
+                        });
+                        if let Some(frame) = frame {
+                            s.deadline = Some(frame.end() * CYCLES_PER_US);
+                            s.event = Event::CentralReceive(frame);
+                        } else {
+                            if observe {
+                                eprintln!(
+                                    "[ble-window] miss freq={freq} start={} end={} entry={entry:02x?}",
+                                    now / CYCLES_PER_US,
+                                    window_end / CYCLES_PER_US
+                                );
+                            }
+                            Self::end(s, window_end.max(now + CYCLES_PER_US), 0);
+                        }
+                    } else {
+                        // Unsupported exchange: leave the guest's recovery path in control.
+                        s.current = 0;
+                        s.deadline = None;
+                    }
+                    return false;
+                };
+                let airtime = ble_air::airtime_us(8 + ad.data.len());
+                let s = self.state.as_mut().unwrap();
+                Self::end(s, window_end.max(now + airtime * CYCLES_PER_US), 0);
+                if observe || scan || connect {
+                    let pdu = ad.pdu();
+                    let frame = Frame::transmit(
+                        ad.channel,
+                        ADV_ACCESS_ADDRESS,
+                        ADV_CRC,
+                        now / CYCLES_PER_US,
+                        &pdu,
+                    );
+                    if let Some(bytes) = frame.receive(ad.channel, ADV_ACCESS_ADDRESS, ADV_CRC) {
+                        Self::observe(&mut self.trace, observe, "observer", &frame, &bytes);
+                    }
+                    let request = match ad.header & 15 {
+                        0 if connect => Some(ble_air::connect_request(&pdu)),
+                        0 | 6 if scan => Some(ble_air::scan_request(&pdu)),
+                        _ => None,
+                    };
+                    if let Some(request) = request {
+                        let request = Frame::transmit(
+                            ad.channel,
+                            ADV_ACCESS_ADDRESS,
+                            ADV_CRC,
+                            frame.end() + IFS_US,
+                            &request,
+                        );
+                        s.deadline = Some(request.end() * CYCLES_PER_US);
+                        s.event = Event::Request(request);
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -226,7 +717,7 @@ impl Device for BleMac {
             return self.ram.read(off);
         };
         match off {
-            START | INT_CLEAR | INT2_CLEAR | INT2_STATUS => 0,
+            START | STOP | INT_CLEAR | INT2_CLEAR | INT2_STATUS => 0,
             INT_STATUS => s.irq & self.ram.read(INT_ENABLE),
             CURRENT_ENTRY => {
                 s.current
@@ -258,11 +749,18 @@ impl Device for BleMac {
                     s.deadline = (s.current != 0).then_some(s.now);
                 }
             }
+            // The PHY pulses STOP and waits for CURRENT_ENTRY.busy to
+            // clear before relinking the schedule (r_ble_phy_disable).
+            STOP if v & 1 != 0 => {
+                s.current = 0;
+                s.deadline = None;
+                s.event = Event::Start;
+            }
             CLOCK_ENABLE if v & 1 == 0 => {
                 self.ram.write(off, v);
                 s.current = 0;
                 s.deadline = None;
-                s.end = false;
+                s.event = Event::Start;
             }
             INT_CLEAR => s.irq &= !v,
             CLOCK_LOAD => {
@@ -272,7 +770,7 @@ impl Device for BleMac {
                 }
                 self.ram.write(off, v & !REQUEST);
             }
-            START | INT_STATUS | INT2_CLEAR | INT2_STATUS | CURRENT_ENTRY | PREVIOUS_ENTRY
+            START | STOP | INT_STATUS | INT2_CLEAR | INT2_STATUS | CURRENT_ENTRY | PREVIOUS_ENTRY
             | CLOCK_VALUE => {}
             _ => self.ram.write(off, v),
         }
@@ -296,6 +794,16 @@ mod tests {
         sram[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn service(mac: &mut BleMac, ram: &mut [u8], now: u64) -> bool {
+        mac.service(
+            &mut Dma {
+                bytes: ram,
+                written: None,
+            },
+            now,
+        )
+    }
+
     #[test]
     fn tx_uses_guest_dma_address_channel_and_payload_and_raises_end_after_airtime() {
         let mut ram = vec![0; 0x500];
@@ -312,7 +820,7 @@ mod tests {
         mac.enable(false);
         mac.write(PUBLIC_ADDR, 0x0403_0201);
         mac.write(PUBLIC_ADDR + 4, 0x0605);
-        let ad = mac.advertising(&ram[0x100..0x134], &ram).unwrap();
+        let ad = mac.advertising(&ram[0x100..0x134], &ram, false).unwrap();
         assert_eq!(
             (ad.channel, ad.header, ad.addr, ad.data),
             (38, 6, [1, 2, 3, 4, 5, 6], &[2, 1, 6][..])
@@ -324,15 +832,13 @@ mod tests {
         mac.write(START, 1);
         assert_eq!(mac.read(CURRENT_ENTRY), REQUEST | CURRENT_VALID | 0x100);
         assert_eq!(mac.read(PREVIOUS_ENTRY), 0x100);
-        assert_eq!(mac.service(&ram, 0), None);
+        assert!(!service(&mut mac, &mut ram, 0));
         assert_eq!(mac.deadline(), Some(100 * CYCLES_PER_US));
-        assert_eq!(mac.service(&ram, 100 * CYCLES_PER_US), None);
+        assert!(!service(&mut mac, &mut ram, 100 * CYCLES_PER_US));
         assert_eq!(mac.irq_sources(), 0);
         assert_eq!(mac.deadline(), Some(500 * CYCLES_PER_US));
-        assert_eq!(
-            mac.service(&ram, 500 * CYCLES_PER_US),
-            Some((crate::bus::SRAM_LOW + 0x128, 0))
-        );
+        assert!(service(&mut mac, &mut ram, 500 * CYCLES_PER_US));
+        assert_eq!(word(&ram, 0x128), 0);
         assert_eq!(mac.read(CURRENT_ENTRY), 0);
         assert_eq!(mac.read(PREVIOUS_ENTRY), 0x100);
         assert_eq!(mac.read(INT_STATUS), EVENT_END);
@@ -366,7 +872,7 @@ mod tests {
         mac.write(NEXT_ENTRY, 0xffffc);
         mac.write(START, 1);
         assert!(mac.deadline().is_some());
-        assert_eq!(mac.service(&[0; 512], now + 3 * CYCLES_PER_US), None);
+        assert!(!service(&mut mac, &mut [0; 512], now + 3 * CYCLES_PER_US));
         assert_eq!(mac.read(CURRENT_ENTRY), 0);
         assert_eq!(mac.irq_sources(), 0);
         mac.write(START, 1);

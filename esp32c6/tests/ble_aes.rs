@@ -138,3 +138,47 @@ fn neighbour_registers_still_read_back_as_written() {
     bus.write32(0x600a_9804, 0xffff_ffff).unwrap();
     assert_eq!(bus.read32(0x600a_9804).unwrap(), 0xffff_ffff);
 }
+
+/// Same DMA register writes as r_ble_phy_ccm_encrypt_block (IDF v5.5.5).
+/// This operates across two AES blocks and uses unaligned RX payload storage.
+#[test]
+fn link_ccm_dma_authenticates_before_publishing_plaintext() {
+    const PLAIN: &[u8] = b"BLE link data over two blocks";
+    let encrypted = esp_soc::web::hex_decode(
+        "9906900323308d66de6d60eddf582090df97b90e0e2020e5324c87f3b878258649",
+    ).unwrap();
+    let mut bus = SocBus::new(4 << 20, [0; 6]);
+    for (i, byte) in encrypted.iter().enumerate() {
+        bus.write8(SRC + 2 + i as u32, *byte).unwrap();
+    }
+    for (offset, value) in [
+        (0x30, (PLAIN.len() as u32) << 12 | 0x13),
+        (0x38, SRC + 2),
+        (0x3c, DST),
+        (0x40, 0x0302_0100),
+        (0x44, 0x0706_0504),
+        (0x48, 0x0b0a_0908),
+        (0x4c, 0x0f0e_0d0c),
+        (0x50, 0x0033_2211),
+        (0x54, 0xa2a1_a080),
+        (0x58, 0xa6a5_a4a3),
+        (0x5c, 0x0000_00a7),
+        (0x60, 2),
+        (0xb8, 64),
+        (0x28, 1),
+    ] {
+        bus.write32(BLE_AES + offset, value).unwrap();
+    }
+    assert_eq!(bus.read32(BLE_AES + 0xc0).unwrap(), 1);
+    assert_eq!(bus.read32(BLE_AES + 0x34).unwrap(), 1);
+    let start = (DST - RAM) as usize;
+    assert_eq!(&bus.sram[start..start + PLAIN.len()], PLAIN);
+
+    bus.sram[start..start + PLAIN.len()].fill(0xa5);
+    bus.write32(BLE_AES + 0x40, 0x0302_01ff).unwrap();
+    bus.write32(BLE_AES + 0x28, 1).unwrap();
+    assert_eq!(bus.read32(BLE_AES + 0xc0).unwrap(), 1);
+    assert_eq!(bus.read32(BLE_AES + 0x34).unwrap(), 0);
+    assert_eq!(&bus.sram[start..start + PLAIN.len()], &[0xa5; PLAIN.len()]);
+    assert_eq!(bus.read32(BLE_AES + 0xc4).unwrap(), 0);
+}
