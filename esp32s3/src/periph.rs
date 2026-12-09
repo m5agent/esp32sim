@@ -36,6 +36,8 @@ pub const SRC_I2S1: usize = 26;
 pub const SRC_RMT: usize = 40;
 pub const SRC_I2C0: usize = 42;
 pub const SRC_I2C1: usize = 43;
+// ESP-IDF v5.5.5 soc/esp32s3/include/soc/interrupts.h.
+const SRC_RTC_CORE: usize = 39;
 pub const SRC_TG0_T0: usize = 50;
 pub const SRC_TG0_T1: usize = 51;
 pub const SRC_TG0_WDT: usize = 52;
@@ -382,14 +384,14 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x2e "UART2" (uart[2]) => [SRC_UART2];
     0x38 "USB_SERIAL_JTAG" (usb) => [SRC_USB_SERIAL_JTAG];
     0x23 "SYSTIMER" (systimer) => [SRC_SYSTIMER_T0, SRC_SYSTIMER_T1, SRC_SYSTIMER_T2];
-    0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1];
-    0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1];
+    0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT];
+    0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1, SRC_TG1_WDT];
     0x19 "LEDC" optional (ledc) => [SRC_LEDC];
     0x1e "MCPWM0" optional (mcpwm[0]) => [SRC_PWM0];
     0x2c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM1];
     0xc2 "INTERRUPT" (intmatrix) => [];
     0x04 "GPIO" (gpio) => [SRC_GPIO];
-    0x08 "RTC" (rtc) => [];
+    0x08 "RTC" (rtc) => [SRC_RTC_CORE];
     0x07 "EFUSE" (efuse) => [];
     0xc0 "SYSTEM" (system) => [SRC_FROM_CPU0, SRC_FROM_CPU0 + 1, SRC_FROM_CPU0 + 2, SRC_FROM_CPU0 + 3];
     0xc4 "EXTMEM" (extmem) => [];
@@ -463,7 +465,7 @@ impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+            timg: [TimerGroup::with_watchdog(0, esp_periph::timg::TimerGroupLayout::S3), TimerGroup::with_watchdog(1, esp_periph::timg::TimerGroupLayout::S3)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
@@ -760,6 +762,10 @@ impl Peripherals {
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
+        for timer in &mut self.timg {
+            if let Some(reset) = timer.take_watchdog_reset() { self.rtc.request_watchdog_reset(reset); }
+        }
+        irq_changed |= self.rtc.app_cpu_reset || self.rtc.sw_reset;
         if self.rwip_correct_at.is_some_and(|at| self.clock.cycles() >= at) {
             self.rwip_correct_at = None;
             self.bt_power &= !BT_POWER_CORRECT_CLOCK;

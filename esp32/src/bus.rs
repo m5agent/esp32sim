@@ -895,7 +895,7 @@ mod tests {
         b.periph.rtc.0.reset_cause = 12;
         assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 12);
         assert_eq!(b.read32(0x3ff4_80b8), Ok(hint));
-        assert_eq!(b.read32(0x3ff4_8034), Ok(12 | (12 << 6)));
+        assert_eq!(b.read32(0x3ff4_8034), Ok(12 | (1 << 6)));
     }
     #[test]
     fn reboot_reapplies_debug_areas() {

@@ -206,6 +206,10 @@ pub trait SocBus: Bus {
     /// through the same path as a reset the firmware asked for.
     fn request_reset(&mut self, cause: u32);
     fn reset_cause(&self) -> u32;
+    /// When the pending reboot targets individual CPUs, the bits for those CPUs.
+    fn cpu_reset_mask(&self) -> u32 { 0 }
+    /// An APP CPU pulse does not restart the boot CPU or end the run.
+    fn take_app_cpu_reset(&mut self) -> bool { false }
     fn last_fault(&self) -> Option<(u32, bool)>;
     /// Console bytes since the last call: USB-Serial/JTAG, UART0, UART1, UART2.
     fn console_take(&mut self) -> [Vec<u8>; 4];

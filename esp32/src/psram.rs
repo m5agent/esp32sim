@@ -115,8 +115,7 @@ impl SocBus {
             Err(f) => { self.last_fault = Some((addr, true)); Err(f) }
         }
     }
-    pub(crate) fn reset_psram(&mut self) {
-        self.psram.fill(0);
+    pub(crate) fn invalidate_psram_mmu(&mut self) {
         for table in &mut self.mmu { table[SRAM_SLOT..SRAM_SLOT + 128].fill(0x100); }
     }
     pub(crate) fn configure_psram(&mut self, bytes: usize) -> Result<(), String> {
@@ -124,7 +123,7 @@ impl SocBus {
             return Err("classic ESP32 PSRAM supports only 0, 2, 4 or 8 MiB".into());
         }
         // Stopped-machine boundary only. Classic has no fast_mem or published backing pointer.
-        self.reset_psram();
+        self.invalidate_psram_mmu();
         self.psram = vec![0; bytes];
         Ok(())
     }

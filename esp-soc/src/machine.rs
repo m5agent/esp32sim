@@ -230,7 +230,6 @@ impl<S: Soc> Machine<S> {
     pub fn set_approximate_jit_frontiers(&mut self, enabled: bool) -> Result<(), String> {
         if self.approximate_jit_timing.is_none() || self.insns() != 0 { return Err("configure JIT timing before frontiers and before execution".into()); }
         self.approximate_jit_frontiers = enabled;
-        self.model_ready_at.fill(self.bus.cycles());
         Ok(())
     }
     /// Whether the approximate scheduler owns instruction and memory prices.
@@ -336,14 +335,20 @@ impl<S: Soc> Machine<S> {
     /// re-initialised; SRAM, RTC memories, efuses and the RTC-domain registers survive, as on
     /// silicon. Returns the reset cause that the ROM will report.
     pub fn reboot(&mut self) -> u32 {
-        self.bus.board().reset_spi_sd_observation();
+        let cpu_mask = self.bus.cpu_reset_mask();
+        if cpu_mask == 0 { self.bus.board().reset_spi_sd_observation(); }
         // where core 0 was when the reset took effect (the C6 ROM prints it as `Saved PC`)
         let pc = self.cores[0].pc();
         self.bus.note_pc(pc);
         let pcs: Vec<u32> = self.cores.iter().map(|c| c.pc()).collect();
         self.bus.note_core_pcs(&pcs);
         let cause = self.bus.reboot(self.mac);
-        for (i, c) in self.cores.iter_mut().enumerate() { S::reset_core_with_bus(c, &mut self.bus, i); if i > 0 { self.core_held[i] = true; } }
+        for (i, c) in self.cores.iter_mut().enumerate() {
+            if cpu_mask != 0 && cpu_mask & (1 << i) == 0 { continue; }
+            S::reset_core_with_bus(c, &mut self.bus, i);
+            if i > 0 && cpu_mask == 0 { self.core_held[i] = true; }
+            self.model_ready_at[i] = self.bus.cycles();
+        }
         self.reboots += 1;
         self.last_reset_reason = Some(cause);
         self.model_ready_at.fill(self.bus.cycles());
@@ -434,7 +439,12 @@ impl<S: Soc> Machine<S> {
     fn refresh_irq(&mut self) {
         if !*self.bus.irq_dirty() { return; }
         *self.bus.irq_dirty() = false;
-        if self.bus.refresh_irq() { self.present_irqs(); }
+        let app_reset = S::CORES > 1 && self.bus.take_app_cpu_reset();
+        if app_reset {
+            S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
+            self.model_ready_at[1] = self.bus.cycles();
+        }
+        if self.bus.refresh_irq() || app_reset { self.present_irqs(); }
         S::peripheral_event(&self.bus, &mut self.cores);
     }
     fn present_irqs(&mut self) {

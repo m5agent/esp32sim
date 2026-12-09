@@ -773,7 +773,7 @@ impl Device for ClassicRtc {
             Device::tick(&mut self.0, ticks);
         }
     }
-    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left() }
+    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left().into_iter().chain(self.0.wdt_deadline()).min() }
 }
 
 // ESP-IDF v5.5.4 register/soc/syscon_reg.h:273-274: SYSCON_DATE_REG resets to 0x16042000. Bit 31 is
@@ -1211,8 +1211,10 @@ impl Peripherals {
         for timer in &mut self.timg {
             let before = timer.irq_sources();
             timer.tick(ticks);
+            if let Some(reset) = timer.timer.take_watchdog_reset() { self.rtc.0.request_watchdog_reset(reset); }
             irq_changed |= before != timer.irq_sources();
         }
+        irq_changed |= self.rtc.0.app_cpu_reset || self.rtc.0.sw_reset;
         if self.frc2.active() {
             let before = self.frc2.irq_sources();
             self.frc2.tick(ticks);

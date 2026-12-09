@@ -25,7 +25,7 @@ fn rtc_watchdog_layouts_protect_feed_and_reset_at_their_own_offsets() {
         rtc.write(base, RESET_STAGE0);
         assert_eq!(rtc.read(base), 0, "configuration starts write-protected");
         rtc.write(base + 0x18, UNLOCK);
-        rtc.write(base + 4, 10);
+        rtc.write(base + 4, if base == 0x98 { 5 } else { 10 });
         rtc.write(base, RESET_STAGE0);
         rtc.wdt_tick(9);
         assert!(!rtc.sw_reset);
@@ -47,7 +47,7 @@ fn rtc_watchdog_interrupt_stage_sets_the_documented_raw_bit() {
         rtc.write(base + 0x18, UNLOCK);
         rtc.write(base + 4, 5);
         rtc.write(base, (1 << 31) | (1 << 28));
-        rtc.wdt_tick(5);
+        rtc.wdt_tick(if base == 0x98 { 10 } else { 5 });
         assert_eq!(rtc.read(0x44) & (1 << 3), 1 << 3);
         assert!(!rtc.sw_reset);
     }
@@ -97,4 +97,43 @@ fn timer_long_tick_equals_single_ticks() {
         }
     }
     assert!(crossings > 100, "the cases must cross their alarms ({crossings})");
+}
+
+#[test]
+fn mwdt_interrupt_feed_and_fallback_reset_follow_stage_deadlines() {
+    use esp_periph::timg::TimerGroupLayout;
+    for (layout, raw, mask) in [
+        (TimerGroupLayout::S3, 4, 0),
+        (TimerGroupLayout::C6, 2, 0),
+        (TimerGroupLayout::Classic, 4, 1 << 21),
+    ] {
+        let mut timer = TimerGroup::with_watchdog(1, layout);
+        if layout == TimerGroupLayout::C6 {
+            timer.set_c6_watchdog_clock((1 << 22) | (1 << 20));
+        }
+        timer.write(0x48, 1 << 31);
+        assert!(timer.next_deadline().is_none(), "locked configuration");
+        timer.write(0x64, UNLOCK);
+        timer.write(0x4c, 8 << 16);
+        timer.write(0x50, 10);
+        timer.write(0x54, 15);
+        timer.write(0x48, (1 << 31) | (1 << 29) | (3 << 27) | mask);
+        timer.write(0x70, raw);
+        assert_eq!(timer.next_deadline(), Some(80));
+        timer.tick(80);
+        assert_eq!(timer.irq_sources(), raw.into());
+        assert_eq!(timer.next_deadline(), Some(120));
+        timer.write(0x7c, raw);
+        timer.write(0x60, 0);
+        assert_eq!(timer.irq_sources(), 0);
+        assert_eq!(timer.next_deadline(), Some(80));
+        timer.tick(80);
+        timer.write(0x64, 0);
+        timer.write(0x60, 1);
+        timer.tick(119);
+        assert!(timer.take_watchdog_reset().is_none());
+        timer.tick(1);
+        let reset = timer.take_watchdog_reset().expect("TG1 stage 1 core reset");
+        assert_eq!((reset.cause, reset.cpu_mask), (8, 0));
+    }
 }

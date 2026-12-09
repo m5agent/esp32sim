@@ -4,7 +4,7 @@
 //! alarm enable bit 10 (433-438). Timing and reset completion are inferred.
 use emu_core::ClockDomain;
 use esp_periph::{Device, TimerGroup, WriteEffect};
-use esp_periph::timg::Timer;
+use esp_periph::timg::{Timer, TimerGroupLayout, WDT_INT};
 
 pub struct ClassicTimer {
     pub timer: TimerGroup,
@@ -13,8 +13,8 @@ pub struct ClassicTimer {
 }
 
 impl ClassicTimer {
-    pub fn new(_group: usize) -> Self {
-        Self { timer: TimerGroup::new(), lact: Timer::default(), lact_rtc: 0 }
+    pub fn new(group: usize) -> Self {
+        Self { timer: TimerGroup::with_watchdog(group, TimerGroupLayout::Classic), lact: Timer::default(), lact_rtc: 0 }
     }
 
     // Lines follow INT_RAW and the per-timer EDGE/LEVEL_INT_EN bits; INT_ENA masks only INT_ST.
@@ -34,6 +34,11 @@ impl ClassicTimer {
                     bits |= 1 << (4 + n);
                 }
             }
+        }
+        if pending & WDT_INT != 0 {
+            let config = self.timer.watchdog_config();
+            if config & (1 << 21) != 0 { bits |= 1 << 2; }
+            if config & (1 << 22) != 0 { bits |= 1 << 6; }
         }
         if pending & (1 << 3) != 0 {
             if self.lact.config & (1 << 11) != 0 {
@@ -88,6 +93,7 @@ impl Device for ClassicTimer {
             timer.step(ticks, u64::MAX, || *int_raw |= 1 << i);
         }
         self.lact.step(ticks, u64::MAX, || *int_raw |= 1 << 3);
+        self.timer.tick_watchdog(ticks);
     }
 
     fn has_deadline(&self) -> bool {
@@ -96,7 +102,7 @@ impl Device for ClassicTimer {
 
     fn next_deadline(&self) -> Option<u64> {
         // Timer::deadline saturates; the 64-bit counters can overflow TimerGroup's 54-bit product.
-        self.timer.t.iter().chain([&self.lact]).filter_map(Timer::deadline).min()
+        self.timer.t.iter().chain([&self.lact]).filter_map(Timer::deadline).chain(self.timer.watchdog_deadline()).min()
     }
 }
 

@@ -108,14 +108,14 @@ fn gpio23_is_visible_but_unbonded_or_invalid_pins_are_hidden() {
 }
 
 #[test]
-fn reset_disables_classic_rwdt_without_clobbering_stage3() {
+fn cpu_reset_leaves_the_classic_rwdt_running() {
     let mut bus = esp32::bus::SocBus::new(4 << 20, [0; 6]);
     bus.write32(0x3ff4_80a4, 0x50d8_3aa1).unwrap();
     bus.write32(0x3ff4_8098, 0x1234).unwrap();
     bus.write32(0x3ff4_808c, (1 << 31) | (3 << 28)).unwrap();
     bus.request_reset(12);
     bus.reboot([0; 6]);
-    assert_eq!(bus.read32(0x3ff4_808c).unwrap(), 0);
+    assert_eq!(bus.read32(0x3ff4_808c).unwrap(), (1 << 31) | (3 << 28));
     assert_eq!(bus.read32(0x3ff4_8098).unwrap(), 0x1234);
 }
 
