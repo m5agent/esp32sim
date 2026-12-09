@@ -1111,7 +1111,7 @@ impl SocBus {
             return u32::from(self.irq_dirty);
         }
         if self.rtc_sleeping() {
-            self.periph.advance_rtc_sleep(u64::from(cycles));
+            self.irq_dirty |= self.periph.advance_rtc_sleep(u64::from(cycles));
             if self.rtc_timer_remaining() == Some(0) { self.finish_rtc_timer_sleep(); }
             return u32::from(self.irq_dirty);
         }

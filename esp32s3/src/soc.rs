@@ -197,15 +197,42 @@ impl esp_soc::SocBus for SocBus {
         }
         Ok(img.entry)
     }
-    /// Digital peripherals re-initialised, cache MMU invalid; SRAM, RTC memories, efuses and the
-    /// RTC-domain registers survive, as on silicon. Returns the cause the ROM will report.
+    fn set_reset_cause(&mut self, c: u32) {
+        self.periph.rtc.latch_reset_cause(c, false);
+    }
+    fn request_reset(&mut self, cause: u32) {
+        self.periph.rtc.request_reset(cause);
+    }
+    fn cpu_reset_mask(&self) -> u32 {
+        if esp_periph::rtc_cntl::cpu_reset_cause(self.periph.rtc.reset_cause) {
+            self.periph.rtc.cpu_reset_mask | 1
+        } else {
+            0
+        }
+    }
+    fn take_app_cpu_reset(&mut self) -> bool {
+        self.periph.rtc.take_app_cpu_reset()
+    }
+
+    /// See ESP32-S3 TRM §7.1: CPU, digital core and RTC reset are distinct. Internal SRAM
+    /// (including RTC SRAM) survives all three. Only a chip power cycle clears the backing memory.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.flush_ticks();
+        let cause = self.periph.rtc.reset_cause;
+        if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
+            if self.periph.rtc.cpu_reset_mask & 2 != 0 {
+                self.periph.rtc.app_cpu_reset = false;
+            }
+            self.periph.rtc.latch_reset_cause(cause, true);
+            self.periph.schedule_watchdogs();
+            self.refresh_tick_budget();
+            self.irq_dirty = true;
+            return cause;
+        }
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();
-        self.flush_ticks();
         self.rtc_sleep_target = None;
         self.cancel_spi2_timing();
-        let cause = self.periph.rtc.reset_cause;
         let cold = std::mem::take(&mut self.power_on_reset);
         if cold {
             self.sram.fill(0);
@@ -216,14 +243,17 @@ impl esp_soc::SocBus for SocBus {
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let sd_base = old.sd_cycle_base + old.clock_cycles();
         let p = &mut self.periph;
+        if !cold && cause != esp_periph::RST_RTCWDT_RTC {
+            p.retain_rtc(&mut old);
+        } else {
+            p.rtc.analog = old.rtc.analog;
+        }
         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
         p.wifi.link = old.wifi.link.surviving_reboot();
         // Host camera cadence and logging survive; guest capture state resets.
         p.lcd_cam.frame_cycles = old.lcd_cam.frame_cycles;
         p.efuse = old.efuse;
         p.i2s0.keep_rx_input(&mut old.i2s0); p.i2s1.keep_rx_input(&mut old.i2s1);
-        p.rtc.analog = old.rtc.analog;
-        p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
         p.misc.log_unknown = old.misc.log_unknown;
@@ -232,15 +262,15 @@ impl esp_soc::SocBus for SocBus {
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;
         p.spi0.psram_mr[2] = old.spi0.psram_mr[2]; p.spi1.psram_mr[2] = old.spi1.psram_mr[2];
-        if !cold { p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks; }
-        p.rtc.reset_cause = cause;
+        p.rtc.app_cpu_reset = false;
+        p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
+        p.rtc.latch_reset_cause(cause, false);
+        p.schedule_watchdogs();
         p.usb.connected = old.usb.connected;            // the host side of the USB cable is not reset
         // The card keeps its power and its state; IDF's init resets it with CMD0. The USB-OTG
         // cable stays plugged in; the host sees the reset core's pull-up go.
         p.sdmmc.devices = std::mem::take(&mut old.sdmmc.devices); p.sdmmc.stats = old.sdmmc.stats; p.sd_cycle_base = sd_base;
         if let Some(link) = old.usb_otg.link.take() { p.usb_otg.stats = old.usb_otg.stats; p.usb_otg.reattach(old.usb_otg.now, link); }
-        p.rtc.ram.write(0x38, cause | (cause << 6));
-        p.rtc.ram.write(0x98, 0);                       // watchdog disarmed by the reset; the ROM re-arms it
         if p.usb_phy_to_otg() { p.route_usb_phy(); }    // RTC_CNTL_USB_CONF survives the reset, and with it the PHY's owner
         esp_periph::Dispatch::refresh_optional(p, periph::USB_OTG_BLOCK);
         p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
@@ -258,7 +288,6 @@ impl esp_soc::SocBus for SocBus {
     fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }
     fn has_board_power(&self) -> bool { self.has_board_power() }
     fn soc_power_off(&self) -> bool { self.board_power_off() }
-    fn request_reset(&mut self, cause: u32) { self.periph.rtc.sw_reset = true; self.periph.rtc.reset_cause = cause; }
     fn reset_cause(&self) -> u32 { self.periph.rtc.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
     fn console_take(&mut self) -> [Vec<u8>; 4] {
@@ -310,7 +339,6 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
-    fn set_reset_cause(&mut self, c: u32) { self.periph.rtc.ram.write(0x38, c | (c << 6)); }
     fn report(&self) -> String {
         let p = &self.periph;
         let mut s = format!("[emu] i2s frames out: {} (i2s0 @ {} Hz) {} (i2s1 @ {} Hz)\n", p.i2s0.frames_out, p.i2s0.sample_rate, p.i2s1.frames_out, p.i2s1.sample_rate);

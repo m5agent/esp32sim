@@ -767,13 +767,19 @@ impl Device for ClassicRtc {
         Device::clock(&self.0)
     }
     fn tick(&mut self, ticks: u64) {
-        if self.0.ram.read(0x18) & (1 << 31) != 0 && self.0.ram.read(0x8c) & (1 << 7) != 0 {
-            self.0.slow_ticks += ticks;
-        } else {
-            Device::tick(&mut self.0, ticks);
+        self.0.slow_ticks += ticks;
+        let sleeping = self.0.ram.read(0x18) & (1 << 31) != 0;
+        let pause_in_sleep = self.0.ram.read(0x8c) & (1 << 7) != 0;
+        if !(sleeping && pause_in_sleep) {
+            self.0.wdt_tick(ticks);
         }
     }
-    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left() }
+    fn next_deadline(&self) -> Option<u64> {
+        self.sleep_ticks_left()
+            .into_iter()
+            .chain(self.0.wdt_deadline())
+            .min()
+    }
 }
 
 // ESP-IDF v5.5.4 register/soc/syscon_reg.h:273-274: SYSCON_DATE_REG resets to 0x16042000. Bit 31 is
@@ -1070,6 +1076,11 @@ impl Peripherals {
         }
     }
     pub fn write32(&mut self, addr: u32, mut v: u32) {
+        // Classic TRM §7.1: DPORT's dedicated APP reset records reason 0x0e.
+        // The DPORT state machine itself holds and releases that core.
+        if addr == 0x3ff0_002c && v & 1 != 0 && self.dport.ram.read(0x2c) & 1 == 0 {
+            self.rtc.0.latch_app_reset_cause(0x0e);
+        }
         match addr {
             RWBT_BASE_TIME => {
                 if v & RWBT_SAMPLE != 0 { self.rwbt_sample_cycles = self.clock.cycles(); }
@@ -1211,8 +1222,12 @@ impl Peripherals {
         for timer in &mut self.timg {
             let before = timer.irq_sources();
             timer.tick(ticks);
+            if let Some(reset) = timer.watchdog.take_reset() {
+                self.rtc.0.request_watchdog_reset(reset);
+            }
             irq_changed |= before != timer.irq_sources();
         }
+        irq_changed |= self.rtc.0.app_cpu_reset || self.rtc.0.sw_reset;
         if self.frc2.active() {
             let before = self.frc2.irq_sources();
             self.frc2.tick(ticks);
@@ -1366,6 +1381,25 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_rwdt_advances_awake_and_pauses_in_sleep() {
+        let mut rtc = ClassicRtc::new();
+        rtc.write(0xa4, 0x50d8_3aa1);
+        rtc.write(0x90, 3);
+        rtc.write(0x8c, (1 << 31) | (3 << 28) | (1 << 7));
+        rtc.tick(1);
+        rtc.write(0x18, 1 << 31);
+        rtc.tick(10);
+        assert_eq!(rtc.0.slow_ticks, 11);
+        assert!(!rtc.0.sw_reset);
+        rtc.write(0x18, 0);
+        rtc.tick(1);
+        assert!(!rtc.0.sw_reset);
+        rtc.tick(1);
+        assert!(rtc.0.sw_reset);
+        assert_eq!(rtc.0.reset_cause, esp_periph::RST_RTCWDT_SYS);
+    }
 
     #[test]
     fn classic_bt_link_clocks_latch_time_and_release_command_bits() {
