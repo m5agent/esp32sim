@@ -26,6 +26,8 @@ pub mod src {
     pub const GPSPI2: usize = 25;
     pub const DW_GDMA: usize = 24;
     pub const DSI_BRIDGE: usize = 86;
+    // ESP-IDF v5.5.5 soc/esp32p4/include/soc/interrupts.h: ETS_DSI_INTR_SOURCE.
+    pub const DSI_HOST: usize = 88;
     // IDF v5.4.1/v5.5.4 soc/interrupts.h: DMA2D RX0/1 and TX0/1/2 on rev < 3.
     pub const PPA: usize = 96;
     pub const DMA2D_IN_CH0: usize = 104;
@@ -696,7 +698,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
     0x3ff10 "CACHE" (cache) => [];
     0x50081 "DW_GDMA" (dw_dma) => [src::DW_GDMA];
-    0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE];
+    0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
     0x50087 "PPA" (ppa) => [src::PPA];
     0x50088 "DMA2D" (dma2d) => [src::DMA2D_IN_CH0, src::DMA2D_IN_CH0 + 1, NO_SOURCE,

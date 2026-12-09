@@ -163,7 +163,8 @@ impl esp_soc::SocBus for SocBus {
         let c = self.periph.cycles_until_timer();
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let uart = if self.uart_busy { self.uart_deadline() } else { None };
-        let dsi = self.periph.dw_dma.due.map(|due| due.saturating_sub(self.cycles).max(1));
+        let dsi = self.periph.dw_dma.due.into_iter().chain(self.periph.dsi.next_deadline()).min()
+            .map(|due| due.saturating_sub(self.cycles).max(1));
         let timer = if self.periph.sdmmc.timed { self.timed_sd_deadline(c) }
                     else { (c != u32::MAX).then_some(c.max(1) as u64) };
         let deadline = timer.into_iter().chain(uart).chain(dsi).min();
