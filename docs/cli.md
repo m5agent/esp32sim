@@ -70,9 +70,9 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--no-reboot` | stop at the first chip reset instead of rebooting from ROM |
 | `--flash-at OFFSET=FILE` (repeatable) | write a file into flash at a hex offset — a data partition's contents (the panel's `demo` partition takes `energydata.json`) |
 | `--stub SYMBOL[=value]` (repeatable) | return `value` (default 0) immediately when execution reaches the function's entry; numeric function addresses require a `0x` prefix; accepts decimal, `0x` hex, `true` (1) or `false` (0); rejects invalid values |
-| `--ble full` | experimental C3 register-level BLE controller; advertising, scanning and one virtual central; excludes `--ble` |
+| `--ble full` | experimental register-level BLE controller for C3 and C6. C6 covers legacy advertising for a passive receiver. C3 also supports active scanning and one virtual central |
 | `--ble-scan` | enable a virtual active scanner in C3 full mode; sends SCAN_REQ and observes guest-configured SCAN_RSP |
-| `--ble-observe` | passive full-mode PDU log: half-microsecond timestamp, channel, type, AdvA, decoded AD and raw PDU |
+| `--ble-observe` | passive full-mode PDU log. C6 reports modeled microseconds, channel, access address and raw PDU. C3 reports half-microseconds, type, AdvA, decoded AD and raw PDU |
 | `--ble` | opt-in virtual BLE controller on S3/C3/C6; requires the matching application `--elf` |
 | `--ble-nearby SPEC` (repeatable) | a Bluetooth LE device around the station, heard but not connectable: the guest's scans report it (ADV_SCAN_IND, plus SCAN_RSP for an active scan) next to the virtual peer — `name=Thermo,rssi=-60` (`name` 1 to 26 bytes, a Complete Local Name after the Flags; `adv` / `rsp` the advertising data / scan response as hex, at most 31 bytes each, `adv` instead of `name`; `addr` aa:bb:cc:dd:ee:ff, default a random static address derived from the data, a random one not with the reserved top bits 10; `type` random (default) or public; `rssi` -127 to 20 dBm or 127 for not available, default -60; a `name` cannot hold `,`, use `adv` for one that does); reported as scannable and not connectable (ADV_SCAN_IND); up to 32, each on an address of its own, needs `--ble` |
 | `--wifi SPEC` (repeatable) | attach a virtual access point the WiFi blob hears, plus a virtual network (DHCP/ARP/ICMP/DNS/SNTP; station 10.0.2.15, gateway 10.0.2.2) — for example `ssid=demo,chan=6,psk=demo-password,bssid=02:00:00:00:00:01`. `password` and `pass` alias `psk`; unknown keys and invalid values are rejected. Open and WPA2-PSK networks both join end to end, on S3, C3, C6 and the classic ESP32 (docs/wifi-plan.md, docs/esp32c3.md, docs/wifi-c6-plan.md). `--hostfwd` publishes a guest TCP or UDP port on the host. Given several times, each spec is one more joinable access point (up to 8): every one beacons and answers probes, so a scan lists them all, and the station joins one at a time (associating with another leaves the first), e.g. `--wifi ssid=guest --wifi ssid=home,psk=home-pass`. Without `bssid` the first keeps 02:53:49:4d:00:01 and later ones derive a locally administered BSSID from their SSID; two access points may share neither SSID nor BSSID. All of them sit in front of the same virtual network, and the network's clock is the first spec's `epoch` (or `--net`'s); `epoch=` in a later spec is an error |
@@ -467,9 +467,13 @@ and its storage stay allocated until reboot. C6 initializes the guest NPL suppor
 and a heap-backed mbuf pool; it uses no controller BSS reservation. Cost-model execution
 does not support function substitutions; reported cycle time is not radio timing.
 
-`--ble full` selects the experimental C3 link-controller register model and excludes
-`--ble` HCI substitution. It runs the original guest controller without ELF hooks.
-It implements initialization, clock capture, timer IRQs and legacy advertising on
+`--ble full` selects the experimental link-controller register model and is
+mutually exclusive with `--ble`. It runs the original guest controller without
+ELF hooks. On C6, it enables [RFPLL calibration and legacy advertising](esp32c6.md#ble-controller-and-legacy-advertising).
+The passive receiver writes `[ble-observer]` lines to stderr with the received
+bytes. The following active scan and virtual central controls apply to C3.
+
+On C3 the model implements initialization, clock capture, timer IRQs and legacy advertising on
 channels 37–39. Completion IRQs let the guest schedule its next event. `--ble-observe`
 logs to stderr emitted ADV_IND, ADV_NONCONN_IND or ADV_SCAN_IND packets as `[ble-air]` lines;
 `hus` is modeled time in half-microseconds. `[ble-config]` reports configured

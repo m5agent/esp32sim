@@ -435,22 +435,50 @@ the back pads MTMS/MTDI/MTCK/MTDO on GPIO 4, 5, 6, 7; `EN` is the chip's reset, 
 Nothing is wired to those pins on this board, so they are left alone: no ADC, no I2C, no TWAI,
 no display.
 
+## BLE controller and legacy advertising
+
+`--ble full --ble-observe` runs the ESP32-C6 guest controller from ROM with a
+passive receiver. The C6 MAC reads each armed scheduling entry and its
+link-state and TX buffers from HP SRAM. It uses the frequency and address
+programmed by the guest and delivers the descriptor result before asserting
+the BT MAC interrupt (source 4).
+
+The public [ESP32-C6 TRM, v1.2, §8.2.4.4](https://documentation.espressif.com/esp32-c6_technical_reference_manual_en.pdf)
+describes the modem clock prerequisite. ESP-IDF v5.5.5
+[`interrupts.h`](https://github.com/espressif/esp-idf/blob/v5.5.5/components/soc/esp32c6/include/soc/interrupts.h)
+and
+[`modem_syscon_reg.h`](https://github.com/espressif/esp-idf/blob/v5.5.5/components/soc/esp32c6/include/modem/modem_syscon_reg.h)
+define the interrupt source and MAC reset. The public documentation omits the
+BLE scheduler and RFPLL trim interface. The remaining fields in this path are
+inferred from the C6 rev0 ROM and the linked C6 ESP-IDF v5.5.5 controller.
+
+| Inferred contract | Guest reader or writer |
+| --- | --- |
+| Analog I²C slave `0x62`, register 0 bits 5/6 start calibration; register 7 bit 1 reports completion | ROM `restart_cal`, `wait_rfpll_cal_end` |
+| MAC `0x600A1000 + 0x030` enables; `+0x8FC` points to the descriptor chain; `+0x028` starts it | `r_ble_phy_init`, `r_ble_lll_sched_restart_link`, `r_ble_lll_sched_run` |
+| `+0x924` reads the 1 MHz clock; `+0x92C` presets it; `+0x928[31]` loads the preset | `r_ble_lll_sleep_timer_tick_get`, `r_esp_ble_update_ble_timer` |
+| `+0x900/+0x904` report the active descriptor and the oldest descriptor still protected from recycling. Bits 31 and 29 of `+0x900` report busy and current validity. `+0x90C[31]` locks scheduling. | `r_ble_lll_sched_update_cur_entry`, `r_ble_lll_sched_pop_executed_sch`, `r_ble_lll_sched_execution_lock` |
+| `+0x304/+0x308/+0x30C` are mask, W1C and pending; bit 21 dispatches scheduler recycling | `r_ble_lll_sched_run`, `r_ble_phy_isr` |
+| Entry `+0/+4/+8` are next, link state and start tick; `+20[14:8]` selects frequency; `+40` receives completion; `+48` bounds the scheduled window | `r_ble_lll_adv_alloc_sch_items`, `r_ble_lll_adv_sched_first_pri_event`, `r_ble_lll_recycle_sch_in_task` |
+| The TX address comes from BLE address registers and the link-state address type. The TX buffer supplies the header at `+16` and AD data at `+18`. | `r_ble_phy_set_dev_address`, `r_ble_lll_adv_reset_link_state`, `r_ble_lll_adv_pri_chan_txbuf_alloc_and_make` |
+
+The RFPLL handshake takes one ROM polling interval (20 modeled µs). The
+receiver observes the 1M PHY packet bytes on primary channels 37–39. Over-air
+timing, whitening, CRC, active scanning, connections, and link-layer CCM are
+outside this lane. The separate AES-128 ECB DMA engine at `0x600A9400` supports
+one 16-byte block and reports completion at `+0xC4`.
+
 ## Not there yet
 
 - **TF card, backlight rendering.** The SD slot on SPI2 has nothing behind it. LEDC frequency and duty
   are modelled, but the panel is shown regardless of backlight duty.
-- **The PHY's baseband calibration** (above): a stub, not a model.
+- **PHY/baseband** beyond the RFPLL handshake and existing channel-switch/IQ
+  handshakes. BT BB, BLE timer and link-security interrupt events remain open.
 - **`--boot app`** maps the image through the unified MMU and jumps to it, but the system
   registers the bootloader would have set up are not preset; ROM boot is the tested path.
 - **Watchdogs.** The LP_WDT and the TIMG watchdogs are register RAM: they never fire.
 - **WiFi** beyond one station: legacy rates only, no power save, no TSF.
-- **BLE and the LP core** have separate coverage limits. The IEEE 802.15.4 behavior above
-  covers the modeled MAC and the packet-level medium. The one BLE block with a data path is the
-  controller's single-block AES engine at `0x600A9400` (`esp32c6/src/ble_aes.rs`): AES-128 ECB
-  over one 16-byte DMA block, with `DONE` at `+0xC4` read by `r_ble_hw_encrypt_block`. The
-  baseband (`0x600A2000`), the PHY and the `BT_MAC`/`BT_BB`/`BLE_TIMER`/`BLE_SEC` interrupt
-  sources remain register RAM, so a real controller reaches its PHY setup and then waits: the
-  MeshCore C6L Companion image no longer asserts in `bt.c` but does not advertise.
+- **The LP core** has separate coverage limits.
 - **Peripherals on demand**: GDMA, I2C, SPI2, RMT, ADC, TWAI, PARL_IO. Each shows up as an
   unknown register with `--log-periph` the moment a firmware wants it. The registers hello_world
   still touches without a model are PMU, IO_MUX, HP_SYSTEM, APB_SARADC and a few LP blocks —

@@ -24,6 +24,8 @@ pub const CPU_SUB_END: u32 = 0x2000_2000;
 /// also `soc/interrupts.h`'s order on this chip). Only the sources we can assert are listed.
 pub mod src {
     pub const WIFI_MAC: usize = 0; pub const WIFI_PWR: usize = 2;
+    // ESP-IDF v5.5.5 components/soc/esp32c6/include/soc/interrupts.h.
+    pub const BT_MAC: usize = 4;
     pub const LP_TIMER: usize = 7; pub const ZB_MAC: usize = 12; pub const PMU: usize = 13; pub const EFUSE: usize = 14;
     pub const LP_RTC_TIMER: usize = 15; pub const LP_WDT: usize = 18;
     /// software interrupts, raised by writing `INTPRI_CPU_INTR_FROM_CPU_n`: the FreeRTOS yield
@@ -226,17 +228,40 @@ impl Device for SpiMemC6 {
 /// register, [23:16] data, [24] write, [25] busy — through which the ROM, IDF and the PHY blob
 /// reach the PLL, bias, ADC and RF trim registers. Written values read back per (block,
 /// register), like the S3 model. Two things the blobs poll for must come back set:
-/// `ANA_CONF0.BBPLL_CAL_DONE`, and the RF block's (0x63) status bits — its registers read as
-/// 0xff until written, which is what the PHY's calibration loops wait for.
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+/// `ANA_CONF0.BBPLL_CAL_DONE` and the RF block's (0x63) status bits. The separate
+/// RFPLL calibration handshake below is driven by the mask ROM.
+pub struct AnaMst {
+    ram: RegRam,
+    pub ana: esp_periph::Regi2c,
+    pub(crate) model_rfpll: bool,
+    rfpll_ready: bool,
+    rfpll_ticks: Option<u64>,
+}
+
+// C6 rev0 ROM restart_cal (0x4000587e) resets and re-enables RFPLL calibration
+// at slave 0x62 register 0, bits 5 and 6. wait_rfpll_cal_end (0x40005984)
+// polls bit 1 of register 7 at 20-us intervals. These fields are inferred;
+// model one polling interval of settling.
+const RFPLL_CONTROL: u32 = 0x0062;
+const RFPLL_STATUS: u32 = 0x0762;
+const RFPLL_RUN: u32 = 0x60 << 16;
+const RFPLL_DONE: u32 = 0x02 << 16;
+const RFPLL_CAL_CYCLES: u64 = 20 * (CPU_HZ / 1_000_000);
+
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
-    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default() } }
+    pub fn new() -> Self {
+        AnaMst { ram: RegRam::new(), ana: Default::default(), model_rfpll: false, rfpll_ready: false, rfpll_ticks: None }
+    }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
         // the RF block (0x63): register 0 is the sigma-delta modulator status the PHY's
         // `wait_i2c_sdm_stable` polls for 0x5b; the other status registers read all-ones
-        self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 })
+        let value = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
+        if self.model_rfpll && c & (1 << 24 | 0xffff) == RFPLL_STATUS {
+            return (value & !RFPLL_DONE) | if self.rfpll_ready { RFPLL_DONE } else { 0 };
+        }
+        value
     }
 }
 impl Device for AnaMst {
@@ -248,9 +273,64 @@ impl Device for AnaMst {
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
+        if off == 0x00 || off == 0x04 {
+            if self.model_rfpll && v & (1 << 24 | 0xffff) == (1 << 24 | RFPLL_CONTROL) {
+                let before = self.ana.read(0, RFPLL_CONTROL, |_| &0);
+                if v & RFPLL_RUN != RFPLL_RUN {
+                    self.rfpll_ticks = None;
+                    self.rfpll_ready = false;
+                } else if before & RFPLL_RUN != RFPLL_RUN {
+                    self.rfpll_ticks = Some(RFPLL_CAL_CYCLES);
+                }
+            }
+            self.ana.write(0, v);
+        }
         self.ram.write(off, v);
         WriteEffect::NONE
+    }
+    fn clock(&self) -> Option<ClockDomain> { self.rfpll_ticks.map(|_| ClockDomain::Cpu) }
+    fn has_deadline(&self) -> bool { self.rfpll_ticks.is_some() }
+    fn next_deadline(&self) -> Option<u64> { self.rfpll_ticks }
+    fn tick(&mut self, ticks: u64) {
+        if let Some(left) = self.rfpll_ticks {
+            self.rfpll_ticks = left.checked_sub(ticks).filter(|&n| n != 0);
+            self.rfpll_ready = self.rfpll_ticks.is_none();
+        }
+    }
+}
+
+#[cfg(test)]
+mod rfpll_tests {
+    use super::*;
+
+    #[test]
+    fn rfpll_analog_controller_completion_follows_restart_and_elapsed_time() {
+        const CTRL0: u32 = 0x600a_f800;
+        const CTRL1: u32 = CTRL0 + 4;
+        const WRITE: u32 = 1 << 24;
+        let mut p = Peripherals::new([0; 6]);
+        p.ana_mst.model_rfpll = true;
+        p.write32(CTRL1, RFPLL_STATUS);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+
+        // The ROM drops bits 6 and 5, then raises 5 before 6. The final
+        // write starts calibration, with the status read on the other host.
+        p.write32(CTRL0, WRITE | RFPLL_CONTROL | (1 << 21));
+        p.tick(RFPLL_CAL_CYCLES);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+        p.write32(CTRL0, WRITE | RFPLL_CONTROL | RFPLL_RUN);
+        p.tick(RFPLL_CAL_CYCLES - 1);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+        p.tick(1);
+        assert_ne!(p.read32(CTRL1) & RFPLL_DONE, 0);
+
+        p.write32(CTRL0, WRITE | RFPLL_CONTROL);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+        p.write32(CTRL0, WRITE | RFPLL_CONTROL | RFPLL_RUN);
+        p.tick(RFPLL_CAL_CYCLES - 1);
+        p.write32(CTRL0, WRITE | RFPLL_CONTROL);
+        p.tick(RFPLL_CAL_CYCLES);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
     }
 }
 
@@ -366,6 +446,7 @@ pub struct Peripherals {
     pub wifi_mac: WifiMac,
     /// the BLE controller's single-block AES DMA engine (`ble_aes.rs`)
     pub ble_aes: crate::ble_aes::BleAes,
+    pub(crate) ble_mac: crate::ble_mac::BleMac,
     pub intmtx: IntMatrix,
     pub intc: Intc,
     pub cache: Cache,
@@ -425,13 +506,14 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x91 "GPIO" (gpio) => [src::GPIO];
     0x96 "PCR" (pcr) => [];
     0xa0 "MODEM_BB" (modem_bb) => [];
+    0xa1 "BLE_MAC" optional (ble_mac) => [src::BT_MAC];
     0xa3 "IEEE802154" (radio) => [src::ZB_MAC];
     0xa4 "WIFI_MAC" (wifi_mac) => [src::WIFI_MAC];
     // The BLE controller's AES engine inside the modem window. MODEM_SYSCON itself starts at
     // 0x600A9800 (IDF v5.5.4 components/soc/esp32c6/include/modem/reg_base.h), so this 0x100-byte
     // slice of block 0xa9 is the only modelled device there; the rest stays register RAM.
     0xa9 "BLE_AES" (ble_aes) delta -0x400 @ 0x400..=0x4ff => [];
-    0xaf "I2C_ANA_MST" (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
+    0xaf "I2C_ANA_MST" optional (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
     // the LP address space: PMU at 0xb0000 is generic; the four LP blocks below are one device
     0xb0 "LP_CLKRST" (lpsys) delta -0x400 @ 0x400..=0x7ff => [];
     0xb0 "EFUSE" (efuse) delta -0x800 @ 0x800..=0xbff => [];
@@ -459,6 +541,7 @@ impl DeviceSet for Peripherals {
         if block == 0x0e { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0xb2 { self.rng.now = self.clock.cycles() as u32; }
         if block == 0xa3 { self.radio.log_unknown = self.misc.log_unknown; }
+        if block == 0xa1 && self.ble_mac.enabled() { self.ble_mac.set_now(self.clock.cycles()); }
     }
 }
 
@@ -473,7 +556,7 @@ impl Peripherals {
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
             rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(), ble_aes: crate::ble_aes::BleAes::new(),
-            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
+            ble_mac: Default::default(), intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
             optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
@@ -489,7 +572,7 @@ impl Peripherals {
             0x17 => "SLC", 0x18 => "SLCHOST", 0x19 => "PVT_MONITOR", 0x80 => "GDMA", 0x81 => "SPI2", 0x88 => "AES",
             0x89 => "SHA", 0x8a => "RSA", 0x8b => "ECC_MULT", 0x8c => "DS", 0x8d => "HMAC", 0x90 => "IO_MUX",
             0x91 => "GPIO", 0x92 => "MEM_MONITOR", 0x93 => "PAU", 0x95 => "HP_SYSTEM", 0x96 => "PCR", 0x98 => "TEE",
-            0x99 => "HP_APM", 0x9f => "MISC", 0xa0 => "MODEM_BB", 0xa3 => "IEEE802154", 0xa4 => "WIFI_MAC", 0xa9 => "MODEM_SYSCON", 0xaf => "I2C_ANA_MST", 0xb0 => "PMU/LP_CLKRST/EFUSE/LP_TIMER",
+            0x99 => "HP_APM", 0x9f => "MISC", 0xa0 => "MODEM_BB", 0xa1 => "BLE_MAC", 0xa3 => "IEEE802154", 0xa4 => "WIFI_MAC", 0xa9 => "MODEM_SYSCON", 0xaf => "I2C_ANA_MST", 0xb0 => "PMU/LP_CLKRST/EFUSE/LP_TIMER",
             0xb1 => "LP_AON/LP_UART/LP_I2C/LP_WDT", 0xb2 => "LP_IO/LP_I2C_ANA/LPPERI/LP_ANA_PERI",
             0xb3 => "LP_TEE/LP_APM/OTP_DEBUG", 0xc0 => "TRACE", 0xc2 => "ASSIST_DEBUG", 0xc5 => "INTPRI", 0xc8 => "CACHE",
             _ => "?",
@@ -524,6 +607,11 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }
         if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }
         let fx = mmio::write32(self, addr, v);
+        // IDF v5.5.5 modem/modem_syscon_reg.h: RST_BTMAC and RST_BTMAC_APB.
+        if addr == 0x600a_9810 && v & (3 << 15) != 0 && self.ble_mac.enabled() {
+            self.ble_mac.reset(self.clock.cycles());
+            self.refresh_optional(0xa1);
+        }
         // One test covers every effect, as the SPI test alone did before RX existed.
         if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::RX_CONF | WriteEffect::PERIPH_RESET) || addr == 0x6000_c024 {
             if fx.contains(WriteEffect::PERIPH_RESET) { self.pcr_reset(); }
