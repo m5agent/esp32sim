@@ -224,10 +224,17 @@ LEDC models low-speed timers, duty latching, hardware fades (the gamma ranges, w
 
 ## The 802.15.4 MAC (`esp32c6/src/radio.rs`)
 
-The `IEEE802154` block at `0x600A3000`, with the register layout of IDF's
-`soc/ieee802154_struct.h`, modelled as far as `esp_ieee802154` (IDF 5.5) drives it. What the
-driver does — read from `esp_ieee802154_dev.c` and confirmed with register traces of Contiki-NG's
-radio driver on this model:
+The `IEEE802154` block at `0x600A3000` follows the register layout of IDF's
+`soc/ieee802154_struct.h`.
+
+Each of the four multipan banks has a PAN ID, a short address, and two 32-bit
+extended-address words. The MAC uses the same words for guest readback and RX
+filtering. ESP-IDF reads the factory EUI-64 from eFuse MAC and MAC_EXT, then
+the radio driver programs the bank in wire byte order. Reset clears the
+radio banks and preserves the eFuse identity.
+
+The driver behavior follows `esp_ieee802154_dev.c` and the register traces
+from Contiki-NG's radio driver on this model.
 
 - **transmit**: `STOP`, `TIMER0_STOP`, `TIMER1_STOP`, read and clear `EVENT_STATUS` (the previous
   operation is torn down), the PIB if it changed (`CHANNEL` = `3 + 5·(ch−11)`, `TXPOWER`,
