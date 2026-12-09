@@ -63,6 +63,18 @@ use std::collections::HashSet;
 
 mod security;
 
+// ESP-IDF v5.5.4, soc/esp32c6/register/soc/ieee802154_{reg,struct}.h:
+// four interface banks, each with a 16-bit short address and PAN ID, then two EUI-64 words.
+const MULTIPAN_FIRST: u32 = 0x08;
+const MULTIPAN_LAST: u32 = 0x44;
+
+#[derive(Clone, Copy, Default)]
+struct MultipanAddress {
+    short: u16,
+    pan: u16,
+    ext: [u32; 2],
+}
+
 pub const CMD_TX_START: u32 = 0x41;
 pub const CMD_RX_START: u32 = 0x42;
 pub const CMD_CCA_TX_START: u32 = 0x43;
@@ -258,6 +270,7 @@ enum OutgoingAck {
 
 pub struct Ieee802154 {
     ram: RegRam,
+    multipan: [MultipanAddress; 4],
     pub state: RadioState,
     pub events: u32, pub event_en: u32,
     pub freq: u32, pub txpower: u32, pub duration: u32,
@@ -318,7 +331,8 @@ impl Ieee802154 {
         let mut level_dbm = [-93i8; 16];
         for (i, l) in [(0, -68), (1, -52), (2, -49), (3, -66), (5, -63), (6, -47), (7, -45), (8, -60), (10, -74), (11, -56), (12, -58), (13, -71), (15, -90)] { level_dbm[i] = l; }
         let mut r = Ieee802154 {
-            ram: RegRam::new(), state: RadioState::Idle, events: 0, event_en: 0, freq: 3, txpower: 0, duration: 0,
+            ram: RegRam::new(), multipan: [MultipanAddress::default(); 4],
+            state: RadioState::Idle, events: 0, event_en: 0, freq: 3, txpower: 0, duration: 0,
             dma_tx_addr: 0, dma_rx_addr: 0, rx_length: 0, rx_abort_reason: 0, tx_abort_reason: 0,
             tx_request: None, tx_frame: Vec::new(), tx_sfd: Countdown::default(), tx_done: Countdown::default(), tx_started: false, tx_count: 0,
             ack_timeout: Countdown::default(), ack_rx_count: 0,
@@ -341,17 +355,10 @@ impl Ieee802154 {
     pub fn listening(&self) -> bool { matches!(self.state, RadioState::Rx | RadioState::RxFrame | RadioState::RxAck) }
     pub fn transmitting(&self) -> bool { matches!(self.state, RadioState::Tx | RadioState::TxAck) }
 
-    /// The multipan entries `CONF.multipan_mask` enables: (PAN id, short address, extended
-    /// address in on-air order — least significant byte first, which is how the driver's
-    /// `set_extended_address` takes it and how Contiki's port writes it).
-    fn addresses(&self) -> Vec<(u16, u16, [u8; 8])> {
+    /// Only the banks enabled in CONF can receive addressed traffic.
+    fn addresses(&self) -> impl Iterator<Item = &MultipanAddress> {
         let mask = (self.ram.read(0x04) >> 28) & 0xf;
-        (0..4).filter(|i| mask & (1 << i) != 0).map(|i| {
-            let base = 0x08 + 0x10 * i;
-            let (short, pan, e0, e1) = (self.ram.read(base) as u16, self.ram.read(base + 4) as u16, self.ram.read(base + 8), self.ram.read(base + 12));
-            let mut ext = [0u8; 8]; ext[..4].copy_from_slice(&e0.to_le_bytes()); ext[4..].copy_from_slice(&e1.to_le_bytes());
-            (pan, short, ext)
-        }).collect()
+        self.multipan.iter().enumerate().filter_map(move |(i, address)| (mask & (1 << i) != 0).then_some(address))
     }
 
     /// Third-level filtering, as the standard has it and as hardware must for the driver's
@@ -361,17 +368,20 @@ impl Ieee802154 {
     pub fn accepts(&self, h: &MacHeader) -> bool {
         if self.promiscuous() { return true; }
         if h.frame_type == 2 { return false; }                       // an ACK we are not waiting for
-        let mine = self.addresses();
+        let mut mine = self.addresses();
         // The PAN and destination address must match the same enabled multipan entry.
         let pan_ok = |pan: u16, own_pan: u16| pan == 0xffff || own_pan == pan || own_pan == 0xffff;
         match (h.dst_pan, h.dst_short, h.dst_ext) {
-            (Some(pan), Some(0xffff), _) => pan == 0xffff || mine.iter().any(|m| pan_ok(pan, m.0)),
-            (pan, Some(short), _) => mine.iter().any(|m| pan.is_none_or(|id| pan_ok(id, m.0))
-                && (short == 0xffff || m.1 == short)),
-            (pan, _, Some(ext)) => mine.iter().any(|m| pan.is_none_or(|id| pan_ok(id, m.0)) && m.2 == ext),
+            (Some(pan), Some(0xffff), _) => pan == 0xffff || mine.any(|m| pan_ok(pan, m.pan)),
+            (pan, Some(short), _) => mine.any(|m| pan.is_none_or(|id| pan_ok(id, m.pan))
+                && (short == 0xffff || m.short == short)),
+            // The HAL packs each word in little-endian wire order. The guest may derive the
+            // value from eFuse, but the filter only sees what was written to this bank.
+            (pan, _, Some(ext)) => mine.any(|m| pan.is_none_or(|id| pan_ok(id, m.pan))
+                && m.ext[0].to_le_bytes() == ext[..4] && m.ext[1].to_le_bytes() == ext[4..]),
             _ => match h.src_pan {
-                Some(pan) if h.frame_type == 0 => pan == 0xffff || mine.iter().any(|m| pan_ok(pan, m.0)),
-                Some(pan) => self.conf(CONF_COORDINATOR) && (pan == 0xffff || mine.iter().any(|m| pan_ok(pan, m.0))),
+                Some(pan) if h.frame_type == 0 => pan == 0xffff || mine.any(|m| pan_ok(pan, m.pan)),
+                Some(pan) => self.conf(CONF_COORDINATOR) && (pan == 0xffff || mine.any(|m| pan_ok(pan, m.pan))),
                 None => false,
             },
         }
@@ -665,6 +675,11 @@ impl Device for Ieee802154 {
     fn read(&mut self, off: u32) -> u32 {
         match off {
             0x00 => 0,
+            MULTIPAN_FIRST..=MULTIPAN_LAST => {
+                let word = ((off - MULTIPAN_FIRST) >> 2) as usize;
+                let address = &self.multipan[word / 4];
+                match word % 4 { 0 => address.short as u32, 1 => address.pan as u32, i => address.ext[i - 2] }
+            }
             0x48 => self.freq, 0x4c => self.txpower, 0x50 => self.duration,
             0x54 => (self.ram.read(off) & !0x00ff_0000) | ((self.ed_rss as u8 as u32) << 16),   // ED_SCAN_CFG.ED_RSS; CCA_BUSY stays clear
             0x60 => self.event_en, 0x64 => self.events,
@@ -674,9 +689,9 @@ impl Device for Ieee802154 {
             0xb0 => self.timer[1].threshold, 0xb4 => self.timer[1].value(),
             0xd0 => self.dma_tx_addr, 0xe0 => self.dma_rx_addr,
             0x184 => MAC_DATE,
-            // configuration the driver writes and reads back: CONF, the multipan addresses, IFS,
+            // configuration the driver writes and reads back: CONF, IFS,
             // ACK timeout, abort enables, pending, PTI, DMA config, the delay table, security
-            0x04 | 0x08..=0x44 | 0x58 | 0x5c | 0x68 | 0x6c | 0x70 | 0x78 | 0x7c | 0x90 | 0xb8 | 0xbc | 0xc0..=0xcc | 0xd4 | 0xd8 | 0xe4 | 0xe8 | 0xf0 | 0xf4 | 0x100..=0x120 | 0x128..=0x140 => self.ram.read(off),
+            0x04 | 0x58 | 0x5c | 0x68 | 0x6c | 0x70 | 0x78 | 0x7c | 0x90 | 0xb8 | 0xbc | 0xc0..=0xcc | 0xd4 | 0xd8 | 0xe4 | 0xe8 | 0xf0 | 0xf4 | 0x100..=0x120 | 0x128..=0x140 => self.ram.read(off),
             0x144..=0x180 => 0,                                                                  // debug counters
             _ => { self.note_unknown(off, false, 0); self.ram.read(off) }
         }
@@ -685,6 +700,18 @@ impl Device for Ieee802154 {
         self.live = true;
         match off {
             0x00 => self.command(v & 0xff),
+            MULTIPAN_FIRST..=MULTIPAN_LAST => {
+                let word = ((off - MULTIPAN_FIRST) >> 2) as usize;
+                let address = &mut self.multipan[word / 4];
+                match word % 4 {
+                    0 => address.short = v as u16,
+                    1 => address.pan = v as u16,
+                    i => {
+                        address.ext[i - 2] = v;
+                        if self.dbg { eprintln!("[802.15.4] W EXTEND_ADDR{index}[{bank}] = {v:08x}", index = i - 2, bank = word / 4); }
+                    }
+                }
+            }
             0x48 => self.freq = v & 0x7f, 0x4c => self.txpower = v & 0x1f, 0x50 => self.duration = v & 0xff_ffff,
             0x54 => self.ram.write(off, v & 0x0000_ffff),                                         // ED_RSS / CCA_BUSY are read-only
             0x60 => self.event_en = v & 0x1fff, 0x64 => self.events &= !v,                          // EVENT_STATUS: write 1 to clear
@@ -695,7 +722,7 @@ impl Device for Ieee802154 {
                     self.tx_request = Some(self.dma_tx_addr);
                 }
             }
-            0x04 | 0x08..=0x44 | 0x58 | 0x5c | 0x68 | 0x6c | 0x70 | 0x78 | 0x90 | 0xb8 | 0xbc | 0xc0..=0xcc | 0xd4 | 0xd8 | 0xe4 | 0xe8 | 0xf0 | 0xf4 | 0x100..=0x120 | 0x128..=0x140 | 0x180 => self.ram.write(off, v),
+            0x04 | 0x58 | 0x5c | 0x68 | 0x6c | 0x70 | 0x78 | 0x90 | 0xb8 | 0xbc | 0xc0..=0xcc | 0xd4 | 0xd8 | 0xe4 | 0xe8 | 0xf0 | 0xf4 | 0x100..=0x120 | 0x128..=0x140 | 0x180 => self.ram.write(off, v),
             _ => { self.note_unknown(off, true, v); self.ram.write(off, v) }
         }
         WriteEffect::NONE

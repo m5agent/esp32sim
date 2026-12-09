@@ -31,7 +31,7 @@ def run(args):
     (args.output / "inputs.json").write_text(json.dumps({
         "commit": args.commit, "binary_sha256": sha(args.binary), "rom_sha256": sha(args.rom),
         "firmware_sha256": [sha(image) for image in args.images],
-        "seconds": args.seconds, "isolated": args.isolated, "board": args.board,
+        "seconds": args.seconds, "isolated": args.isolated, "board": args.board, "debug": args.debug,
         "resets": args.reset, "observe_leds": args.observe_leds,
         "traces": [{"node": int(node), "elf_sha256": sha(Path(elf)), "prefix": prefix}
                    for node, elf, prefix in args.trace],
@@ -47,6 +47,8 @@ def run(args):
             command = [str(args.binary), "--chip", "c6", "--board", args.board,
                        "--rom", str(args.rom), "--flash-image", str(image), "--boot", "rom",
                        "--console", args.console, "--no-dump", "--cooja"]
+            if args.debug:
+                command += ["--debug", args.debug]
             if index in scripts:
                 command += ["--script", scripts[index]]
             elf = None
@@ -118,6 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float, default=45)
     parser.add_argument("--isolated", action="store_true", help="negative control without forwarding")
     parser.add_argument("--observe-leds", action="store_true")
+    parser.add_argument("--debug", help="forward the CLI debug areas to both motes")
     parser.add_argument("--trace", action="append", nargs=3, metavar=("NODE", "ELF", "PREFIX"), default=[])
     parser.add_argument("--reset", action="append", nargs=2, metavar=("SECONDS", "NODE"), default=[])
     parser.add_argument("--script", action="append", nargs=2, metavar=("NODE", "FILE"), default=[])

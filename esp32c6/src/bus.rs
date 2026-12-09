@@ -1189,6 +1189,50 @@ mod parlio_dma_tests {
 }
 
 #[cfg(test)]
+mod radio_address_tests {
+    use super::*;
+
+    #[test]
+    fn ieee802154_extended_address_mmio_controls_rx_dma() {
+        use crate::radio::{CMD_RX_START, EVENT_RX_DONE};
+        const RADIO: u32 = 0x600a_3000;
+        const RX_BUFFER: u32 = SRAM_LOW + 0x100;
+        let mut bus = SocBus::new(1024, [0; 6]);
+
+        // ESP-IDF v5.5.4 ieee802154_reg.h: 4 banks at 0x08, 0x18, 0x28 and 0x38.
+        for bank in 0..4 {
+            let base = RADIO + 0x08 + bank * 0x10;
+            let low = 0x8675_4321 + bank;
+            let high = 0x1a2b_3c4d + bank;
+            assert_eq!(bus.read32(base + 8).unwrap(), 0);
+            assert_eq!(bus.read32(base + 12).unwrap(), 0);
+            bus.write32(base, 0xffff_0001).unwrap();
+            bus.write32(base + 4, 0xffff_abcd).unwrap();
+            bus.write32(base + 8, low).unwrap();
+            bus.write32(base + 12, high).unwrap();
+            assert_eq!(bus.read32(base).unwrap(), 1);
+            assert_eq!(bus.read32(base + 4).unwrap(), 0xabcd);
+            assert_eq!(bus.read32(base + 8).unwrap(), low);
+            assert_eq!(bus.read32(base + 12).unwrap(), high);
+        }
+
+        let mut frame = [0x01, 0x0c, 0x17, 0xcd, 0xab, 0x24, 0x43, 0x75, 0x86, 0x50, 0x3c, 0x2b, 0x1a, 0x77];
+        bus.write32(RADIO + 0xe0, RX_BUFFER).unwrap();
+        bus.write32(RADIO + 4, 1 << 28).unwrap();
+        bus.write32(RADIO, CMD_RX_START).unwrap();
+        assert!(!bus.radio_receive(&frame, -60, 200, None), "bank 3 is disabled");
+        bus.write32(RADIO + 4, 1 << 31).unwrap();
+        bus.write32(RADIO + 0x44, 0x1a2b_3c51).unwrap();
+        assert_eq!(bus.read32(RADIO + 0x40).unwrap(), 0x8675_4324);
+        assert!(!bus.radio_receive(&frame, -60, 200, None), "the old high word no longer matches");
+        frame[9] = 0x51;
+        assert!(bus.radio_receive(&frame, -60, 200, None));
+        assert_ne!(bus.read32(RADIO + 0x64).unwrap() & EVENT_RX_DONE, 0);
+        assert_eq!(bus.sram_bytes(RX_BUFFER + 1, frame.len()), Some(frame.as_slice()));
+    }
+}
+
+#[cfg(test)]
 mod pcnt_tests {
     use super::*;
     use emu_core::Bus;
