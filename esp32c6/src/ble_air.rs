@@ -389,8 +389,9 @@ impl Central {
             2 if pdu.get(3..6) == Some(&[0, 4, 0]) && pdu[2] as usize + 6 == pdu.len() => {
                 let mut read = self.read.take()?;
                 // The guest retransmits a page until its buffer is released;
-                // an earlier stage's page must not reset the discovery.
-                if pdu.get(6).copied() != Some(read.expected()) {
+                // an earlier stage's page must not reset the discovery. An ATT
+                // error (0x01) still reaches the read so it is reported.
+                if pdu.get(6).copied() != Some(read.expected()) && pdu.get(6).copied() != Some(1) {
                     self.read = Some(read);
                     return None;
                 }
