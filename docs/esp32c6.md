@@ -495,11 +495,15 @@ Find-By-Type-Value, Read-By-Type and Read requests, and returns
 central hops CSA #1 channels with the guest and ignores a retransmitted
 earlier discovery page instead of resetting the read.
 
-Link-layer encryption is modeled but **not verified** end to end: the C6 host in
-that example rejects the virtual central's LL_ENC_REQ with LL_REJECT_EXT_IND
-reason 0x06 (PIN or Key Missing) even with a pre-provisioned bond, so no
-LL_START_ENC exchange or encrypted ATT read has been observed. The CCM unit
-vector is checked against an independent OpenSSL AES-CCM implementation.
+Link-layer encryption is modeled but **not verified** end to end. The C6 host in
+that example answers LL_ENC_REQ with LL_ENC_RSP and then rejects the link with
+LL_REJECT_IND (opcode 0x0d) error 0x06 (PIN or Key Missing) even with a
+pre-provisioned bond, so no LL_START_ENC exchange or encrypted ATT read has been
+observed. The central's `Security` state machine also implements the peripheral
+side: it waits for an incoming LL_START_ENC_REQ (0x05) and answers it, instead
+of sending one after the peer's LL_ENC_RSP, so encryption cannot complete until
+that role split is fixed. The CCM unit vector is checked against an independent
+OpenSSL AES-CCM implementation.
 
 The separate AES-128 ECB DMA engine at `0x600A9400` supports
 one 16-byte block and reports completion at `+0xC4`.
