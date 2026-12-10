@@ -175,19 +175,18 @@ fn sha256_block(h: &mut [u32; 16], w0: &[u32]) {
 /// SHA-256 of a complete byte slice, using the same compression as the SHA peripheral.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut sha = Sha::new();
-    let mut blocks = bytes.chunks_exact(64);
+    let (blocks, tail) = bytes.as_chunks::<64>();
     let mut first = true;
-    for block in &mut blocks {
+    for block in blocks {
         sha.hash_block(block, first);
         first = false;
     }
-    let tail = blocks.remainder();
     let mut last = [0; 128];
     last[..tail.len()].copy_from_slice(tail);
     last[tail.len()] = 0x80;
     let end = if tail.len() < 56 { 64 } else { 128 };
     last[end - 8..end].copy_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
-    for block in last[..end].chunks_exact(64) {
+    for block in last[..end].as_chunks::<64>().0 {
         sha.hash_block(block, first);
         first = false;
     }

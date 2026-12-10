@@ -985,8 +985,9 @@ fn revoke_resets_the_guest_tcp_and_aborts_host_transport() {
     let mock = Mock::default();
     let mut nat = mock.nat();
     let (id, _) = open_flow(&mock, &mut nat);
+    nat.tcp_in(&[2; 6], &GUEST, &REMOTE, &segment_ports(1025, 1883, 99, 0, SYN, &[]), 3);
     let frames = nat.revoke();
-    assert_eq!(frames.iter().map(|f| flags(f)).collect::<Vec<_>>(), [RST | ACK]);
-    assert_eq!(mock.s().closes, [(id, true)]);
+    assert_eq!(frames.iter().map(|f| flags(f)).collect::<Vec<_>>(), [RST | ACK, RST | ACK]);
+    assert_eq!(mock.s().closes, [(id, true), (id + 1, true)]);
     assert_eq!(nat.tcp_flow_counts().active, 0);
 }

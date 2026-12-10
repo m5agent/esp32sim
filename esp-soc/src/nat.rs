@@ -357,7 +357,7 @@ impl Nat {
 
     /// Reset the guest half as well as aborting each host transport.
     pub(crate) fn revoke(&mut self) -> Vec<Vec<u8>> {
-        let frames = self.tcp.iter().filter(|c| matches!(c.state, FlowState::Connected(_)))
+        let frames = self.tcp.iter().filter(|c| matches!(c.state, FlowState::Connecting(_) | FlowState::Connected(_)))
             .map(|c| c.segment(RST | ACK, &[], c.our_seq)).collect();
         self.abort_all();
         frames
