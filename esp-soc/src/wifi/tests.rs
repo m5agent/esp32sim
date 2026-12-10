@@ -1492,3 +1492,30 @@ fn a_renewal_without_an_answer_is_sent_again_after_half_the_time_left_at_least_6
     assert_eq!(at.iter().find(|a| a.1 == 1).map(|a| a.0), Some(7201));
     assert_eq!(sta.lease, None);
 }
+
+
+#[test]
+fn monitor_probe_is_one_frame_from_an_offline_virtual_station() {
+    let mut link = StationLink::default();
+    assert!(!link.on_air());
+    assert!(link.queue_monitor_probe(1_000));
+    assert_eq!(link.network_mode(), "monitor");
+    assert!(!link.queue_monitor_probe(1_000));
+    assert!(link.net().is_none());
+    assert!(link.nothing_due(999));
+    let frame = link.next_rx(1_000, false).unwrap();
+    assert_eq!(&frame[0..4], &[0x40, 0, 0, 0]);
+    assert_eq!(&frame[4..10], &[0xff; 6]);
+    assert_eq!(&frame[16..22], &[0xff; 6]);
+    assert_eq!(&frame[24..], b"\x00\x0dm5-fixture-07\x01\x01\x82");
+    assert_eq!(link.rx_meta(&frame), (1, -40));
+    assert_eq!(link.rx_match(&frame), 1 << 28);
+    assert_eq!(link.next_rx(100_000, false), None);
+    let mut rebooted = link.surviving_reboot();
+    assert_eq!(rebooted.next_rx(100_000, false), None);
+    assert!(!rebooted.queue_monitor_probe(100_000));
+
+    let mut networked = StationLink::default();
+    networked.attach_new(ApConfig::parse("").unwrap(), None, &crate::DebugFlags::default());
+    assert!(!networked.queue_monitor_probe(1_000));
+}

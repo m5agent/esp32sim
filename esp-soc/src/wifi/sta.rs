@@ -71,6 +71,7 @@ pub struct VirtualSta {
     pub state: StaLink,
     /// whether the station is the host on the guest's network (DHCP, ARP); off in relay mode
     pub host: bool,
+    probe_only: bool,
     bssid: [u8; 6],
     channel: u8,
     seq: u16,
@@ -139,13 +140,29 @@ impl VirtualSta {
         let mut snonce = [0u8; 32];
         for (i, b) in snonce.iter_mut().enumerate() { *b = seed[i % 20] ^ (i as u8) ^ 0xa5; }
         let xid = u32::from_be_bytes([seed[0], seed[1], seed[2], seed[3]]);
-        VirtualSta { cfg, log, state: StaLink::Listening, host: true, bssid: [0; 6], channel: 1, seq: 0, queue: Vec::new(), pmk,
+        VirtualSta { cfg, log, state: StaLink::Listening, host: true, probe_only: false, bssid: [0; 6], channel: 1, seq: 0, queue: Vec::new(), pmk,
                      snonce, anonce: [0; 32], ptk: Vec::new(), keys: false, pn: 0, deadline_us: None, rejoin_after_us: 0,
                      dhcp: Dhcp::Idle, xid, offered: [0; 4], server: [0; 4], server_mac: [0; 6], lease: None, request_us: None, t1_us: u64::MAX,
                      t2_us: u64::MAX, lease_end_us: u64::MAX, last_tx_us: 0, keepalive_us: KEEPALIVE_US, protected_keepalive: false,
                      keepalives: 0, renewals: 0, stats: (0, 0, 0), attempts: 0,
                      problem: None, last_beacon_us: 0, last_tsf: 0, sent: Vec::new(), rsn: Vec::new(), refusals: (0, 0), group_tkip: false }
     }
+
+    /// A station which sends one broadcast directed Probe Request and never joins.
+    pub(super) fn monitor_probe(now_us: u64) -> Self {
+        let cfg = StaConfig { ssid: "m5-fixture-07".into(), psk: None, mac: [0x02, 0x53, 0x54, 0x41, 0, 1] };
+        let mut sta = Self::new(cfg, false);
+        sta.host = false;
+        sta.probe_only = true;
+        let mut frame = sta.hdr(0x0040, [0xff; 6], [0xff; 6]);
+        frame.extend_from_slice(&[0, sta.cfg.ssid.len() as u8]);
+        frame.extend_from_slice(sta.cfg.ssid.as_bytes());
+        frame.extend_from_slice(&[1, 1, 0x82]);
+        sta.send(now_us, frame);
+        sta
+    }
+
+    pub(super) fn probe_only(&self) -> bool { self.probe_only }
 
     /// The channel of the guest's access point, from its DS Parameter Set; 1 before a beacon.
     pub fn channel(&self) -> u8 { self.channel }
@@ -247,7 +264,7 @@ impl VirtualSta {
     /// station, for the station's host or the relay.
     pub fn on_ap_tx(&mut self, f: &[u8], now_us: u64) -> Option<Vec<u8>> {
         // a frame the guest sends ends in the 4 bytes of the FCS slot
-        if f.len() < 28 { return None; }
+        if self.probe_only || f.len() < 28 { return None; }
         let f = &f[..f.len() - 4];
         let fc = u16::from_le_bytes([f[0], f[1]]);
         let (ty, st) = ((fc >> 2) & 3, (fc >> 4) & 0xf);

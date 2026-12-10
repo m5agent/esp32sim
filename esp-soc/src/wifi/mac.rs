@@ -67,6 +67,13 @@ impl WifiMac {
         }
     }
     pub fn irq(&self) -> bool { self.events != 0 || self.pwr_events != 0 }
+    /// Whether promiscuous reception is on: `hal_sniffer_enable` sets bit 15 of WDEV+0xe4 and
+    /// `hal_sniffer_disable` clears it (libpp `hal_sniffer.o`, IDF 87912cd291; no other libpp object
+    /// touches the register). While it is on, every received frame's `rx_ctrl` word 0 carries bit 31,
+    /// the sniffer interface's match — measured on the classic ESP32, S3, C3 and C6 with promiscuous
+    /// reception (`docs/evidence/wifi-softap-rx-match`), and clear without it (`0x111b20ad`).
+    /// libpp's `wDev_ProcessRxSucData` calls `wDev_SnifferRxData` only with bit 31 set.
+    pub fn sniffer(&self) -> bool { self.ram.read(0xe4) & (1 << 15) != 0 }
     /// SYSCON `WIFI_RST_EN` (+0x018) `MAC_RST`, bit 2 (`SYSTEM_WIFIMAC_RST`; IDF v5.5.4
     /// soc/esp32c3/register/soc/syscon_reg.h; esp-radio `reset_wifi_mac`, called by the blob's
     /// `wifi_reset_mac` on every driver init). The hardware forgets its place in the receive ring and
@@ -193,6 +200,20 @@ impl Device for WifiMac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hal_sniffer_enable`/`disable` set/clear WDEV+0xe4 bit 15 (libpp `hal_sniffer.o`); the bus reads
+    /// it to put the sniffer interface's match (word 0 bit 31) on every frame while promiscuous is on.
+    #[test]
+    fn sniffer_enable_sets_the_registers_bit_15() {
+        let mut mac = WifiMac::new(240_000_000);
+        assert!(!mac.sniffer());
+        let v = mac.read(0x33, 0xe4) | (1 << 15);
+        mac.write(0x33, 0xe4, v);
+        assert!(mac.sniffer());
+        let v = mac.read(0x33, 0xe4) & !(1 << 15);
+        mac.write(0x33, 0xe4, v);
+        assert!(!mac.sniffer());
+    }
 
     /// Eleven PLCP slots; the state registers that would be slots 11 and 12 stay state registers.
     #[test]
