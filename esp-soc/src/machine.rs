@@ -61,6 +61,7 @@ pub struct HostIo {
     pub uart_tcp: Vec<crate::uart_tcp::UartTcp>,
     /// The service-owned destination for a coherent Flash snapshot.
     pub service_flash_out: Option<std::path::PathBuf>,
+    cloud_egress_sent: Option<bool>,
     #[cfg(unix)]
     pub fixture_link: Option<crate::fixture_link::FixtureLink>,
 }
@@ -379,6 +380,13 @@ impl<S: Soc> Machine<S> {
     // ------------------------------------------------------------------ console
     pub fn drain_console(&mut self) {
         use std::io::Write;
+        if let Some(w) = self.web.as_ref().filter(|w| w.is_service()) {
+            let cloud_egress = self.bus.cloud_egress();
+            if let Some(active) = cloud_egress.filter(|_| cloud_egress != self.host.cloud_egress_sent) {
+                self.host.cloud_egress_sent = cloud_egress;
+                w.send_text(&format!(r#"{{"t":"cloud-egress","active":{active}}}"#));
+            }
+        }
         let streams = self.bus.console_take();
         let mut o = std::io::stdout();
         let (mask, prefix, capture) = (self.console.mask, self.console.prefix, self.console.capture);
@@ -463,6 +471,7 @@ impl<S: Soc> Machine<S> {
     #[cold]
     #[inline(never)]
     fn deliver_app_cpu_reset(&mut self) {
+        self.bus.revalidate_flash_egress();
         S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
         self.model_ready_at[1] = self.bus.cycles();
         self.bus.refresh_irq();

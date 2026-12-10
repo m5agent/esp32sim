@@ -979,3 +979,14 @@ fn udp_datagrams_over_the_mtu_are_dropped_both_ways() {
     assert_eq!(server.recv_from(&mut buf).unwrap().0, MAX_UDP_PAYLOAD);
     assert_eq!(nat.udp_oversize, 4);
 }
+
+#[test]
+fn revoke_resets_the_guest_tcp_and_aborts_host_transport() {
+    let mock = Mock::default();
+    let mut nat = mock.nat();
+    let (id, _) = open_flow(&mock, &mut nat);
+    let frames = nat.revoke();
+    assert_eq!(frames.iter().map(|f| flags(f)).collect::<Vec<_>>(), [RST | ACK]);
+    assert_eq!(mock.s().closes, [(id, true)]);
+    assert_eq!(nat.tcp_flow_counts().active, 0);
+}

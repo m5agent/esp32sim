@@ -157,6 +157,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
+    fn revalidate_flash_egress(&mut self) { self.periph.wifi.link.revalidate_flash_egress(&self.flash); }
     fn flash_contents(&self) -> &[u8] { &self.flash }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
         let target = self.flash.get_mut(offset..).and_then(|tail| tail.get_mut(..data.len()))
@@ -217,6 +218,7 @@ impl esp_soc::SocBus for SocBus {
     /// See ESP32-S3 TRM §7.1: CPU, digital core and RTC reset are distinct. Internal SRAM
     /// (including RTC SRAM) survives all three. Only a chip power cycle clears the backing memory.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.revalidate_flash_egress();
         self.flush_ticks();
         let cause = self.periph.rtc.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
@@ -326,6 +328,7 @@ impl esp_soc::SocBus for SocBus {
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
     fn set_flash_size(&mut self, bytes: usize) {
+        self.periph.wifi.link.flash_written(0, self.flash.len());
         self.flash = vec![0xff; bytes];
         let cap = esp_periph::flash_jedec(self.periph.spi1.octal_flash, bytes)[2]; self.periph.spi1.jedec[2] = cap; self.periph.spi0.jedec[2] = cap;   // octal capacity codes
         self.rebuild_page_table();

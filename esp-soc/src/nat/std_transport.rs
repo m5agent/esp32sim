@@ -32,6 +32,29 @@ impl Drop for ConnectPermit<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
+// Abortive close discards queued output and resets the host TCP connection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn abortive_close(sock: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    use std::ffi::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+    }
+    #[cfg(target_os = "linux")]
+    const OPTIONS: (c_int, c_int) = (1, 13); // SOL_SOCKET, SO_LINGER
+    #[cfg(target_os = "macos")]
+    const OPTIONS: (c_int, c_int) = (0xffff, 0x0080); // SOL_SOCKET, SO_LINGER
+    let linger: [c_int; 2] = [1, 0];
+    // SAFETY: Linux and Darwin define struct linger as two ints, copied by setsockopt.
+    unsafe {
+        setsockopt(sock.as_raw_fd(), OPTIONS.0, OPTIONS.1, linger.as_ptr().cast(), std::mem::size_of_val(&linger) as u32);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn abortive_close(_sock: &TcpStream) {}
+
 fn connect(addr: SocketAddr) -> Option<Receiver<io::Result<TcpStream>>> {
     let permit = ConnectPermit::acquire(&CONNECTING)?;
     let (tx, rx) = channel();
@@ -39,7 +62,9 @@ fn connect(addr: SocketAddr) -> Option<Receiver<io::Result<TcpStream>>> {
         let _permit = permit;
         let result = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(4))
             .and_then(|sock| { sock.set_nonblocking(true)?; sock.set_nodelay(true)?; Ok(sock) });
-        let _ = tx.send(result);
+        if let Err(unsent) = tx.send(result) {
+            if let Ok(sock) = unsent.0 { abortive_close(&sock); }
+        }
     }).ok()?;
     Some(rx)
 }
@@ -188,8 +213,16 @@ impl NatTransport for StdTransport {
         if let Ok(sock) = self.stream(id) { let _ = sock.shutdown(std::net::Shutdown::Write); }
     }
 
-    /// Dropping the socket closes it; std has no portable abortive close, so `abort` closes too.
-    fn tcp_close(&mut self, id: FlowId, _abort: bool) { self.tcp.remove(&id); }
+    fn tcp_close(&mut self, id: FlowId, abort: bool) {
+        let flow = self.tcp.remove(&id);
+        if !abort { return; }
+        let socket = match flow {
+            Some(StdTcp::Connected(sock)) => Some(sock),
+            Some(StdTcp::Connecting(rx)) => rx.try_recv().ok().and_then(Result::ok),
+            _ => None,
+        };
+        if let Some(sock) = socket { abortive_close(&sock); }
+    }
 
     /// A connected socket, which accepts replies only from its peer.
     fn udp_open(&mut self, dst: SocketAddrV4) -> io::Result<FlowId> {

@@ -349,7 +349,9 @@ impl SocBus {
         self.periph.spi1.execute(&mut self.flash, &mut no_psram);
         // Only a program or erase moves the flash version, and only where the MMU shows it.
         if self.periph.spi1.dirty.iter().any(|&(m, off, len)| m == esp_periph::DirtyMem::Flash && self.flash_mapped(off, len)) { self.bump_flash_code(); }
-        self.periph.spi1.dirty.clear();
+        for (mem, off, len) in self.periph.spi1.dirty.drain(..) {
+            if mem == esp_periph::DirtyMem::Flash { self.periph.wifi.link.flash_written(off, len); }
+        }
         self.periph.refresh_work();
     }
 
@@ -358,6 +360,7 @@ impl SocBus {
         let target = self.flash.get_mut(offset..).and_then(|tail| tail.get_mut(..data.len()))
             .ok_or("flash image too large")?;
         target.copy_from_slice(data);
+        self.periph.wifi.link.flash_written(offset, data.len());
         self.bump_flash_code();
         Ok(())
     }

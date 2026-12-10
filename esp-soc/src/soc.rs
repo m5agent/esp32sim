@@ -165,6 +165,8 @@ pub trait SocBus: Bus {
     fn receive_ethernet_frame(&mut self, _frame: &[u8]) -> Result<(), String> { Err("this chip has no Ethernet transport".into()) }
     fn wifi_link(&self) -> Option<&crate::wifi::StationLink> { None }
     fn wifi_link_mut(&mut self) -> Option<&mut crate::wifi::StationLink> { None }
+    fn cloud_egress(&self) -> Option<bool> { self.wifi_link().and_then(|link| link.cloud_egress()) }
+    fn revalidate_flash_egress(&mut self) {}
     fn cycles(&self) -> u64;
     /// Convert a positive bus-reference interval to CPU clocks, rounding up to
     /// the first CPU boundary at/after it. Fixed-clock chips compile to identity.

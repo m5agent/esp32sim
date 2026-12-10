@@ -218,6 +218,7 @@ pub struct SocBus {
     pub reset_request: Option<(usize, u32)>,
     /// where each core was when the reset took effect (`SocBus::note_core_pcs`)
     pub core_pcs: [u32; 2],
+    pub flash_egress: Option<esp_soc::net::flash_watch::FlashWatch>,
 }
 
 impl SocBus {
@@ -229,7 +230,7 @@ impl SocBus {
             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_deadlines: false, board_power: None, cold_reboot: false,
-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
+            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], flash_egress: None,
         }
     }
 
@@ -700,7 +701,10 @@ impl SocBus {
     fn run_spi(&mut self) {
         self.periph.spi_exec = false;
         self.periph.spi1.execute(&mut self.flash, &mut []);
-        for &(_, off, n) in &self.periph.spi1.dirty { bump_flash(&mut self.code_ver, &self.mmu_flash, off, n); }
+        for &(_, off, n) in &self.periph.spi1.dirty {
+            if let Some(watch) = &self.flash_egress { watch.written(off, n); }
+            bump_flash(&mut self.code_ver, &self.mmu_flash, off, n);
+        }
         self.periph.spi1.dirty.clear();
     }
 
@@ -729,6 +733,7 @@ impl SocBus {
         self.invalidate_code();
         let target = self.flash.get_mut(offset..).and_then(|tail| tail.get_mut(..data.len())).ok_or("flash image too large")?;
         target.copy_from_slice(data);
+        if let Some(watch) = &self.flash_egress { watch.written(offset, data.len()); }
         Ok(())
     }
 
@@ -739,7 +744,13 @@ impl SocBus {
         for (i, b) in data.iter().enumerate() {
             let a = addr.wrapping_add(i as u32);
             match self.resolve(a) {
-                Some((buf, off, _)) if off < buf.len() => buf[off] = *b,
+                Some((buf, off, code)) if off < buf.len() => {
+                    buf[off] = *b;
+                    // A loader can address a read-only region through an uncached alias.
+                    if code.is_none() && (FLASH_LOW..FLASH_HIGH).contains(&a.wrapping_sub(UNCACHED_OFFSET)) {
+                        if let Some(watch) = &self.flash_egress { watch.written(off, 1); }
+                    }
+                }
                 _ => return Err(format!("load: address {:#010x} not mapped", a)),
             }
         }

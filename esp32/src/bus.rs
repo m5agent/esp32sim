@@ -182,6 +182,7 @@ impl SocBus {
     }
     fn flash_written(&mut self, off: usize, len: usize) {
         if len == 0 { return; }
+        self.periph.wifi.link.flash_written(off, len);
         for slot in 0..128 {
             let entry = self.mmu[0][slot];
             if entry & MMU_INVALID != 0 { continue; }

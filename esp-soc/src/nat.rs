@@ -355,6 +355,14 @@ impl Nat {
         self.dns.clear();
     }
 
+    /// Reset the guest half as well as aborting each host transport.
+    pub(crate) fn revoke(&mut self) -> Vec<Vec<u8>> {
+        let frames = self.tcp.iter().filter(|c| matches!(c.state, FlowState::Connected(_)))
+            .map(|c| c.segment(RST | ACK, &[], c.our_seq)).collect();
+        self.abort_all();
+        frames
+    }
+
     /// A guest DNS query to `dns_ip`. When the transport resolves names itself
     /// (A and AAAA only) the answer comes from `dns_ip` once it has; false means relay the datagram
     /// to `resolver` instead.

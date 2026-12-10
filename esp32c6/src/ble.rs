@@ -199,8 +199,7 @@ fn install(bus: &mut SocBus) -> Result<(), String> {
         return Err("BLE init crosses a noncontiguous flash mapping".into());
     }
     if bus.ble.original_flash.is_none() { bus.ble.original_flash = Some((off, bus.flash[off..off + CODE.len()].to_vec())); }
-    bus.flash[off..off + CODE.len()].copy_from_slice(CODE);
-    bus.invalidate_flash_code();
+    bus.write_flash(off, CODE)?;
     Ok(())
 }
 fn init_next(cpu: &mut Cpu, bus: &mut SocBus) {

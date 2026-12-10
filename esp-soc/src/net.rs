@@ -10,6 +10,7 @@
 
 pub(crate) mod packet;
 pub mod allowlist;
+pub mod flash_watch;
 use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
 
 /// `epoch=S` as `--wifi` and `--net` take it: seconds since 1970, at most 32 bits of them

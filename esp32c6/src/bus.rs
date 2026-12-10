@@ -602,7 +602,9 @@ impl SocBus {
         self.periph.spi1.0.execute(&mut self.flash, &mut no_psram);
         // Only a program or erase (a dirty range) changes what the flash window shows.
         if !self.periph.spi1.0.dirty.is_empty() { self.invalidate_flash_code(); }
-        self.periph.spi1.0.dirty.clear();
+        for (mem, off, len) in self.periph.spi1.0.dirty.drain(..) {
+            if mem == esp_periph::DirtyMem::Flash { self.periph.wifi_mac.link.flash_written(off, len); }
+        }
         self.periph.refresh_work();
     }
 
@@ -611,6 +613,7 @@ impl SocBus {
         let target = self.flash.get_mut(offset..).and_then(|tail| tail.get_mut(..data.len()))
             .ok_or("flash image too large")?;
         target.copy_from_slice(data);
+        self.periph.wifi_mac.link.flash_written(offset, data.len());
         self.invalidate_flash_code();
         Ok(())
     }
@@ -1524,5 +1527,79 @@ mod code_version_tests {
         let (builds, _, compiled, _) = cpu.code_cache_stats().unwrap();
         assert!(builds > 0, "blocks ran");
         if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none_or(|v| v != "0") { assert!(compiled > 0, "the JIT ran"); }
+    }
+}
+
+#[cfg(test)]
+mod cloud_egress_tests {
+    use super::*;
+    #[test]
+    fn cloud_egress_tracks_physical_flash_writes_and_rechecks_on_reset() {
+        use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+        use esp_soc::SocBus as _;
+
+        const SPI1: u32 = 0x6000_3000;
+        // IDF v5.5.5 soc/esp32c6/register/soc/spi_mem_reg.h: CMD, ADDR, USER, USER1,
+        // USER2, MOSI_DLEN and W0. The second sector represents an inactive OTA slot.
+        let protected = 0x1000;
+        let fresh = || {
+            let mut bus = SocBus::new(0x1_0000, [0; 6]);
+            bus.flash[protected] = 0x7f;
+            let digest = esp_periph::sha::sha256(&bus.flash[protected..protected + 0x1000]);
+            let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            let m = Measurement::parse(&format!("{protected},4096,{digest}")).unwrap();
+            let watch = FlashWatch::new(vec![m], &bus.flash, None);
+            bus.periph.wifi_mac.link.bind_flash_egress(watch);
+            bus
+        };
+
+        for (command, user_opcode) in [
+            (1 << 25, None), (1 << 24, None), (1 << 23, None), (1 << 22, None),
+            (1 << 18, Some(0x02)), (1 << 18, Some(0x20)), (1 << 18, Some(0x52)),
+            (1 << 18, Some(0xd8)), (1 << 18, Some(0x60)),
+        ] {
+            let mut bus = fresh();
+            bus.write32(SPI1 + 4, protected as u32).unwrap();
+            bus.write32(SPI1 + 0x24, 7).unwrap();
+            bus.write32(SPI1 + 0x58, 0).unwrap();
+            if let Some(opcode) = user_opcode {
+                bus.write32(SPI1 + 0x18, (1 << 31) | (1 << 30) | (1 << 27)).unwrap();
+                bus.write32(SPI1 + 0x1c, 23 << 26).unwrap();
+                bus.write32(SPI1 + 0x20, opcode).unwrap();
+            }
+            bus.write32(SPI1, command).unwrap();
+            assert_ne!(bus.flash[protected], 0x7f, "command {command:#x} {user_opcode:?}");
+            assert_eq!(bus.cloud_egress(), Some(false));
+        }
+
+        let mut bus = fresh();
+        // A legacy write-status consumes WEL only in this model. CPU stores to the
+        // mapped Flash window are read-only. Neither route alters executable bytes.
+        bus.write32(SPI1, 1 << 30).unwrap();
+        bus.write32(SPI1, 1 << 26).unwrap();
+        bus.mmu[0] = MMU_VALID;
+        assert!(bus.write32(FLASH_LOW + protected as u32, 0).is_err());
+        assert_eq!(bus.cloud_egress(), Some(true));
+        bus.write_flash(0x2000, &[42]).unwrap();
+        for cause in [esp_periph::RST_SW_SYS, esp_periph::RST_RTCWDT_SYS,
+            esp_periph::RST_SW_CPU, esp_periph::RST_RTCWDT_RTC] {
+            bus.request_reset(cause);
+            bus.reboot([0; 6]);
+            assert_eq!(bus.cloud_egress(), Some(true));
+            // Inject a changed backing byte without a notification to test the
+            // reset digest independently of the SPI write watch.
+            let mut changed = fresh();
+            changed.flash[protected] = 0;
+            changed.request_reset(cause);
+            changed.reboot([0; 6]);
+            assert_eq!(changed.cloud_egress(), Some(false));
+        }
+
+        bus.write_flash(protected, &[0]).unwrap();
+        assert_eq!(bus.cloud_egress(), Some(false));
+        bus.write_flash(protected, &[0x7f]).unwrap();
+        bus.request_reset(esp_periph::RST_SW_SYS);
+        bus.reboot([0; 6]);
+        assert_eq!(bus.cloud_egress(), Some(false));
     }
 }

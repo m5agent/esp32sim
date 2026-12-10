@@ -39,6 +39,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --wifi-sta ssid=…,psk=…   a virtual station that joins the guest's own access point (not the P4)");
     eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
     eprintln!("  --net allowlist --net-allow NAME,IP,tcp|udp,PORT  fixed IPv4 DNS/egress grants (repeatable; needs --wifi)");
+    eprintln!("  --net-flash-region OFFSET,SIZE,SHA256           bind an allowlist to physical Flash (repeatable)");
     eprintln!("  --net-allow NAME  return NXDOMAIN for an unresolved name without granting sockets");
     eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi)");
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
@@ -175,6 +176,7 @@ pub struct Opts {
     /// whether `--net` was given, which `--wifi-sta` refuses: it configures `--wifi`'s network
     pub net_given: bool,
     pub net_allow: Vec<String>,
+    pub net_flash_regions: Vec<String>,
     pub lora_peer: Option<(u16, u16)>,
     pub cap: Option<String>, pub cap_peer: Option<(u16, u16)>,
     pub board: String, pub wifi: Vec<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub hostfwd: Vec<String>, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
@@ -269,6 +271,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             },
             "--net" => { o.net = next(); o.net_given = true; }
             "--net-allow" => o.net_allow.push(next()),
+            "--net-flash-region" => o.net_flash_regions.push(next()),
             "--port-a-unit" => {
                 if o.port_a_unit.replace(next()).is_some() {
                     usage_error("--port-a-unit accepts one attachment");
@@ -386,11 +389,16 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     }
     if !o.hostfwd.is_empty() && !matches!(o.net.split(',').next(), Some("nat" | "user")) { usage_error("--hostfwd requires --net nat"); }
     if o.net.split(',').next() == Some("allowlist") {
+        if o.net_flash_regions.is_empty() || o.net_flash_regions.len() > 96 {
+            usage_error("--net allowlist requires 1 to 96 --net-flash-region OFFSET,SIZE,SHA256 arguments");
+        }
         if o.wifi.is_empty() { usage_error("--net allowlist requires --wifi"); }
         if let Err(e) = esp_soc::net::allowlist::Allowlist::parse(&o.net_allow) {
             usage_error(&format!("--net-allow: {e}"));
         }
-    } else if !o.net_allow.is_empty() { usage_error("--net-allow requires --net allowlist"); }
+    } else if !o.net_allow.is_empty() || !o.net_flash_regions.is_empty() {
+        usage_error("--net-allow and --net-flash-region require --net allowlist");
+    }
     for spec in &o.hostfwd {
         if let Err(e) = esp_soc::nat::HostFwdSpec::parse(spec) { usage_error(&format!("--hostfwd: {e}")); }
     }
@@ -556,7 +564,14 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
     if o.sd_timing { p4.bus.periph.sdmmc.timed = true; }
     let end_ns = if p4.max_cycles == u64::MAX { u64::MAX } else { (p4.max_cycles as u128 * 1_000_000_000 / esp32p4::periph::CPU_HZ as u128) as u64 };
     p4.max_cycles = u64::MAX;
-    let c6 = setup_coproc(o, spec);
+    let mut c6 = setup_coproc(o, spec);
+    if let Some(watch) = flash_egress_watch(&p4.bus, o) {
+        use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+        let flash = c6.bus.flash_contents();
+        let radio = FlashWatch::new(vec![Measurement::entire_flash(flash)], flash, Some(watch.grant()));
+        c6.bus.periph.wifi_mac.link.bind_flash_egress(radio);
+        p4.bus.flash_egress = Some(watch);
+    }
     let (pins, default_en) = esp32p4::board::hosted_wiring(p4.bus.board.name());
     let cfg = cosim::Config {
         slice_ns: spec.slice_ns.unwrap_or(cosim::DEFAULT_SLICE_NS), en_pin: spec.en_pin.unwrap_or(default_en), en_inverted: spec.en_inverted,
@@ -787,6 +802,16 @@ fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String], a
     let net = esp_soc::net::VirtualNet::new(false);   // its fixed addresses, for the line below
     eprintln!("[emu] virtual network: station {}.{}.{}.{}, gateway {}.{}.{}.{} (DHCP, ARP, ICMP, DNS, NTP)", net.sta_ip[0], net.sta_ip[1], net.sta_ip[2], net.sta_ip[3], net.gw_ip[0], net.gw_ip[1], net.gw_ip[2], net.gw_ip[3]);
     (cfgs, nat)
+}
+
+fn flash_egress_watch(bus: &impl SocBus, o: &Opts) -> Option<esp_soc::net::flash_watch::FlashWatch> {
+    use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+
+    if o.net_flash_regions.is_empty() { return None; }
+    let regions = o.net_flash_regions.iter().map(|arg| {
+        Measurement::parse(arg).unwrap_or_else(|err| usage_error(&format!("--net-flash-region: {err}")))
+    }).collect();
+    Some(FlashWatch::new(regions, bus.flash_contents(), None))
 }
 
 /// Every `--wifi` access point, and the network behind them, on the bus's air.
@@ -1212,6 +1237,11 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         refuse(path, S::check_image(&data));
         m.write_flash(off, &data).unwrap_or_else(|e| { eprintln!("--flash-at: {}", e); std::process::exit(2) });
         eprintln!("[emu] flash {:#x}: {} ({} bytes)", off, path, data.len());
+    }
+    if o.coproc.is_none() {
+        if let Some(watch) = flash_egress_watch(&m.bus, o) {
+            m.bus.wifi_link_mut().unwrap_or_else(|| usage_error("--net allowlist requires a modeled station")).bind_flash_egress(watch);
+        }
     }
     if let Some((path, rw)) = &o.sd {
         let image = if *rw { esp_periph::sdmmc::FileStore::write_through(path) } else { esp_periph::sdmmc::FileStore::copy_on_write(path) };

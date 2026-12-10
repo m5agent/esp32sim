@@ -531,6 +531,7 @@ impl SocBus {
     /// Record a write done behind the bus's back (image loaders, the SPI flash controller).
     pub fn note_written(&mut self, src: u8, off: usize, len: usize) {
         if len == 0 { return; }
+        if src == SRC_FLASH { self.periph.wifi.link.flash_written(off, len); }
         let vbase = self.ver_base[src as usize];
         let (first, last) = (off >> VPAGE_SHIFT, (off + len - 1) >> VPAGE_SHIFT);
         for p in first..=last { let i = vbase as usize + p; if i < self.page_ver.len() { self.page_ver[i] = self.page_ver[i].wrapping_add(1); } }
@@ -807,6 +808,7 @@ impl SocBus {
             let Some(e) = self.lookup(a) else { return Err(format!("load: address {:#010x} not mapped", a)) };
             let o = e.off as usize + (a - e.lo) as usize;
             self.buf_mut(e.src as u8)[o] = *b;
+            if e.src as u8 == SRC_FLASH { self.periph.wifi.link.flash_written(o, 1); }
             self.bump(e.vbase, o - e.off as usize, 1);
         }
         Ok(())
