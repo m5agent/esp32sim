@@ -1014,6 +1014,7 @@ fn allowlisted_transport_resets_host_sockets_during_and_after_connect_adoption()
             }
         };
         if adopt { assert_eq!(transport.tcp_state(flow), Connect::Open); }
+        peer.set_nonblocking(false).unwrap();
         peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         transport.tcp_close(flow, true);
         assert_eq!(peer.read(&mut [0; 1]).unwrap_err().kind(), ErrorKind::ConnectionReset);
