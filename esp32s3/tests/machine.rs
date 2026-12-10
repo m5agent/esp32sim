@@ -393,6 +393,28 @@ fn reboot_keeps_what_silicon_keeps() {
     assert!(!m.dump_regs().contains("core1:"), "core 1 is back in reset");
 }
 
+/// A host Power-On Reset is a power cycle: the internal SRAM and the RTC domain go with it, as
+/// `reboot_keeps_what_silicon_keeps` says they stay across the software resets (ESP32-S3 TRM §7.1,
+/// Table 7.1-1 reset sources).
+#[test]
+fn a_power_on_reset_loses_sram_and_the_rtc_domain() {
+    const SRAM: u32 = 0x3fc9_0000;
+    let mut m = machine();
+    m.bus.write32(SRAM, 0x1122_3344).unwrap();
+    m.bus.periph.rtc.ram.write(0x120, 0x1234);
+    m.bus.periph.rtc.slow_ticks = 999;
+    m.bus.periph.efuse.ram.write(0x44, 0xdead_beef);
+    m.bus.periph.rtc.reset_cause = esp_periph::RST_POWERON;
+    let cause = m.reboot();
+    assert_eq!(cause, esp_periph::RST_POWERON);
+    let sram = m.bus.read32(SRAM).unwrap();
+    let p = &m.bus.periph;
+    assert_eq!(sram, 0, "a power cycle clears the internal SRAM");
+    assert_eq!((p.rtc.ram.read(0x120), p.rtc.slow_ticks), (0, 0), "and the RTC domain");
+    assert_eq!(p.rtc.ram.read(0x38), cause | (cause << 6), "the ROM still reads the cause");
+    assert_eq!(p.efuse.ram.read(0x44), 0xdead_beef, "the eFuse stays burned");
+}
+
 /// The PSRAM array size sets MR2's density (ESP-IDF sizes the octal PSRAM from
 /// it alone), in the bus constructor and in `set_psram_size`; 2 MB (quad PSRAM) has no octal code
 /// and keeps the reset value.

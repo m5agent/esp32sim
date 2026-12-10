@@ -235,7 +235,10 @@ impl esp_soc::SocBus for SocBus {
         self.ble.reset();
         self.rtc_sleep_target = None;
         self.cancel_spi2_timing();
-        let cold = std::mem::take(&mut self.power_on_reset);
+        // A host reset that asks for Power-On Reset is a power cycle: the RTC domain and the
+        // internal SRAM lose their contents (ESP32-S3 TRM §7.1, "Reset" domains; Table 7.1-1
+        // reset sources). Only the CPU/digital-core resets above keep them.
+        let cold = std::mem::take(&mut self.power_on_reset) || cause == esp_periph::RST_POWERON;
         if cold {
             self.sram.fill(0);
             self.psram.fill(0);

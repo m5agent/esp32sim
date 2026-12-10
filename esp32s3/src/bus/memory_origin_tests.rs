@@ -124,6 +124,8 @@ fn chip_reset_makes_cached_memory_cold() {
 #[test]
 fn chip_reset_clears_timing_state_but_keeps_configuration() {
     let mut bus = timed_bus();
+    // A chip (digital-core) reset, not a power cycle: the RTC domain and SRAM stay.
+    bus.periph.rtc.reset_cause = esp_periph::RST_SW_SYS;
     bus.set_approximate_cache_fast_internal(true);
     bus.set_approximate_cache_yield_miss(true);
     bus.set_approximate_cache_fill_service(200);
