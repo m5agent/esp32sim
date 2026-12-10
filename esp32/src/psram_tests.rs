@@ -214,6 +214,14 @@ fn sram_eight_mib_remaps_himem_pages_without_aliasing_low_memory() {
     map(&mut b, 127, 256);
     assert_eq!(b.read32(window), Err(Fault::Unmapped));
     assert!(!b.psram_readable(window, 4));
+    b.request_reset(esp_periph::RST_SW_SYS);
+    b.reboot([0; 6]);
+    assert!(!b.psram_readable(window, 4));
+    enable_cache(&mut b);
+    map(&mut b, 127, 255);
+    assert_eq!(b.read32(window + 32764), Ok(0xa5a5_00ff));
+
+    b.request_reset(esp_periph::RST_POWERON);
     b.reboot([0; 6]);
     assert_eq!(b.psram.len(), 8 << 20);
     enable_cache(&mut b);

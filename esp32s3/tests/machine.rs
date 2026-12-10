@@ -376,10 +376,10 @@ fn reboot_keeps_what_silicon_keeps() {
     m.bus.periph.systimer.conf = 0xffff;
     m.bus.periph.spi0.jedec[2] = 0x18; m.bus.periph.spi1.jedec[2] = 0x18;   // a 16 MB flash chip
     m.cores[0].pc = IRAM;
-    m.bus.periph.rtc.reset_cause = esp_periph::RST_SW_CPU;
+    m.bus.periph.rtc.reset_cause = esp_periph::RST_SW_SYS;
     m.bus.periph.usb.connected = false;
     let cause = m.reboot();
-    assert_eq!(cause, esp_periph::RST_SW_CPU);
+    assert_eq!(cause, esp_periph::RST_SW_SYS);
     let p = &m.bus.periph;
     assert_eq!(p.efuse.ram.read(0x44), 0xdead_beef); assert_eq!(p.gpio.strap, 0x7);
     assert_eq!(p.rtc.ram.read(0x120), 0x1234); assert_eq!(p.rtc.slow_ticks, 999);
@@ -936,5 +936,83 @@ fn core1_systimer_mmio_survives_repeated_resets() {
             }
             assert_eq!(m.reboots, 6);
         }
+    }
+}
+
+#[test]
+fn warm_reset_domains_keep_rtc_memory_and_psram() {
+    const RTC: u32 = 0x6000_8000;
+    const RTC_SLOW: u32 = 0x5000_0000;
+    let mut m = machine();
+    m.bus.write32(RTC + 0xcc, 0x1234).unwrap();
+    m.bus.write32(RTC_SLOW, 0x5678).unwrap();
+    m.bus.psram[0] = 0x9a;
+    m.bus.periph.systimer.conf = 0xffff;
+    m.cores[1].pc = IRAM;
+
+    m.bus.write32(RTC, 1 << 5).unwrap();
+    assert_eq!(m.reboot(), esp_periph::RST_SW_CPU);
+    assert_eq!(m.cores[0].pc(), RESET);
+    assert_eq!(m.cores[1].pc(), IRAM);
+    assert_eq!(m.bus.read32(RTC + 0x38).unwrap() & 0xfff, 12 | (1 << 6));
+    assert_eq!(m.bus.periph.systimer.conf, 0xffff);
+
+    m.bus.write32(RTC, 1 << 31).unwrap();
+    assert_eq!(m.reboot(), esp_periph::RST_SW_SYS);
+    assert_eq!(m.bus.read32(RTC + 0xcc), Ok(0x1234));
+    assert_eq!(m.bus.periph.systimer.conf, 0x4600_0000);
+
+    m.bus.write32(RTC + 0xb0, 0x50d8_3aa1).unwrap();
+    m.bus.write32(RTC + 0x9c, 5).unwrap();
+    m.bus.write32(RTC + 0x98, (1 << 31) | (4 << 28)).unwrap();
+    m.bus.periph.rtc.wdt_tick(10);
+    assert_eq!(m.reboot(), esp_periph::RST_RTCWDT_RTC);
+    assert_eq!(m.bus.read32(RTC + 0x38).unwrap() & 0xfff, 16 | (16 << 6));
+    assert_eq!(m.bus.read32(RTC + 0xcc), Ok(0));
+    assert_eq!(m.bus.read32(RTC_SLOW), Ok(0x5678));
+    assert_eq!(m.bus.psram[0], 0x9a);
+}
+
+#[test]
+fn s3_mwdt_cpu_reset_reaches_only_selected_core_while_both_cores_idle() {
+    const TIMG1: u32 = 0x6002_0000;
+    for (target, enable) in [(0, 1 << 13), (1, 1 << 12)] {
+        let mut m = machine();
+        m.quantum = 1;
+        m.bus.load_bytes(RESET, &SPIN).unwrap();
+        park(&mut m, 0, IRAM, &SPIN);
+        m.bus.write32(0x600c_0000, 2).unwrap(); // CORE_1_CLKGATE_EN
+        assert!(matches!(m.run(64), Stop::MaxInsns));
+        for cpu in &mut m.cores {
+            cpu.pc = IRAM;
+            cpu.waiting = true;
+            assert!(cpu.ccount > 0);
+        }
+        let other = 1 - target;
+        let other_ccount = m.cores[other].ccount;
+
+        m.bus.write32(TIMG1 + 0x64, 0x50d8_3aa1).unwrap();
+        m.bus.write32(TIMG1 + 0x4c, 1 << 16).unwrap();
+        m.bus.write32(TIMG1 + 0x50, 5).unwrap();
+        m.bus
+            .write32(TIMG1 + 0x48, (1 << 31) | (2 << 29) | enable)
+            .unwrap();
+        m.max_cycles = (m.bus.cycles / 3 + 5) * 3;
+        let stop = m.run(u64::MAX);
+        if target == 0 {
+            assert!(matches!(stop, Stop::SwReset));
+            assert_eq!(m.reboot(), 0x11);
+        } else {
+            assert!(matches!(stop, Stop::Halted));
+            assert_eq!(m.reboots, 0);
+        }
+
+        assert_eq!(m.cores[target].pc, RESET);
+        assert_eq!(m.cores[target].ccount, 0);
+        assert!(!m.cores[target].waiting);
+        assert_eq!(m.cores[other].pc, IRAM);
+        assert!(m.cores[other].ccount > other_ccount);
+        assert!(m.cores[other].waiting);
+        assert!(!m.bus.periph.rtc.app_cpu_reset);
     }
 }

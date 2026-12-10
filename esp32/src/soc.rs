@@ -160,10 +160,23 @@ impl esp_soc::SocBus for SocBus {
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.deep_sleep = false;
         self.light_sleep = false;
-        self.reset_psram();
+        let cause = self.periph.rtc.0.reset_cause;
+        if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
+            if self.periph.rtc.0.cpu_reset_mask & 2 != 0 {
+                self.periph.rtc.0.app_cpu_reset = false;
+            }
+            self.periph.rtc.0.latch_reset_cause(cause, true);
+            self.irq_dirty = true;
+            return cause;
+        }
+        self.invalidate_psram_mmu();
+        if cause == esp_periph::RST_POWERON {
+            self.psram.fill(0);
+            self.rtc_fast.fill(0);
+            self.rtc_slow.fill(0);
+        }
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();
-        let cause = self.periph.rtc.0.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, Peripherals::new(mac));
         for port in 0..2 { self.periph.i2s[port].inner.keep_rx_input(&mut old.i2s[port].inner); }
         self.periph.restore_rtc_analog(old.adc);
@@ -175,12 +188,11 @@ impl esp_soc::SocBus for SocBus {
         self.periph.wifi.log = old.wifi.log;
         self.periph.misc.log_unknown = old.misc.log_unknown;
         self.periph.gpio.gpio.strap = old.gpio.gpio.strap;
-        self.periph.rtc.0.ram = old.rtc.0.ram;
-        self.periph.rtc.0.slow_ticks = old.rtc.0.slow_ticks;
-        self.periph.rtc.0.ram.write(0x38, cause | cause << 6);
-        // ESP-IDF v5.5.4 esp32/rtc_cntl_reg.h:1615: WDTCONFIG0, not S3's +0x98.
-        self.periph.rtc.0.ram.write(0x8c, 0);
-        self.periph.rtc.0.reset_cause = cause;
+        if !matches!(cause, esp_periph::RST_POWERON | esp_periph::RST_RTCWDT_RTC) {
+            self.periph.rtc = old.rtc;
+        }
+        self.periph.rtc.0.app_cpu_reset = false;
+        self.periph.rtc.0.latch_reset_cause(cause, false);
         self.attach_board_devices();
         for area in self.debug.iter() {
             esp_periph::Dispatch::debug(&mut self.periph, area, true);
@@ -192,8 +204,18 @@ impl esp_soc::SocBus for SocBus {
         self.periph.rtc.0.sw_reset
     }
     fn request_reset(&mut self, cause: u32) {
-        self.periph.rtc.0.sw_reset = true;
-        self.periph.rtc.0.reset_cause = cause;
+        self.periph.rtc.0.request_reset(cause);
+    }
+    fn cpu_reset_mask(&self) -> u32 {
+        let rtc = &self.periph.rtc.0;
+        if esp_periph::rtc_cntl::cpu_reset_cause(rtc.reset_cause) {
+            rtc.cpu_reset_mask | 1
+        } else {
+            0
+        }
+    }
+    fn take_app_cpu_reset(&mut self) -> bool {
+        self.periph.rtc.0.take_app_cpu_reset()
     }
     fn reset_cause(&self) -> u32 {
         self.periph.rtc.0.reset_cause

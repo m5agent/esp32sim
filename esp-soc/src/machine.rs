@@ -332,21 +332,31 @@ impl<S: Soc> Machine<S> {
     /// Cold boot from the mask ROM reset vector (needs ROM + flash image with bootloader).
     pub fn boot_rom(&mut self) { S::reset_core(&mut self.cores[0], 0); }
 
-    /// Chip reset (software / watchdog): cores back to the reset vector, digital peripherals
-    /// re-initialised; SRAM, RTC memories, efuses and the RTC-domain registers survive, as on
-    /// silicon. Returns the reset cause that the ROM will report.
+    /// Deliver the pending software or watchdog reset to its affected cores and bus domains.
+    /// Returns the reset cause that the boot ROM will report.
     pub fn reboot(&mut self) -> u32 {
-        self.bus.board().reset_spi_sd_observation();
+        let cpu_mask = self.bus.cpu_reset_mask();
+        if cpu_mask == 0 {
+            self.bus.board().reset_spi_sd_observation();
+        }
         // where core 0 was when the reset took effect (the C6 ROM prints it as `Saved PC`)
         let pc = self.cores[0].pc();
         self.bus.note_pc(pc);
         let pcs: Vec<u32> = self.cores.iter().map(|c| c.pc()).collect();
         self.bus.note_core_pcs(&pcs);
         let cause = self.bus.reboot(self.mac);
-        for (i, c) in self.cores.iter_mut().enumerate() { S::reset_core_with_bus(c, &mut self.bus, i); if i > 0 { self.core_held[i] = true; } }
+        for (i, c) in self.cores.iter_mut().enumerate() {
+            if cpu_mask != 0 && cpu_mask & (1 << i) == 0 {
+                continue;
+            }
+            S::reset_core_with_bus(c, &mut self.bus, i);
+            if i > 0 && cpu_mask == 0 {
+                self.core_held[i] = true;
+            }
+            self.model_ready_at[i] = self.bus.cycles();
+        }
         self.reboots += 1;
         self.last_reset_reason = Some(cause);
-        self.model_ready_at.fill(self.bus.cycles());
         if let Some(model) = &mut self.cost {
             let facts = LifecycleFacts { kind: LifecycleKind::ChipReset, chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
             if let Err(reason) = model.lifecycle(&facts) {
@@ -429,14 +439,37 @@ impl<S: Soc> Machine<S> {
     }
 
     // ------------------------------------------------------------------ interrupts
-    /// After a device change: re-derive the lines and present them to every core.
     #[inline]
     fn refresh_irq(&mut self) {
-        if !*self.bus.irq_dirty() { return; }
+        self.refresh_after_device_work(false);
+    }
+
+    /// Deliver pending APP resets independently of IRQ changes, then refresh
+    /// the interrupt lines if a device ran or the bus marked them dirty.
+    #[inline]
+    fn refresh_after_device_work(&mut self, ticked: bool) {
+        if S::CORES > 1 && self.bus.take_app_cpu_reset() {
+            self.deliver_app_cpu_reset();
+            return;
+        }
+        if !ticked && !*self.bus.irq_dirty() {
+            return;
+        }
         *self.bus.irq_dirty() = false;
         if self.bus.refresh_irq() { self.present_irqs(); }
         S::peripheral_event(&self.bus, &mut self.cores);
     }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_app_cpu_reset(&mut self) {
+        S::reset_core_with_bus(&mut self.cores[1], &mut self.bus, 1);
+        self.model_ready_at[1] = self.bus.cycles();
+        self.bus.refresh_irq();
+        self.present_irqs();
+        S::peripheral_event(&self.bus, &mut self.cores);
+    }
+
     fn present_irqs(&mut self) {
         let mut irqs = [<S::Core as Core>::Irq::default(); 4];
         S::irqs(&self.bus, &mut irqs[..S::CORES]);
@@ -1104,11 +1137,7 @@ impl<S: Soc> Machine<S> {
         // device models only change state when they run, so the lines are re-derived after a
         // flush or a register write and never on a fixed cadence
         let ticked = self.bus.tick(cycles as u32) != 0;
-        if *self.bus.irq_dirty() || ticked {
-            *self.bus.irq_dirty() = false;
-            if self.bus.refresh_irq() { self.present_irqs(); }
-            S::peripheral_event(&self.bus, &mut self.cores);
-        }
+        self.refresh_after_device_work(ticked);
         let script_stopped = self.after_round_rest();
         self.observe_round();
         script_stopped

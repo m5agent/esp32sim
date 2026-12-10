@@ -138,11 +138,26 @@ impl esp_soc::SocBus for SocBus {
         }
         Ok(img.entry)
     }
+    fn request_reset(&mut self, cause: u32) {
+        self.periph.lpsys.request_reset(cause);
+    }
+    fn cpu_reset_mask(&self) -> u32 {
+        u32::from(esp_periph::rtc_cntl::cpu_reset_cause(
+            self.periph.lpsys.reset_cause,
+        ))
+    }
+
     /// Digital peripherals re-created; SRAM, the LP domain and the efuses kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        let cause = self.periph.lpsys.reset_cause;
+        if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
+            self.periph.lpsys.sw_reset = false;
+            self.periph.assist_debug.saved_pc = self.periph.misc.cur_pc;
+            self.irq_dirty = true;
+            return cause;
+        }
         esp_soc::ble::restore_patched_flash(&mut self.ble.original_flash, &mut self.flash);
         self.ble.reset();
-        let cause = self.periph.lpsys.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
         if old.ble_mac.enabled() {
@@ -150,6 +165,9 @@ impl esp_soc::SocBus for SocBus {
             p.ble_mac.scan(old.ble_mac.scanning());
             p.ble_mac.transfer_capture(&mut old.ble_mac);
             p.ana_mst.model_rfpll = true;
+        }
+        if cause != esp_periph::RST_RTCWDT_RTC {
+            p.retain_lp_watchdog(&mut old);
         }
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
@@ -160,7 +178,6 @@ impl esp_soc::SocBus for SocBus {
         p.usb.connected = old.usb.connected;
         // The LP domain is not reset by a CPU or system reset: the STORE registers, the RTC
         // timer and the watchdog keep running, and the ROM reads the cause from LP_CLKRST.
-        p.lpsys = old.lpsys;
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect
@@ -181,7 +198,6 @@ impl esp_soc::SocBus for SocBus {
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }
-    fn request_reset(&mut self, cause: u32) { self.periph.lpsys.sw_reset = true; self.periph.lpsys.reset_cause = cause; }
     fn reset_cause(&self) -> u32 { self.periph.lpsys.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }
     fn console_take(&mut self) -> [Vec<u8>; 4] { [std::mem::take(&mut self.periph.usb.tx_out), std::mem::take(&mut self.periph.uart[0].tx_out), std::mem::take(&mut self.periph.uart[1].tx_out), Vec::new()] }

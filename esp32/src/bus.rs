@@ -895,7 +895,7 @@ mod tests {
         b.periph.rtc.0.reset_cause = 12;
         assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 12);
         assert_eq!(b.read32(0x3ff4_80b8), Ok(hint));
-        assert_eq!(b.read32(0x3ff4_8034), Ok(12 | (12 << 6)));
+        assert_eq!(b.read32(0x3ff4_8034), Ok(12 | (1 << 6)));
     }
     #[test]
     fn reboot_reapplies_debug_areas() {
@@ -1120,6 +1120,7 @@ mod tests {
         b.write32(0x3ff4_8494, 1 << 19).unwrap(); // GPIO4 RTC mux
         b.write32(0x3ff4_8018, 1 << 23).unwrap(); // RTC_CNTL_TOUCH_SLP_TIMER_EN
         assert!(b.report().contains("[dac] GPIO25: 1656 mV"));
+        b.request_reset(esp_periph::RST_SW_SYS);
         b.reboot([0; 6]);
         // SENS/RTC_IO and the STATE0 copy survive like RTC_CNTL's register RAM.
         assert_eq!(b.periph.adc.dac_outputs(), [(25, 1656)]);
