@@ -530,6 +530,8 @@ impl SocBus {
 
     /// Record a write done behind the bus's back (image loaders, the SPI flash controller).
     pub fn note_written(&mut self, src: u8, off: usize, len: usize) {
+        // The controller reports a command's span, which may extend beyond the chip's array.
+        let len = len.min(self.buf(src).len().saturating_sub(off));
         if len == 0 { return; }
         if src == SRC_FLASH { self.periph.wifi.link.flash_written(off, len); }
         let vbase = self.ver_base[src as usize];

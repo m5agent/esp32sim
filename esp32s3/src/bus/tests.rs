@@ -2167,7 +2167,8 @@ fn cloud_egress_tracks_physical_flash_writes_and_rechecks_on_reset() {
         octal.periph.spi1.octal_flash = true;
         octal.periph.spi1.flash_cr2 = 2;
         octal.write32(SPI1 + 4, protected as u32).unwrap();
-        octal.write32(SPI1 + 0x18, (1 << 31) | (1 << 30) | (1 << 27)).unwrap();
+        let mosi = if opcode == 0x12 { 1 << 27 } else { 0 };
+        octal.write32(SPI1 + 0x18, (1 << 31) | (1 << 30) | mosi).unwrap();
         octal.write32(SPI1 + 0x1c, 31 << 26).unwrap();
         octal.write32(SPI1 + 0x20, (15 << 28) | ((!opcode & 255) << 8) | opcode).unwrap();
         octal.write32(SPI1 + 0x24, 7).unwrap();
@@ -2178,6 +2179,9 @@ fn cloud_egress_tracks_physical_flash_writes_and_rechecks_on_reset() {
     }
 
     let mut bus = fresh();
+    let flash_size = bus.flash.len();
+    bus.note_written(SRC_FLASH, flash_size, 0x1000);
+    assert_eq!(bus.cloud_egress(), Some(true));
     // A legacy write-status consumes WEL only in this model. CPU stores to the
     // mapped Flash window are read-only. Neither route alters executable bytes.
     bus.write32(SPI1, 1 << 30).unwrap();
