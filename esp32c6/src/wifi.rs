@@ -121,6 +121,13 @@ impl WifiMac {
     pub fn new() -> Self {
         WifiMac { ram: RegRam::new(), log: false, events: 0, rx_base: 0, rx_next: 0, rx_last: 0, txq_complete: 0, tx_pending: Vec::new(), link: Default::default() }
     }
+    /// The AP and host network outlive the MAC. Their queues and association
+    /// belonged to the MAC and its DMA ring before the reset.
+    pub(crate) fn reset(&mut self) {
+        let old = std::mem::take(self);
+        self.log = old.log;
+        self.link = old.link.surviving_mac_reset();
+    }
     /// A descriptor address from the 20 bits a register holds.
     pub fn addr(&self, low: u32) -> u32 { SRAM_HIGH | (low & 0xf_ffff) }
     fn txq_of(off: u32) -> Option<u8> {

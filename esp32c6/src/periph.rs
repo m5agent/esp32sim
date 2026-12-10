@@ -665,10 +665,15 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }
         if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }
         let fx = mmio::write32(self, addr, v);
-        // IDF v5.5.5 modem/modem_syscon_reg.h: RST_BTMAC and RST_BTMAC_APB.
-        if addr == 0x600a_9810 && v & (3 << 15) != 0 && self.ble_mac.enabled() {
-            self.ble_mac.reset(self.clock.cycles());
-            self.refresh_optional(0xa1);
+        // IDF v5.5.5 components/soc/esp32c6/include/modem/modem_syscon_reg.h:
+        // esp_restart_noos pulses MODEM_RST_CONF before asking for a CPU-only reset.
+        if addr == 0x600a_9810 {
+            if v & (1 << 8) != 0 { self.modem_bb = ModemBb::new(); } // RST_WIFIBB
+            if v & (1 << 10) != 0 { self.wifi_mac.reset(); }        // RST_WIFIMAC
+            if v & (3 << 15) != 0 && self.ble_mac.enabled() {       // RST_BTMAC_APB and RST_BTMAC
+                self.ble_mac.reset(self.clock.cycles());
+                self.refresh_optional(0xa1);
+            }
         }
         // One test covers every effect, as the SPI test alone did before RX existed.
         if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::RX_CONF | WriteEffect::PERIPH_RESET) || addr == 0x6000_c024 {

@@ -688,6 +688,17 @@ impl StationLink {
         StationLink { flash_watch: self.flash_watch, espnow: self.espnow.map(|_| Box::default()), aps: self.aps.into_iter().map(VirtualAp::surviving_reboot).collect(), net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
     }
 
+    /// A MAC reset discards live link state, but the host still reports the traffic observed
+    /// during the current boot, including frames received before the MAC was initialized.
+    pub fn surviving_mac_reset(self) -> Self {
+        Self {
+            tx_frames: self.tx_frames, rx_frames: self.rx_frames,
+            rx_dropped: self.rx_dropped, rx_unarmed: self.rx_unarmed,
+            tx_dropped: self.tx_dropped, relay_lost: self.relay_lost,
+            ..self.surviving_reboot()
+        }
+    }
+
     /// Record every Ethernet frame the station sends and receives into `tap`.
     pub fn set_tap(&mut self, tap: crate::netcap::NetTap) { self.tap = Some(tap); }
     /// A frame the station sends still ends in the 4 bytes of the 802.11 FCS slot; the capture
