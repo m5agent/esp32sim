@@ -128,6 +128,11 @@ impl SocBus {
     /// Decoded code may no longer match anything: after changing memory or the MMU from outside
     /// the guest's own accesses.
     pub fn invalidate_code(&mut self) { for v in &mut self.code_ver { *v = v.wrapping_add(1); } }
+    pub(crate) fn clear_sram(&mut self) {
+        self.sram.fill(0);
+        self.lp_sram.fill(0);
+        for v in &mut self.code_ver[..ROM_CODE] { *v = v.wrapping_add(1); }
+    }
     /// What the flash window shows may have changed: the array or the MMU.
     pub(crate) fn invalidate_flash_code(&mut self) { self.code_ver[FLASH_CODE] = self.code_ver[FLASH_CODE].wrapping_add(1); }
     /// `n` bytes at `addr` changed outside a guest store: move the versions of what they overlap.

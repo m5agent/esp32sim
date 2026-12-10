@@ -148,7 +148,7 @@ impl esp_soc::SocBus for SocBus {
         ))
     }
 
-    /// Digital peripherals re-created; SRAM, the LP domain and the efuses kept.
+    /// ESP32-C6 TRM §8.1, Table 8.1-1: CPU, core, system and chip resets.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.revalidate_flash_egress();
         let cause = self.periph.lpsys.reset_cause;
@@ -160,6 +160,10 @@ impl esp_soc::SocBus for SocBus {
         }
         esp_soc::ble::restore_patched_flash(&mut self.ble.original_flash, &mut self.flash);
         self.ble.reset();
+        // A host RST_POWERON models a power cycle. Both volatile SRAM banks
+        // lose contents; the warm reset paths leave their backing bytes alone.
+        let cold = cause == esp_periph::RST_POWERON;
+        if cold { self.clear_sram(); }
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
         if old.ble_mac.enabled() {
@@ -168,7 +172,8 @@ impl esp_soc::SocBus for SocBus {
             p.ble_mac.transfer_capture(&mut old.ble_mac);
             p.ana_mst.model_rfpll = true;
         }
-        if cause != esp_periph::RST_RTCWDT_RTC {
+        // The RWDT system reset covers LP peripherals too, even on a warm reset.
+        if !cold && cause != esp_periph::RST_RTCWDT_RTC {
             p.retain_lp_watchdog(&mut old);
         }
         p.efuse = old.efuse;
@@ -178,8 +183,7 @@ impl esp_soc::SocBus for SocBus {
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
-        // The LP domain is not reset by a CPU or system reset: the STORE registers, the RTC
-        // timer and the watchdog keep running, and the ROM reads the cause from LP_CLKRST.
+        // The ROM reads the cause from LP_CLKRST even when the LP domain was reset.
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect

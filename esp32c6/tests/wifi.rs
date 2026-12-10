@@ -3,7 +3,7 @@
 //! and the AES-through-GDMA path the WPA2 supplicant needs.
 use esp32c6::wifi::{ModemBb, WifiMac, EVENT_RX, EVENT_TX_DONE};
 use esp_periph::Device;
-use esp_soc::wifi::{ApConfig, VirtualAp};
+use esp_soc::wifi::{ApConfig, StaState, VirtualAp};
 use riscv_rv32::bus::Bus;
 
 const MAC: u32 = 0x600a_4000;
@@ -14,6 +14,61 @@ fn machine_with_ap() -> esp32c6::Machine {
     let mut m = esp32c6::machine(STATION, 4 << 20);
     m.bus.periph.wifi_mac.link.attach(Some(VirtualAp::new(ApConfig::parse("").unwrap(), false)), None);
     m
+}
+
+#[test]
+fn modem_reset_pulses_clear_wifi_domains_before_cpu_restart() {
+    // ESP-IDF v5.5.5 components/soc/esp32c6/include/modem/modem_syscon_reg.h.
+    const MODEM_RST_CONF: u32 = 0x600a_9810;
+    const RST_WIFIBB: u32 = 1 << 8;
+    const RST_WIFIMAC: u32 = 1 << 10;
+    const BB_FREQ_CHAN: u32 = 0x600a_00c0;
+    const LP_AON_CPUCORE0_CFG: u32 = 0x600b_1038;
+    let mut m = machine_with_ap();
+    let mut debug = esp_soc::DebugFlags::default();
+    debug.parse("wifi");
+    m.set_debug(&debug);
+    let mac = &mut m.bus.periph.wifi_mac;
+    let ap = mac.link.ap_mut().unwrap();
+    ap.state = StaState::Associated;
+    ap.sta = STATION;
+    let bssid = ap.cfg.bssid;
+    mac.rx_filled(0x4081_0010, 0x4081_001c);
+    mac.link.drop_rx_unarmed();
+    mac.tx_done(0);
+    m.bus.write32(MAC + 0x084, 0x4081_0000).unwrap();
+    m.bus.write32(MAC + 0xd6c, 1 << 31 | 0x1_0200).unwrap();
+    m.bus.write32(BB_FREQ_CHAN, (1 << 14) | (6 << 7)).unwrap();
+    let source = esp32c6::periph::src::WIFI_MAC;
+    let asserted = |m: &esp32c6::Machine| m.bus.periph.source_status()[source / 32] & (1 << (source % 32)) != 0;
+    assert!(asserted(&m));
+
+    // CPU-only reset does not have a modem side effect of its own.
+    m.bus.write32(LP_AON_CPUCORE0_CFG, 1 << 28).unwrap();
+    assert_eq!(m.reboot(), esp_periph::RST_SW_CPU);
+    assert_eq!(m.bus.periph.wifi_mac.link.ap().unwrap().state, StaState::Associated);
+    assert!(asserted(&m));
+
+    m.bus.write32(MODEM_RST_CONF, RST_WIFIBB).unwrap();
+    m.bus.write32(MODEM_RST_CONF, 0).unwrap();
+    assert_eq!(m.bus.periph.modem_bb.chan_switches, 0);
+    assert!(asserted(&m), "the baseband pulse does not clear the MAC's interrupt");
+    m.bus.write32(MODEM_RST_CONF, RST_WIFIMAC).unwrap();
+    m.bus.write32(MODEM_RST_CONF, 0).unwrap();
+
+    for off in [0x084, 0x088, 0x08c, 0xc48, 0xcb8, 0xd6c] {
+        assert_eq!(m.bus.read32(MAC + off).unwrap(), 0, "MAC reset register {off:#x}");
+    }
+    let mac = &m.bus.periph.wifi_mac;
+    assert!(mac.log && mac.tx_pending.is_empty());
+    assert_eq!(mac.link.last_rx_desc(), 0);
+    assert_eq!(mac.link.rx_frames(), 1);
+    assert_eq!(mac.link.rx_unarmed(), 1);
+    let ap = mac.link.ap().unwrap();
+    assert_eq!(ap.cfg.bssid, bssid);
+    assert_eq!(ap.state, StaState::Idle);
+    assert_eq!(ap.sta, [0; 6]);
+    assert!(!asserted(&m));
 }
 
 /// The channel switch as the ROM's `freq_chan_en_sw` and the PHY library's
