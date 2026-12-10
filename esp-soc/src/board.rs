@@ -267,6 +267,9 @@ pub trait BoardModel {
     /// Whether `camera_frame_with_clock` currently returns one whole JPEG file (its length
     /// is the file's) rather than `w`x`h` raw pixels. Queried only by capture adapters.
     fn camera_frame_is_jpeg(&self) -> bool { false }
+    /// A frame from a CSI-2 sensor, including the data type used by the receiver.
+    fn csi_frame(&mut self) -> Option<crate::camera::CsiFrame> { None }
+
     /// A board-specific host input from an action script line `<t> <verb> <args...>` the generic
     /// parser does not know (a PMIC key, injected sensor values). Called at the scripted time with
     /// the board's current bus cycle; false = not this board's verb. `accepts_command` is asked at

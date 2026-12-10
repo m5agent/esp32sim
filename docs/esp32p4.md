@@ -1185,6 +1185,29 @@ See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.
 
+## Tab5 MIPI CSI camera
+
+`--board m5stack-tab5-auto --cam-image input.ppm` loads a P6 PPM or BMP still
+image as the Tab5 SC2356's scene. The sensor responds at SCCB address 0x36
+after PI4IOE 0x43 releases CAM_RST on P6. The board's internal bus is on
+GPIO31/32. The sensor programs its width, height, RAW8 or packed RAW10,
+mirror/flip and streaming state through the SCCB registers.
+
+The one-lane CSI host checks receiver reset and lane configuration. The
+bridge filters packet data types and drains its FIFO port at 0x50104000
+through a source-flow-controlled DW-GDMA channel. This is the contiguous
+SAR/DAR mode used by ESP-IDF 5.5's `esp_cam_ctlr` CSI driver. The same
+controller keeps the existing linked-list mode for DSI scanout. Sensor
+delivery runs at nominal 30 fps in guest time and `--debug csi` shows
+completed FIFO transfers and overruns.
+
+The ISP can pass the RAW payload through or perform digital RAW8 to
+RGB565 conversion according to the configured Bayer order. The color
+reconstruction uses each 2×2 Bayer quad. The digital model omits D-PHY
+electrical timing, ISP statistics and image-quality stages, and JPEG
+encoding. See the [ESP32-P4 rev 1.3 TRM, chapters 5, 34 and 38](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
+and the [ESP-IDF v5.5.5 CSI driver](https://github.com/espressif/esp-idf/blob/b774170ff46c393eeb5e495ea37936038d3f4f4f/components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c).
+
 ## Not there yet
 
 - **Core P4X**: Ethernet EMAC/IP101GRI, the optional ESP32-C6 radio sidecar,

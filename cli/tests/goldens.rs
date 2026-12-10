@@ -970,3 +970,29 @@ fn hello_world_classic() {
         .map(|l| format!("{l}\n")).collect();
     expect_text("hello-classic.report.txt", &report);
 }
+
+/// The platform's original-sensor-driver probe and its primary BGGR test pattern.
+#[test]
+#[ignore = "set TAB5_CSI_FLASH and TAB5_CSI_PATTERN to the built Tab5 probe and its primary PPM; needs the P4 mask ROM ELF"]
+fn external_tab5_csi_dw_gdma() {
+    let flash = std::env::var("TAB5_CSI_FLASH").expect("built Tab5 CSI flash image");
+    let pattern = std::env::var("TAB5_CSI_PATTERN").expect("primary Tab5 CSI PPM");
+    let rom = rom("esp32p4_rev0");
+    let r = run(BIN_P4, &[
+        "--rom", rom.to_str().unwrap(),
+        "--board", "m5stack-tab5-auto",
+        "--boot", "rom",
+        "--flash-image", &flash,
+        "--cam-image", &pattern,
+        "--debug", "csi",
+        "--console", "uart0",
+        "--no-dump",
+        "--exit-on", "TAB5_CSI_DONE",
+        "--max-seconds", "8",
+    ]);
+    let serial = r.stdout.lines().filter(|line| line.starts_with("TAB5_CSI_"))
+        .collect::<Vec<_>>().join("\n") + "\n";
+    expect_text("tab5-csi.console.txt", &serial);
+    assert_eq!(r.stderr.matches("fifo_bytes=921600 dw-gdma=complete").count(), 3, "{}", r.stderr);
+    assert!(!r.stderr.contains("FIFO stall"), "{}", r.stderr);
+}

@@ -12,6 +12,14 @@ use esp_periph::i2c::I2cDevice;
 use crate::picture;
 use std::collections::HashMap;
 
+/// A VC0 long-packet payload with CSI-2 data type and frame dimensions.
+pub struct CsiFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data_type: u8,
+    pub bytes: std::sync::Arc<Vec<u8>>,
+}
+
 /// What the board needs to know about the sensor's configuration (written over SCCB).
 /// `format` and the inclusive array `window` retain OV5640 register meanings;
 /// neither is a generic pixel-format or SoC peripheral register encoding.
@@ -160,7 +168,7 @@ impl HostFrameSource {
     pub fn frame(&mut self, w: u32, h: u32, format: picture::PixelFormat, window: Option<([u32; 4], u32, u32)>) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
         self.oriented_frame(w, h, format, window, [false; 2])
     }
-    fn oriented_frame(&mut self, w: u32, h: u32, format: picture::PixelFormat, window: Option<([u32; 4], u32, u32)>, flip: [bool; 2]) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
+    pub(crate) fn oriented_frame(&mut self, w: u32, h: u32, format: picture::PixelFormat, window: Option<([u32; 4], u32, u32)>, flip: [bool; 2]) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
         let config = FrameConfig { w, h, format, window, flip };
         if self.cached.as_ref().is_none_or(|(old, _)| *old != config) {
             if let Some(seed) = self.test_pattern.filter(|_| format == picture::PixelFormat::Rgb565) {

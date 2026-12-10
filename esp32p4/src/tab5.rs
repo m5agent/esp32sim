@@ -6,6 +6,7 @@ use esp_soc::devices::es7210::Es7210;
 use esp_soc::devices::Bmi270;
 use esp_soc::devices::imu_motion::ImuMotion;
 use esp_soc::devices::gt911::{Gt911, TouchState};
+use esp_soc::devices::sc2356::{self, Sc2356};
 use esp_soc::devices::soft_i2c::{SoftI2c, SoftOp};
 use esp_soc::BoardModel;
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, Mutex}};
@@ -32,6 +33,21 @@ impl I2cDevice for DevicePort {
     fn write(&mut self, b: u8) -> bool { self.0.borrow_mut().write(b) }
     fn read(&mut self) -> u8 { self.0.borrow_mut().read() }
     fn stop(&mut self) { self.0.borrow_mut().stop(); }
+}
+
+/// Tab5 CAM_RST is held by the camera reset output of PI4IOE at 0x43, P6.
+struct CameraPort {
+    sensor: Rc<RefCell<Sc2356>>,
+    rails: Rc<RefCell<Pi4ioe5v6408>>,
+}
+impl I2cDevice for CameraPort {
+    fn start(&mut self, read: bool) -> bool {
+        let mut sensor = self.sensor.borrow_mut();
+        sensor.set_enabled(self.rails.borrow().driven_high() & 0x40 != 0);
+        sensor.start(read)
+    }
+    fn write(&mut self, byte: u8) -> bool { self.sensor.borrow_mut().write(byte) }
+    fn read(&mut self) -> u8 { self.sensor.borrow_mut().read() }
 }
 
 /// An automatic Tab5 starts with neither panel selected. The first touch
@@ -122,6 +138,7 @@ pub struct Tab5 {
     imu: Rc<RefCell<Bmi270>>,
     motion: Arc<ImuMotion>,
     sd_spi: Option<esp_periph::sdmmc::SpiSdCard>,
+    camera: Rc<RefCell<Sc2356>>,
 }
 impl Tab5 {
     pub fn new(panel: Panel) -> Self { Self::with_touch(panel, true) }
@@ -154,6 +171,12 @@ impl Tab5 {
         let mut bus = vec![(0x43, DevicePort(rails.clone())), (0x44, DevicePort(charger.clone())),
                            (Rx8130::ADDRESS, DevicePort(rtc.clone())), (0x41, DevicePort(battery.clone())),
                            (Es7210::ADDRESS, DevicePort(mic.clone())), (0x10, DevicePort(dac.clone()))];
+        let camera = Rc::new(RefCell::new(Sc2356::default()));
+        if touch_connected {
+            bus.push((sc2356::ADDRESS, DevicePort::new(CameraPort {
+                sensor: camera.clone(), rails: rails.clone(),
+            })));
+        }
         let motion = Arc::<ImuMotion>::default();
         let imu = Rc::new(RefCell::new(Bmi270::new(motion.clone(), crate::periph::CPU_HZ)));
         // The Tab5 board straps BMI270 SDO low.
@@ -173,7 +196,7 @@ impl Tab5 {
         }
         Self { panel, probe, screen: Vec::new(), sleeping: true, on: false, page: 0,
                scans: 0, version: 0, reads: 0, contacts, bus, soft: SoftI2c::idle(),
-               edges: Vec::new(), released: Vec::new(), touch_irq: true, touch_connected, goodix_pending, backlight: None, mic, dac, rails, charger, rtc, powered: true, power_off_line: false, rtc_irq: false, off_at: None, on_at: None, battery, imu, motion, sd_spi: None }
+               edges: Vec::new(), released: Vec::new(), touch_irq: true, touch_connected, goodix_pending, backlight: None, mic, dac, rails, charger, rtc, powered: true, power_off_line: false, rtc_irq: false, off_at: None, on_at: None, battery, imu, motion, sd_spi: None, camera }
     }
 
     fn contact(&mut self, cycle: VirtualCycle, id: usize, x: u16, y: u16, down: bool) -> bool {
@@ -206,6 +229,16 @@ impl BoardModel for Tab5 {
             (Panel::Ili9881c, true) => "m5stack-tab5",
             (Panel::St7123, _) => "m5stack-tab5-st7123",
         }
+    }
+    fn set_camera_picture(&mut self, picture: esp_soc::picture::Picture) -> Result<(), &'static str> {
+        if !self.touch_connected { return Err("no camera on this board"); }
+        self.camera.borrow_mut().set_picture(picture)
+    }
+    fn camera_preview(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.camera.borrow().preview(width, height)
+    }
+    fn csi_frame(&mut self) -> Option<esp_soc::camera::CsiFrame> {
+        self.camera.borrow_mut().frame()
     }
     fn i2s_codecs(&self) -> Option<I2sCodecs> {
         let rails = self.rails.borrow();
@@ -340,6 +373,10 @@ impl BoardModel for Tab5 {
         }
         self.power_off_line = power_off;
         self.rtc_irq = rtc_irq;
+        if self.touch_connected {
+            let enabled = self.powered && self.rails.borrow().driven_high() & 0x40 != 0;
+            self.camera.borrow_mut().set_enabled(enabled);
+        }
         if self.active_panel() == Panel::Ili9881c && !self.touch_irq && !self.goodix_pending.get() {
             self.touch_irq = true;
             self.edges.push(BoardEdge { cycle, pin: INT, level: true });

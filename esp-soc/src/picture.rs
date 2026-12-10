@@ -126,7 +126,7 @@ impl Jpeg {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PixelFormat { Rgb565, Yuyv, Grayscale }
+pub enum PixelFormat { Rgb565, Yuyv, Grayscale, BayerBggr8, BayerBggr10 }
 
 pub fn load(path: &str) -> Result<Picture, String> {
     let d = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
@@ -234,6 +234,30 @@ pub(crate) fn oriented_sensor_frame(p: &Picture, w: u32, h: u32, format: PixelFo
     if !p.valid() || !valid_size(w, h) { return None; }
     let pixel_at = |x, y| p.pixel(if mirror { w - 1 - x } else { x }, if flip { h - 1 - y } else { y }, w, h);
     if matches!(format, PixelFormat::Yuyv) { return w.is_multiple_of(2).then(|| to_oriented_yuyv(w, h, pixel_at)); }
+    if matches!(format, PixelFormat::BayerBggr8 | PixelFormat::BayerBggr10) {
+        let sample = |x, y| {
+            let (r, g, b) = pixel_at(x, y);
+            match ((x ^ (u32::from(mirror) * (w - 1))) & 1, (y ^ (u32::from(flip) * (h - 1))) & 1) {
+                (0, 0) => b,
+                (1, 1) => r,
+                _ => g,
+            }
+        };
+        if format == PixelFormat::BayerBggr8 {
+            return Some((0..h).flat_map(|y| (0..w).map(move |x| sample(x, y))).collect());
+        }
+        if !w.is_multiple_of(4) { return None; }
+        let mut out = Vec::with_capacity((w / 4 * h * 5) as usize);
+        for y in 0..h {
+            for x in (0..w).step_by(4) {
+                let high = [0, 1, 2, 3].map(|offset| sample(x + offset, y));
+                out.extend_from_slice(&high);
+                // Expand the 8-bit host source to ten bits by repeating its top two bits.
+                out.push((high[0] >> 6) | (high[1] >> 6) << 2 | (high[2] >> 6) << 4 | (high[3] >> 6) << 6);
+            }
+        }
+        return Some(out);
+    }
     let mut out = Vec::with_capacity((w * h * if matches!(format, PixelFormat::Grayscale) { 1 } else { 2 }) as usize);
     for y in 0..h {
         for x in 0..w {

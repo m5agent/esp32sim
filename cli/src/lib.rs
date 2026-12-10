@@ -48,6 +48,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --inject DATA, --inject-on TEXT   DATA (\\n, \\r escapes) into UART0, at the start or once UART0 printed TEXT");
     eprintln!("  --uart-tcp H:P        UART0 bytes over TCP: esptool --port socket://H:P (with --strap for download mode);");
     eprintln!("                        --uart1-tcp H:P the same for UART1");
+    eprintln!("  --cam-image FILE     supply a still image to the board camera (Tab5: PPM or BMP)");
     eprintln!("  --tft-png F, --wav F  save the display / the audio at the end of the run");
     eprintln!("  --mic-wav [PORT:]F    play a 16-bit PCM WAV once into I2S RX (default board mic or controller 0), resampled");
     eprintln!("  --web PORT            serve the board UI at http://127.0.0.1:PORT/ in real time");
@@ -1002,6 +1003,7 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
     match esp32p4::board::make_board(board) { Some(b) => m.bus.board = b, None => usage_error(&format!("--board {board}: none, m5stack-corep4x, waveshare-p4-lcd35, m5stack-tab5, m5stack-tab5-st7123 or m5stack-tab5-dsi-only on the P4")) }
     m.bus.attach_board_devices();
+    set_camera_image(&mut m.bus.board, o.cam_image.as_deref());
     for (pins, unit) in port_a::parse_bus(&o.i2c_units, 54).unwrap_or_else(|error| usage_error(error)) {
         unit.attach(pins, [&mut m.bus.periph.i2c0, &mut m.bus.periph.i2c1]);
     }
@@ -1009,7 +1011,7 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
         let i2s = if port == 0 { &mut m.bus.periph.i2s0 } else { &mut m.bus.periph.i2s1 };
         i2s.stereo_pcm = Some(Vec::new());
     }
-    for (flag, on) in [("--wifi", !o.wifi.is_empty() && o.coproc.is_none()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+    for (flag, on) in [("--wifi", !o.wifi.is_empty() && o.coproc.is_none()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the P4{}", flag, if flag == "--wifi" { " (it goes to a co-processor: --coproc)" } else { "" }); std::process::exit(2); }
     }
     m

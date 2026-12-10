@@ -41,6 +41,7 @@ pub mod nec;
 pub mod pi4ioe5v6408;
 pub mod radio_peer;
 pub mod rx8130;
+pub mod sc2356;
 pub mod scscl;
 pub mod chain;
 pub mod sh1107;

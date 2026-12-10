@@ -25,6 +25,8 @@ pub mod src {
     /// ETS_SPI2_INTR_SOURCE: GPSPI2
     pub const GPSPI2: usize = 25;
     pub const DW_GDMA: usize = 24;
+    pub const CSI_BRIDGE: usize = 85;
+    pub const CSI_HOST: usize = 87;
     pub const DSI_BRIDGE: usize = 86;
     // ESP-IDF v5.5.5 soc/esp32p4/include/soc/interrupts.h: ETS_DSI_INTR_SOURCE.
     pub const DSI_HOST: usize = 88;
@@ -72,6 +74,7 @@ pub mod src {
             I2S0 => "I2S0", I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", LP_UART => "LP_UART", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+            DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", CSI_HOST => "CSI_HOST",
             USB_OTG => "USB_OTG", _ => "?",
         }
     }
@@ -610,7 +613,9 @@ impl Device for Adc {
 pub struct Peripherals {
     pub dsi: crate::dsi::Dsi,
     pub adc: Adc,
-    pub dw_dma: crate::dsi::DwDma,
+    pub dw_dma: crate::dw_dma::DwDma,
+    pub csi: crate::csi::Csi,
+    pub(crate) isp: crate::isp::Isp,
     pub dma2d: esp_periph::dma2d::Dma2d,
     pub ppa: esp_periph::ppa::Ppa,
     pub uart: [Uart; 6],
@@ -698,6 +703,8 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
     0x3ff10 "CACHE" (cache) => [];
     0x50081 "DW_GDMA" (dw_dma) => [src::DW_GDMA];
+    0x5009f "CSI" (csi) => [src::CSI_BRIDGE, src::CSI_HOST];
+    0x500a1 "ISP" (isp) => [];
     0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
     0x50087 "PPA" (ppa) => [src::PPA];
@@ -807,7 +814,7 @@ impl Peripherals {
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
             aes: Aes::new(), sha: Sha::new(), intmtx: IntMatrix { dma2d_rx2_map: (wafer.0 >= 3).then_some([0; 2]), ..IntMatrix::new() }, clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-            dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: Default::default(), adc: Default::default(),
+            csi: crate::csi::Csi::new(), isp: Default::default(), dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: Default::default(), adc: Default::default(),
             spi2: GpSpi::new(), i2c0: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4], dma2d_rx2_pending: false,
         }
@@ -859,6 +866,11 @@ impl Peripherals {
         // hal/cpu_ll.h uses the key 0x86 to stall a hart and 0xff to release it.
         if addr == 0x5011_5200 {
             self.hp_sys.stalled = u32::from(v >> 24 == 0x86) | (u32::from(v >> 16 & 0xff == 0x86) << 1);
+        }
+        if addr == 0x500e_6018 { self.csi.set_clocks(v); }
+        if addr == 0x500e_60c0 {
+            self.csi.set_reset(v);
+            if v & (1 << 29) != 0 { self.isp = Default::default(); }
         }
         if addr == 0x500e_609c { self.ledc_clock(v); }
         if addr == 0x500e_6094 { self.mcpwm_clock(v); }

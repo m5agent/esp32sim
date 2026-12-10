@@ -167,7 +167,8 @@ impl esp_soc::SocBus for SocBus {
             .map(|due| due.saturating_sub(self.cycles).max(1));
         let timer = if self.periph.sdmmc.timed { self.timed_sd_deadline(c) }
                     else { (c != u32::MAX).then_some(c.max(1) as u64) };
-        let deadline = timer.into_iter().chain(uart).chain(dsi).min();
+        let csi = self.periph.csi.due.map(|due| due.saturating_sub(self.cycles).max(1));
+        let deadline = timer.into_iter().chain(uart).chain(dsi).chain(csi).min();
         if !self.board_deadlines { return deadline; }
         deadline.into_iter().chain(self.board.next_deadline()
             .map(|due| due.saturating_sub(self.cycles).max(1))).min()
@@ -313,6 +314,7 @@ impl esp_soc::SocBus for SocBus {
     fn observe_gpio(&mut self, on: bool) { self.gpio_events = if on { Some(Vec::new()) } else { None }; }
     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }
     fn gpio_input(&self) -> u64 { self.periph.gpio.g.input }
+    fn camera_frames(&self) -> u64 { self.periph.csi.frames }
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
     fn board_command(&mut self, verb: &str, args: &[&str]) -> bool {
