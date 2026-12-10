@@ -305,7 +305,7 @@ impl Nat {
     /// NAT with fixed, per-session grants and no listeners or upstream guest DNS.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_allowlisted(log: bool, policy: crate::net::allowlist::Allowlist) -> Self {
-        let mut nat = Self::new(log);
+        let mut nat = Self::with_transport(log, Box::new(StdTransport::allowlisted()));
         nat.allowlist = Some(policy);
         nat
     }

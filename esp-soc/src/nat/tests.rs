@@ -991,3 +991,32 @@ fn revoke_resets_the_guest_tcp_and_aborts_host_transport() {
     assert_eq!(mock.s().closes, [(id, true), (id + 1, true)]);
     assert_eq!(nat.tcp_flow_counts().active, 0);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allowlisted_transport_resets_host_sockets_during_and_after_connect_adoption() {
+    let listener = (19100..19300).find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+        .expect("in-range loopback listener");
+    listener.set_nonblocking(true).unwrap();
+    let std::net::SocketAddr::V4(dst) = listener.local_addr().unwrap() else { unreachable!() };
+    let mut transport = StdTransport::allowlisted();
+
+    for adopt in [false, true] {
+        let flow = transport.tcp_connect(dst).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut peer = loop {
+            match listener.accept() {
+                Ok((peer, _)) => break peer,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("allowlisted socket did not connect: {error}"),
+            }
+        };
+        if adopt { assert_eq!(transport.tcp_state(flow), Connect::Open); }
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        transport.tcp_close(flow, true);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert_eq!(transport.tcp_state(flow), Connect::Failed(ErrorKind::NotConnected));
+    }
+}

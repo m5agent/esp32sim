@@ -1,5 +1,5 @@
-//! The native NAT transport, ordinary host sockets. A TCP connect runs on a
-//! worker thread (at most `MAX_CONNECTS` at once, process-wide) so the emulator never blocks on it.
+//! The native NAT transport, ordinary host sockets. Unrestricted connects use bounded workers.
+//! Allowlisted connects use sockets owned by the emulator even before the handshake completes.
 //! `--hostfwd` listeners, TCP and UDP, live here too: a browser has no sockets to listen on.
 
 use std::collections::{HashMap, VecDeque};
@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use super::transport::{Connect, FlowId, NatTransport};
 use super::HostFwdSpec;
 
@@ -55,6 +56,65 @@ fn abortive_close(sock: &TcpStream) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn abortive_close(_sock: &TcpStream) {}
 
+/// A nonblocking connection owned by the scheduler. Dropping its descriptor
+/// also cancels the handshake, so revocation has no detached dial worker.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn start_allowlisted_connect(addr: SocketAddrV4) -> io::Result<TcpStream> {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    unsafe extern "C" {
+        fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        fn connect(fd: c_int, address: *const c_void, len: u32) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    const AF_INET: c_int = 2;
+    const SOCK_STREAM: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    #[cfg(target_os = "linux")]
+    const EINPROGRESS: c_int = 115;
+    #[cfg(target_os = "macos")]
+    const EINPROGRESS: c_int = 36;
+
+    // Linux uses a two-byte sin_family. Darwin uses sin_len and sin_family.
+    #[repr(C, align(4))]
+    struct InetAddress {
+        family: [u8; 2],
+        port: [u8; 2],
+        host: [u8; 4],
+        padding: [u8; 8],
+    }
+    #[cfg(target_os = "linux")]
+    let family = (AF_INET as u16).to_ne_bytes();
+    #[cfg(target_os = "macos")]
+    let family = [16, AF_INET as u8];
+    let address = InetAddress { family, port: addr.port().to_be_bytes(), host: addr.ip().octets(), padding: [0; 8] };
+
+    // SAFETY: AF_INET/SOCK_STREAM creates an owned TCP descriptor on Linux and Darwin.
+    let fd = unsafe { socket(AF_INET, SOCK_STREAM, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    // SAFETY: fd was just created and is transferred to TcpStream exactly once.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    // SAFETY: F_SETFD reads one c_int and the stream owns the descriptor.
+    if unsafe { fcntl(stream.as_raw_fd(), F_SETFD, FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stream.set_nonblocking(true)?;
+    stream.set_nodelay(true)?;
+    // SAFETY: address holds the initialized, 16-byte sockaddr_in for the target.
+    if unsafe { connect(stream.as_raw_fd(), (&raw const address).cast(), std::mem::size_of_val(&address) as u32) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(EINPROGRESS) { return Err(error); }
+    }
+    Ok(stream)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn start_allowlisted_connect(_addr: SocketAddrV4) -> io::Result<TcpStream> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 fn connect(addr: SocketAddr) -> Option<Receiver<io::Result<TcpStream>>> {
     let permit = ConnectPermit::acquire(&CONNECTING)?;
     let (tx, rx) = channel();
@@ -62,14 +122,17 @@ fn connect(addr: SocketAddr) -> Option<Receiver<io::Result<TcpStream>>> {
         let _permit = permit;
         let result = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(4))
             .and_then(|sock| { sock.set_nonblocking(true)?; sock.set_nodelay(true)?; Ok(sock) });
-        if let Err(unsent) = tx.send(result) {
-            if let Ok(sock) = unsent.0 { abortive_close(&sock); }
-        }
+        let _ = tx.send(result);
     }).ok()?;
     Some(rx)
 }
 
-pub(super) enum StdTcp { Connecting(Receiver<io::Result<TcpStream>>), Connected(TcpStream), Failed(ErrorKind) }
+pub(super) enum StdTcp {
+    Connecting(Receiver<io::Result<TcpStream>>),
+    AllowlistedConnect(TcpStream, Instant),
+    Connected(TcpStream),
+    Failed(ErrorKind),
+}
 
 /// One `--hostfwd` listener and where its connections or datagrams go.
 struct HostFwd {
@@ -90,6 +153,7 @@ pub struct StdTransport {
     forwards: Vec<HostFwd>,
     next: FlowId,
     resolver: [u8; 4],
+    allowlisted: bool,
 }
 
 impl Default for StdTransport {
@@ -97,7 +161,9 @@ impl Default for StdTransport {
 }
 
 impl StdTransport {
-    pub fn new() -> Self { Self { tcp: HashMap::new(), udp: HashMap::new(), forwards: Vec::new(), next: 0, resolver: host_resolver() } }
+    pub fn new() -> Self { Self { tcp: HashMap::new(), udp: HashMap::new(), forwards: Vec::new(), next: 0, resolver: host_resolver(), allowlisted: false } }
+
+    pub(super) fn allowlisted() -> Self { Self { allowlisted: true, ..Self::new() } }
 
     /// Bind one host TCP port; its connections reach the NAT through `tcp_accept`, which delivers
     /// each as a SYN to `spec.guest_ip:guest_port`. A UDP port's senders reach it through
@@ -171,7 +237,7 @@ impl StdTransport {
     fn stream(&mut self, id: FlowId) -> io::Result<&mut TcpStream> {
         match self.tcp.get_mut(&id) {
             Some(StdTcp::Connected(sock)) => Ok(sock),
-            Some(StdTcp::Connecting(_)) => Err(ErrorKind::WouldBlock.into()),
+            Some(StdTcp::Connecting(_) | StdTcp::AllowlistedConnect(..)) => Err(ErrorKind::WouldBlock.into()),
             _ => Err(ErrorKind::NotConnected.into()),
         }
     }
@@ -183,9 +249,16 @@ impl StdTransport {
 
 impl NatTransport for StdTransport {
     fn tcp_connect(&mut self, dst: SocketAddrV4) -> Option<FlowId> {
-        let pending = connect(SocketAddr::V4(dst))?;
+        let flow = if self.allowlisted {
+            match start_allowlisted_connect(dst) {
+                Ok(sock) => StdTcp::AllowlistedConnect(sock, Instant::now() + Duration::from_secs(4)),
+                Err(error) => StdTcp::Failed(error.kind()),
+            }
+        } else {
+            StdTcp::Connecting(connect(SocketAddr::V4(dst))?)
+        };
         let id = self.id();
-        self.tcp.insert(id, StdTcp::Connecting(pending));
+        self.tcp.insert(id, flow);
         Some(id)
     }
 
@@ -199,8 +272,25 @@ impl NatTransport for StdTransport {
             };
             *flow = match result { Ok(sock) => StdTcp::Connected(sock), Err(e) => StdTcp::Failed(e.kind()) };
         }
+        if let StdTcp::AllowlistedConnect(socket, deadline) = flow {
+            let failure = match socket.take_error() {
+                Ok(None) if socket.peer_addr().is_ok() => None,
+                Ok(None) if Instant::now() < *deadline => return Connect::Pending,
+                Ok(None) => Some(ErrorKind::TimedOut),
+                Ok(Some(error)) | Err(error) => Some(error.kind()),
+            };
+            let previous = std::mem::replace(flow, StdTcp::Failed(ErrorKind::NotConnected));
+            if let StdTcp::AllowlistedConnect(socket, _) = previous {
+                *flow = if let Some(kind) = failure {
+                    abortive_close(&socket);
+                    StdTcp::Failed(kind)
+                } else {
+                    StdTcp::Connected(socket)
+                };
+            }
+        }
         match flow {
-            StdTcp::Connecting(_) => Connect::Pending,
+            StdTcp::Connecting(_) | StdTcp::AllowlistedConnect(..) => Connect::Pending,
             StdTcp::Connected(_) => Connect::Open,
             StdTcp::Failed(kind) => Connect::Failed(*kind),
         }
@@ -215,13 +305,9 @@ impl NatTransport for StdTransport {
 
     fn tcp_close(&mut self, id: FlowId, abort: bool) {
         let flow = self.tcp.remove(&id);
-        if !abort { return; }
-        let socket = match flow {
-            Some(StdTcp::Connected(sock)) => Some(sock),
-            Some(StdTcp::Connecting(rx)) => rx.try_recv().ok().and_then(Result::ok),
-            _ => None,
-        };
-        if let Some(sock) = socket { abortive_close(&sock); }
+        if let Some(StdTcp::Connected(socket) | StdTcp::AllowlistedConnect(socket, _)) = flow {
+            if abort && self.allowlisted { abortive_close(&socket); }
+        }
     }
 
     /// A connected socket, which accepts replies only from its peer.
