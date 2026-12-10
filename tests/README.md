@@ -100,6 +100,15 @@ with 4 MiB and with none. Set `MICROPYTHON_SPIRAM_IMAGE` and `ESP32SIM_ROM_DIR`;
 [download, hash and results](../docs/evidence/classic-psram-dclk/README.md).
 This downloaded image stays local, not a new committed firmware or CI golden.
 
+The external Tab5 CSI golden uses ESP-IDF 5.5.5 and the SC202CS guest sensor
+driver. Build `tests/firmware/tab5_csi` in the platform repository, generate
+its primary PPM with `pattern.py`, and set `TAB5_CSI_FLASH`,
+`TAB5_CSI_PATTERN`, and `ESP32SIM_ROM_DIR`.
+
+```sh
+cargo test --release -p esp32sim --test goldens external_tab5_csi_dw_gdma -- --ignored
+```
+
 Tests named `external_*` need inputs only a developer machine has (full objdump listings via
 `XTENSA_DIS_FILES`/`RISCV_DIS_FILES`/`RISCV_P4_DIS_FILES`, Apple's clang for the encoder fixture) and fail loudly
 without them; run them by name. Their hermetic counterparts (`decoder_matches_corpus`,

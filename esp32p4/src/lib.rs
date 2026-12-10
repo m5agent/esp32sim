@@ -12,7 +12,10 @@
 //! (`periph::Clic`, `riscv_rv32::exec::CLIC_IRQ_*`).
 pub mod board;
 mod corep4x;
+mod csi;
 mod dsi;
+mod dw_dma;
+mod isp;
 mod tab5;
 mod tab5_aux;
 pub mod bus;

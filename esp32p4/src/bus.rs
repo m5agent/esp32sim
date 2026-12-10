@@ -400,7 +400,9 @@ impl SocBus {
                 self.periph.dsi.deliver(&mut *self.board, self.cycles);
                 self.schedule_dsi();
             }
-            crate::dsi::DW_DMA_BLOCK => self.schedule_dsi(),
+            crate::dw_dma::BLOCK => self.schedule_dsi(),
+            crate::csi::BLOCK => self.periph.csi.schedule(self.cycles),
+            0x500e6 if matches!(a & 0xfff, 0x18 | 0xc0) => self.periph.csi.schedule(self.cycles),
             // IDF v5.4.1/v5.5.4 soc/reg_base.h, DR_REG_PPA_BASE / DR_REG_DMA2D_BASE.
             0x50087 | 0x50088 => self.run_dma2d(),
             // AES can be triggered before or after the two AXI-GDMA links start.
@@ -439,7 +441,7 @@ impl SocBus {
 
     fn schedule_dsi(&mut self) {
         let dma = &mut self.periph.dw_dma;
-        if !dma.active() || self.periph.dsi.video().is_none() { dma.due = None; }
+        if !dma.dsi_active() || self.periph.dsi.video().is_none() { dma.due = None; }
         else if dma.due.is_none() { dma.due = Some(self.cycles.saturating_add(crate::periph::CPU_HZ / 60)); }
     }
 
@@ -456,6 +458,21 @@ impl SocBus {
             }
             self.board.dsi_frame(w, h, bpp, &dma.bytes);
             self.periph.dsi.vsync();
+        }
+        self.irq_dirty = true;
+    }
+
+    #[cold]
+    fn capture_csi(&mut self) {
+        let csi = &mut self.periph.csi;
+        csi.schedule(self.cycles);
+        let Some(frame) = self.board.csi_frame() else { return };
+        let payload = self.periph.isp.process(&frame);
+        if let Some(fifo) = csi.fifo(&frame, payload) {
+            let bytes = fifo.bytes.len();
+            let mut memory = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+            let received = self.periph.dw_dma.capture(&mut memory, fifo);
+            csi.complete(received, &frame, bytes);
         }
         self.irq_dirty = true;
     }
@@ -816,6 +833,7 @@ impl SocBus {
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(false); }
         if self.periph.dw_dma.due.is_some_and(|due| due <= self.cycles) { self.scan_dsi(); }
+        if self.periph.csi.due.is_some_and(|due| due <= self.cycles) { self.capture_csi(); }
         self.irq_dirty |= self.periph.dsi.advance(&mut *self.board, self.cycles);
         if self.periph.i2s0.poll_active() {
             self.i2s_tx(0, cycles as u64);
@@ -1296,6 +1314,67 @@ mod tests {
         b.write32(0x5008_3000, 1 << 4).unwrap();
         b.periph.refresh_lines();
         assert_eq!(b.periph.source_status()[0] >> crate::periph::src::SDIO_HOST & 1, 1, "source 23 asserted");
+    }
+
+    #[test]
+    fn csi_bridge_dma_completion_and_overrun_reach_the_interrupt_matrix() {
+        struct Camera;
+        impl esp_soc::BoardModel for Camera {
+            fn name(&self) -> &'static str { "csi-test" }
+            fn csi_frame(&mut self) -> Option<esp_soc::camera::CsiFrame> {
+                Some(esp_soc::camera::CsiFrame {
+                    width: 4, height: 2, data_type: 0x2a,
+                    bytes: (0u8..8).collect::<Vec<_>>().into(),
+                })
+            }
+        }
+        let mut bus = SocBus::new(0x1000, [0; 6], (1, 0));
+        bus.board = Box::new(Camera);
+        let dma = 0x5008_1000;
+        let dst = 0x4ff0_2000;
+        let srcs = |bus: &SocBus, source: usize| bus.periph.source_status()[source / 32] >> (source % 32) & 1;
+        for (addr, value) in [
+            (0x500e_6018, 3 << 10),
+            (0x5009_f004, 0),
+            (0x5009_f008, 1),
+            (0x5009_f040, 1),
+            (0x5009_f044, 1),
+            (0x5009_f828, 1 << 3),
+            (0x5009_f804, 1),
+            (dma + 0x10, 3),
+            (dma + 0x100, crate::csi::FIFO_ADDR),
+            (dma + 0x108, dst),
+            (dma + 0x118, 0x1b10),
+            (dma + 0x124, 0x84),
+            (dma + 0x190, 2),
+            (dma + 0x18, 0x101),
+        ] {
+            bus.write32(addr, value).unwrap();
+        }
+        assert_eq!(bus.read32(dst).unwrap(), 0);
+        let due = bus.periph.csi.due.unwrap();
+        bus.cycles = due - 1;
+        bus.devices(0);
+        assert_eq!(bus.read32(dst).unwrap(), 0);
+        bus.cycles = due;
+        bus.devices(1);
+        assert_eq!(bus.read32(dst).unwrap(), 0x0302_0100);
+        assert_eq!(bus.read32(dst + 4).unwrap(), 0x0706_0504);
+        assert_eq!(bus.read32(dma + 0x18).unwrap(), 0);
+        assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 1);
+        bus.write32(dma + 0x198, 3).unwrap();
+        assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 0);
+
+        // No re-arm: the next image asserts a bridge overrun and never
+        // raises another DMA completion or updates the old destination.
+        bus.write32(dst, 0xffff_ffff).unwrap();
+        bus.cycles = bus.periph.csi.due.unwrap();
+        bus.devices(0);
+        assert_eq!(bus.read32(dst).unwrap(), 0xffff_ffff);
+        assert_eq!(srcs(&bus, crate::periph::src::CSI_BRIDGE), 1);
+        assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 0);
+        bus.write32(0x5009_f820, 1 << 3).unwrap();
+        assert_eq!(srcs(&bus, crate::periph::src::CSI_BRIDGE), 0);
     }
 
     #[test]
