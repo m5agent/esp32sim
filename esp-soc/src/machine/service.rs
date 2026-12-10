@@ -47,7 +47,8 @@ impl<S: Soc> Machine<S> {
                 let applied = self.bus.wifi_link_mut().is_some_and(|link| link.set_fault(*target == "radio", *action == "up"));
                 applied.then(|| self.service_network_state()).flatten()
             }
-            ("ble-command", _) if self.bus.ble_link_observation().is_some() => {
+            // The observation ring needs --ble-observe; the command only needs BLE.
+            ("ble-command", _) if self.bus.ble_enabled() => {
                 self.bus.ble_command(&args.join(" ")).ok().map(|()| Json::Null)
             }
             ("guest-progress", []) => Some(self.guest_progress()),

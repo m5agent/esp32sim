@@ -226,10 +226,10 @@ impl Central {
         if self.anchor >= end || self.unmapped != channel {
             return None;
         }
-        let queued = self
-            .outgoing
-            .front()
-            .filter(|_| !self.sequence.sent || self.sent_data);
+        // The front stays queued until the guest acks it, so re-sending it is
+        // the retransmission the link layer expects; a new queue entry must not
+        // wait for an earlier one to be acknowledged first.
+        let queued = self.outgoing.front();
         let mut pdu = queued.cloned().unwrap_or_else(|| vec![1, 0]);
         pdu[0] = self.sequence.header(pdu[0]);
         if let Security::Encrypted {
@@ -388,6 +388,13 @@ impl Central {
             },
             2 if pdu.get(3..6) == Some(&[0, 4, 0]) && pdu[2] as usize + 6 == pdu.len() => {
                 let mut read = self.read.take()?;
+                // The guest retransmits a page until its buffer is released;
+                // an earlier stage's page must not reset the discovery. An ATT
+                // error (0x01) still reaches the read so it is reported.
+                if pdu.get(6).copied() != Some(read.expected()) && pdu.get(6).copied() != Some(1) {
+                    self.read = Some(read);
+                    return None;
+                }
                 match read.receive(&pdu[6..]) {
                     Ok(ReadStep::Request(request)) => {
                         self.att(&request);

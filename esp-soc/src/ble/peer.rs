@@ -202,6 +202,11 @@ impl UuidRead {
     pub fn new(service: [u8; 16], characteristic: [u8; 16]) -> Self {
         Self { service, characteristic, stage: UuidStage::Service }
     }
+    /// The ATT opcode the next response must carry, so a retransmitted earlier
+    /// page does not reset the discovery.
+    pub fn expected(&self) -> u8 {
+        match self.stage { UuidStage::Service => 7, UuidStage::Characteristic(..) => 9, UuidStage::Value => 0x0b }
+    }
     pub fn request(&self) -> Vec<u8> {
         let mut p = vec![6, 1, 0, 255, 255, 0, 0x28];
         p.extend(self.service);
