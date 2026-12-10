@@ -32,10 +32,13 @@ impl Cdc {
 
     pub fn read(&self, host: &mut UsbHost<'_>, duration_ns: u64, limit: usize, mut receive: impl FnMut(&[u8])) -> Result<usize, UsbError> {
         let end = host.now_ns().saturating_add(duration_ns);
+        let packet_size = usize::from(self.input.mps);
         let mut bytes = 0;
-        while host.now_ns() < end && bytes < limit {
-            let len = (usize::from(self.input.mps) * 8).min(limit - bytes);
-            match host.bulk_in(self.input.address, self.input.mps, len, 2_000_000) {
+        // Complete each IN request after one packet. A NAK on the next packet
+        // must not discard data that the device has already sent and we ACKed.
+        // Leave the next packet on the device if the limit cannot fit it whole.
+        while limit - bytes >= packet_size && host.now_ns() < end {
+            match host.bulk_in(self.input.address, self.input.mps, packet_size, 2_000_000) {
                 Ok(data) => { bytes += data.len(); receive(&data); }
                 Err(UsbError::Timeout) => {}
                 Err(error) => return Err(error),
