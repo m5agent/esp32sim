@@ -39,6 +39,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --wifi-sta ssid=…,psk=…   a virtual station that joins the guest's own access point (not the P4)");
     eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
     eprintln!("  --net allowlist --net-allow NAME,IP,tcp|udp,PORT  fixed IPv4 DNS/egress grants (repeatable; needs --wifi)");
+    eprintln!("  --net-allow NAME  return NXDOMAIN for an unresolved name without granting sockets");
     eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi)");
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
     eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");

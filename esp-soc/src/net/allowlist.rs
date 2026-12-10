@@ -12,15 +12,26 @@ struct Grant {
     port: u16,
 }
 
-pub struct Allowlist(Vec<Grant>);
+pub struct Allowlist {
+    grants: Vec<Grant>,
+    unresolved: Vec<String>,
+}
 
 impl Allowlist {
     /// The trusted launcher passes already-resolved NAME,IP,tcp|udp,PORT entries.
-    /// An empty list is valid and denies all host sockets (e.g. on DNS failure).
+    /// A bare NAME represents a failed resolution and grants no host sockets.
+    /// An empty list is valid and also denies all host sockets.
     pub fn parse(specs: &[String]) -> Result<Self, &'static str> {
         if specs.len() > MAX_GRANTS { return Err("more than 32 network grants"); }
         let mut grants = Vec::with_capacity(specs.len());
+        let mut unresolved = Vec::new();
         for spec in specs {
+            if !spec.contains(',') {
+                let name = spec.to_ascii_lowercase();
+                if !valid_name(&name) { return Err("invalid fully qualified DNS name"); }
+                unresolved.push(name);
+                continue;
+            }
             let fields: Vec<_> = spec.split(',').collect();
             let [name, address, protocol, port] = fields.as_slice() else { return Err("expected NAME,IP,tcp|udp,PORT"); };
             let name = name.to_ascii_lowercase();
@@ -32,19 +43,22 @@ impl Allowlist {
                 .ok_or("network grant port must be nonzero and cannot be DNS")?;
             grants.push(Grant { name, address, protocol, port });
         }
-        Ok(Self(grants))
+        if grants.iter().any(|grant| unresolved.contains(&grant.name)) {
+            return Err("DNS name has both an address and a failed resolution");
+        }
+        Ok(Self { grants, unresolved })
     }
 
-    pub(crate) fn answers(&self, name: &str) -> Vec<[u8; 4]> {
-        let mut answers: Vec<_> = self.0.iter().filter(|grant| grant.name.eq_ignore_ascii_case(name))
+    pub(crate) fn answers(&self, name: &str) -> Option<Vec<[u8; 4]>> {
+        let mut answers: Vec<_> = self.grants.iter().filter(|grant| grant.name.eq_ignore_ascii_case(name))
             .map(|grant| grant.address.octets()).collect();
         answers.sort_unstable();
         answers.dedup();
-        answers
+        (!answers.is_empty() || self.unresolved.iter().any(|entry| entry.eq_ignore_ascii_case(name))).then_some(answers)
     }
 
     pub(crate) fn allows(&self, protocol: u8, address: [u8; 4], port: u16) -> bool {
-        self.0.iter().any(|grant| grant.protocol == protocol && grant.address.octets() == address && grant.port == port)
+        self.grants.iter().any(|grant| grant.protocol == protocol && grant.address.octets() == address && grant.port == port)
     }
 }
 
@@ -70,14 +84,24 @@ mod tests {
     fn matches_exact_names_and_protocol_address_port_tuples() {
         let p = Allowlist::parse(&["cloud.example,93.184.216.34,tcp,1883".into(),
             "other.example,93.184.216.35,udp,1234".into()]).unwrap();
-        assert_eq!(p.answers("CLOUD.example"), [[93, 184, 216, 34]]);
-        assert!(p.answers("cloud.example.invalid").is_empty());
-        assert!(p.answers("sub.cloud.example").is_empty());
+        assert_eq!(p.answers("CLOUD.example"), Some(vec![[93, 184, 216, 34]]));
+        assert!(p.answers("cloud.example.invalid").is_none());
+        assert!(p.answers("sub.cloud.example").is_none());
         assert!(p.allows(6, [93, 184, 216, 34], 1883));
         assert!(p.allows(17, [93, 184, 216, 35], 1234));
         assert!(!p.allows(6, [93, 184, 216, 35], 1883));
         assert!(!p.allows(17, [93, 184, 216, 34], 1883));
         assert!(!p.allows(6, [93, 184, 216, 34], 443));
+    }
+
+    #[test]
+    fn unresolved_name_is_bound_without_granting_sockets() {
+        let p = Allowlist::parse(&["CLOUD.example".into()]).unwrap();
+        assert_eq!(p.answers("cloud.example"), Some(vec![]));
+        assert!(p.answers("sub.cloud.example").is_none());
+        assert!(!p.allows(6, [93, 184, 216, 34], 1883));
+        assert!(Allowlist::parse(&["cloud.example".into(), "cloud.example,93.184.216.34,tcp,1883".into()]).is_err());
+        assert!(Allowlist::parse(&["invalid".into()]).is_err());
     }
 
     #[test]

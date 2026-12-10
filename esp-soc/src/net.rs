@@ -222,12 +222,12 @@ impl VirtualNet {
         let qtype = question.qtype;
         let static_answer = [self.dns_ip];
         let pinned = self.nat.as_ref().and_then(|nat| nat.allowlist.as_ref())
-            .filter(|_| question.internet_hostname).map(|policy| policy.answers(&question.name));
-        let answers = pinned.as_deref().filter(|addresses| !addresses.is_empty()).unwrap_or(&static_answer);
-        let r = dns_reply(&q[..question.end], qtype, answers, 60, 0);
+            .filter(|_| question.internet_hostname).and_then(|policy| policy.answers(&question.name));
+        let answers = pinned.as_deref().unwrap_or(&static_answer);
+        let r = dns_reply(&q[..question.end], qtype, answers, 60, if answers.is_empty() { 3 } else { 0 });
         self.dns_answers += 1;
         if self.log { eprintln!("[net] DNS {} {} -> {}", question.name, if qtype == 1 { "A" } else { "AAAA" },
-                                if qtype == 1 { std::net::Ipv4Addr::from(answers[0]).to_string() } else { "(none)".into() }); }
+                                answers.first().filter(|_| qtype == 1).map_or_else(|| "(none)".into(), |address| std::net::Ipv4Addr::from(*address).to_string())); }
         let udp = udp_packet(dip, sip, 53, sport, &r);
         vec![self.frame(src, 0x0800, &ip_packet(17, dip, sip, &udp))]
     }

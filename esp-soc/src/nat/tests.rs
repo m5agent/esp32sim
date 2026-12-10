@@ -617,11 +617,14 @@ fn allowlist_dns_and_socket_admission_use_the_same_pins() {
     net.nat.as_mut().unwrap().allowlist = Some(crate::net::allowlist::Allowlist::parse(&[
         "cloud.example,93.184.215.14,tcp,1883".into(),
         "cloud.example,93.184.215.14,udp,8888".into(),
+        "unresolved.example".into(),
     ]).unwrap());
     for (name, expected) in [("CLOUD.example", REMOTE), ("cloud.example.invalid", net.dns_ip)] {
         let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(1, name, 1)), 0).remove(0);
         assert!(frame.ends_with(&expected));
     }
+    let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(2, "unresolved.example", 1)), 0).remove(0);
+    assert_eq!(&frame[42..50], &[0, 2, 0x81, 0x83, 0, 1, 0, 0]); // NXDOMAIN, zero answers
     assert!(mock.s().lookups.is_empty());
     assert!(mock.s().udp_opens.is_empty());
     let nat = net.nat.as_mut().unwrap();
