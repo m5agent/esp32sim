@@ -505,6 +505,15 @@ impl<S: Soc> Machine<S> {
                 }
                 false
             }
+            ("usb-cdc", args) if self.host.service_usb_cdc && self.max_cycles != 0 => {
+                if let Some(request) = crate::usb_host::cdc::ServiceRequest::parse(args) {
+                    // Yield to the CLI before the USB host advances the guest clock.
+                    self.host.service_usb_cdc_request = Some((id, self.max_cycles, request));
+                    self.max_cycles = 0;
+                    return;
+                }
+                false
+            }
             ("reset", []) => {
                 if self.bus.restart_service_stereo_audio() {
                     self.ws.audio_sent = 0;

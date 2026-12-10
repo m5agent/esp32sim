@@ -61,6 +61,9 @@ pub struct HostIo {
     pub uart_tcp: Vec<crate::uart_tcp::UartTcp>,
     /// The service-owned destination for a coherent Flash snapshot.
     pub service_flash_out: Option<std::path::PathBuf>,
+    /// Only a native CLI using the service socket can run a live USB host transaction.
+    pub service_usb_cdc: bool,
+    pub service_usb_cdc_request: Option<(u32, u64, crate::usb_host::cdc::ServiceRequest)>,
     cloud_egress_sent: Option<bool>,
     #[cfg(unix)]
     pub fixture_link: Option<crate::fixture_link::FixtureLink>,
