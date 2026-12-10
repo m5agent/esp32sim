@@ -270,6 +270,7 @@ struct DnsQuery {
 fn qtype_name(qtype: u16) -> &'static str { if qtype == 1 { "A" } else { "AAAA" } }
 
 pub struct Nat {
+    pub(crate) allowlist: Option<crate::net::allowlist::Allowlist>,
     tcp: Vec<Tcp>,
     udp: Vec<Udp>,
     dns: VecDeque<DnsQuery>,
@@ -301,9 +302,23 @@ impl Nat {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(log: bool) -> Self { Self::with_transport(log, Box::new(StdTransport::new())) }
 
+    /// NAT with fixed, per-session grants and no listeners or upstream guest DNS.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_allowlisted(log: bool, policy: crate::net::allowlist::Allowlist) -> Self {
+        let mut nat = Self::with_transport(log, Box::new(StdTransport::allowlisted()));
+        nat.allowlist = Some(policy);
+        nat
+    }
+
+    pub fn is_allowlisted(&self) -> bool { self.allowlist.is_some() }
+
+    fn flow_limit(&self) -> usize {
+        if self.is_allowlisted() { 8 } else { MAX_FLOWS }
+    }
+
     /// The NAT over another host transport.
     pub fn with_transport(log: bool, transport: Box<dyn NatTransport>) -> Self {
-        Self { tcp: Vec::new(), udp: Vec::new(), dns: VecDeque::new(), resolver: transport.resolver(), transport,
+        Self { allowlist: None, tcp: Vec::new(), udp: Vec::new(), dns: VecDeque::new(), resolver: transport.resolver(), transport,
             pending: Vec::new(), sta_mac: [0; 6], next_eph: INBOUND_PORT_BASE, isn: 0x1000, log,
             tcp_opened: 0, tcp_refused: 0, tcp_accepted: 0, hostfwd: 0,
             udp_flows: 0, udp_inbound: 0, udp_refused: 0, udp_oversize: 0, udp_evicted: 0, udp_send_errors: 0, bytes_to_host: 0, bytes_to_guest: 0,
@@ -340,6 +355,14 @@ impl Nat {
         self.dns.clear();
     }
 
+    /// Reset the guest half as well as aborting each host transport.
+    pub(crate) fn revoke(&mut self) -> Vec<Vec<u8>> {
+        let frames = self.tcp.iter().filter(|c| matches!(c.state, FlowState::Connecting(_) | FlowState::Connected(_)))
+            .map(|c| c.segment(RST | ACK, &[], c.our_seq)).collect();
+        self.abort_all();
+        frames
+    }
+
     /// A guest DNS query to `dns_ip`. When the transport resolves names itself
     /// (A and AAAA only) the answer comes from `dns_ip` once it has; false means relay the datagram
     /// to `resolver` instead.
@@ -358,6 +381,7 @@ impl Nat {
     #[allow(clippy::too_many_arguments, reason = "packet fields stay explicit at the protocol boundary")]
     pub fn udp_out(&mut self, gmac: &[u8; 6], gip: &[u8; 4], sport: u16, dip: &[u8; 4], reply_src: &[u8; 4],
                    dport: u16, payload: &[u8], now_us: u64) {
+        if self.allowlist.as_ref().is_some_and(|policy| !policy.allows(17, *dip, dport)) { return; }
         if payload.len() > MAX_UDP_PAYLOAD {
             self.udp_oversize += 1;
             if self.log { eprintln!("[nat] UDP {}:{} -> {}:{} dropped: {} bytes", ip(gip), sport, ip(dip), dport, payload.len()); }
@@ -367,6 +391,7 @@ impl Nat {
         let idx = match idx {
             Some(i) => i,
             None => {
+                if self.udp.len() >= self.flow_limit() && self.is_allowlisted() { return; }
                 let Ok(id) = self.transport.udp_open(SocketAddrV4::new(ip(dip), dport)) else { return };
                 self.udp_insert(Udp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
                     reply_src: *reply_src, id, inbound: false, guest_sent: true, last_activity_us: now_us }, now_us);
@@ -410,6 +435,7 @@ impl Nat {
         if off < 20 || off > seg.len() { return Vec::new(); }
         let sport = u16::from_be_bytes([seg[0], seg[1]]);
         let dport = u16::from_be_bytes([seg[2], seg[3]]);
+        if self.allowlist.as_ref().is_some_and(|policy| !policy.allows(6, *dip, dport)) { return Vec::new(); }
         let seq = u32::from_be_bytes(seg[4..8].try_into().unwrap());
         let ack = u32::from_be_bytes(seg[8..12].try_into().unwrap());
         let flags = seg[13];
@@ -417,7 +443,7 @@ impl Nat {
         let window = u16::from_be_bytes([seg[14], seg[15]]);
         let idx = self.tcp.iter().position(|c| c.guest_ip == *gip && c.guest_port == sport && c.dst_port == dport && c.dst_ip == *dip);
         if flags & (SYN | ACK | RST) == SYN && idx.is_none() {
-            let evict = if self.tcp.len() >= MAX_FLOWS {
+            let evict = if self.tcp.len() >= self.flow_limit() {
                 // Finished flows remember final ACKs only while their bounded slots are spare.
                 let Some(i) = self.tcp.iter().position(|c| matches!(c.state, FlowState::TimeWait | FlowState::Closed)) else { return Vec::new() };
                 Some(i)

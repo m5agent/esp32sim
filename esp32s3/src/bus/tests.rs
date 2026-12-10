@@ -2122,3 +2122,96 @@ fn occupying_the_idf_cache_heap_preserves_the_rest_of_the_mmu_page() {
     bus.invalidate_tlb();
     assert_eq!(bus.read32(DBUS_LOW).unwrap(), 0x11223344);
 }
+
+#[test]
+fn cloud_egress_tracks_physical_flash_writes_and_rechecks_on_reset() {
+    use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+    use esp_soc::SocBus as _;
+
+    const SPI1: u32 = 0x6000_2000;
+    // IDF v5.5.5 soc/esp32s3/register/soc/spi_mem_reg.h: CMD, ADDR, USER, USER1,
+    // USER2, MOSI_DLEN and W0. The second sector represents an inactive OTA slot.
+    let protected = 0x1000;
+    let fresh = || {
+        let mut bus = SocBus::new(0x1_0000, 0, [0; 6]);
+        bus.flash[protected] = 0x7f;
+        let digest = esp_periph::sha::sha256(&bus.flash[protected..protected + 0x1000]);
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let m = Measurement::parse(&format!("{protected},4096,{digest}")).unwrap();
+        let watch = FlashWatch::new(vec![m], &bus.flash, None);
+        bus.periph.wifi.link.bind_flash_egress(watch);
+        bus
+    };
+
+    for (command, user_opcode) in [
+        (1 << 25, None), (1 << 24, None), (1 << 23, None), (1 << 22, None),
+        (1 << 18, Some(0x02)), (1 << 18, Some(0x20)), (1 << 18, Some(0x52)),
+        (1 << 18, Some(0xd8)), (1 << 18, Some(0x60)),
+    ] {
+        let mut bus = fresh();
+        bus.write32(SPI1 + 4, protected as u32).unwrap();
+        bus.write32(SPI1 + 0x24, 7).unwrap();
+        bus.write32(SPI1 + 0x58, 0).unwrap();
+        if let Some(opcode) = user_opcode {
+            bus.write32(SPI1 + 0x18, (1 << 31) | (1 << 30) | (1 << 27)).unwrap();
+            bus.write32(SPI1 + 0x1c, 23 << 26).unwrap();
+            bus.write32(SPI1 + 0x20, opcode).unwrap();
+        }
+        bus.write32(SPI1, command).unwrap();
+        assert_ne!(bus.flash[protected], 0x7f, "command {command:#x} {user_opcode:?}");
+        assert_eq!(bus.cloud_egress(), Some(false));
+    }
+
+    for opcode in [0x12u32, 0x21] {
+        let mut octal = fresh();
+        octal.periph.spi1.octal_flash = true;
+        octal.periph.spi1.flash_cr2 = 2;
+        octal.write32(SPI1 + 4, protected as u32).unwrap();
+        let mosi = if opcode == 0x12 { 1 << 27 } else { 0 };
+        octal.write32(SPI1 + 0x18, (1 << 31) | (1 << 30) | mosi).unwrap();
+        octal.write32(SPI1 + 0x1c, 31 << 26).unwrap();
+        octal.write32(SPI1 + 0x20, (15 << 28) | ((!opcode & 255) << 8) | opcode).unwrap();
+        octal.write32(SPI1 + 0x24, 7).unwrap();
+        octal.write32(SPI1 + 0x58, 0).unwrap();
+        octal.write32(SPI1, 1 << 18).unwrap();
+        assert_ne!(octal.flash[protected], 0x7f);
+        assert_eq!(octal.cloud_egress(), Some(false));
+    }
+
+    let mut bus = fresh();
+    let flash_size = bus.flash.len();
+    bus.note_written(SRC_FLASH, flash_size, 0x1000);
+    assert_eq!(bus.cloud_egress(), Some(true));
+    // A legacy write-status consumes WEL only in this model. CPU stores to the
+    // mapped Flash window are read-only. Neither route alters executable bytes.
+    bus.write32(SPI1, 1 << 30).unwrap();
+    bus.write32(SPI1, 1 << 26).unwrap();
+    bus.write32(MMU_TABLE, 0).unwrap();
+    assert!(bus.write32(DBUS_LOW + protected as u32, 0).is_err());
+    assert_eq!(bus.cloud_egress(), Some(true));
+    bus.write_flash(0x2000, &[42]).unwrap();
+    for cause in [esp_periph::RST_SW_SYS, esp_periph::RST_RTCWDT_SYS,
+        esp_periph::RST_SW_CPU, esp_periph::RST_RTCWDT_RTC] {
+        bus.request_reset(cause);
+        bus.reboot([0; 6]);
+        assert_eq!(bus.cloud_egress(), Some(true));
+        // Inject a changed backing byte without a notification to test the
+        // reset digest independently of the SPI write watch.
+        let mut changed = fresh();
+        changed.flash[protected] = 0;
+        changed.request_reset(cause);
+        changed.reboot([0; 6]);
+        assert_eq!(changed.cloud_egress(), Some(false));
+    }
+
+    bus.write_flash(protected, &[0]).unwrap();
+    assert_eq!(bus.cloud_egress(), Some(false));
+    bus.write_flash(protected, &[0x7f]).unwrap();
+    bus.request_reset(esp_periph::RST_SW_SYS);
+    bus.reboot([0; 6]);
+    assert_eq!(bus.cloud_egress(), Some(false));
+    let mut mapped = fresh();
+    mapped.write32(MMU_TABLE, 0).unwrap();
+    mapped.load_bytes(DBUS_LOW + protected as u32, &[0]).unwrap();
+    assert_eq!(mapped.cloud_egress(), Some(false));
+}

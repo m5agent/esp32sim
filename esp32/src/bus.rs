@@ -182,6 +182,7 @@ impl SocBus {
     }
     fn flash_written(&mut self, off: usize, len: usize) {
         if len == 0 { return; }
+        self.periph.wifi.link.flash_written(off, len);
         for slot in 0..128 {
             let entry = self.mmu[0][slot];
             if entry & MMU_INVALID != 0 { continue; }
@@ -657,6 +658,9 @@ impl SocBus {
                 Some((b, o, _)) if o < b.len() => b[o] = v,
                 _ => return Err(format!("load: address {a:#010x} not mapped")),
             }
+            // `memory` reaches the Flash array through the MMU, so a loader byte is a
+            // physical write even where the cache window would refuse one.
+            if let Some(offset) = self.flash_off(a) { self.periph.wifi.link.flash_written(offset, 1); }
         }
         self.written(addr, data.len());
         Ok(())
@@ -842,6 +846,29 @@ mod tests {
         b.write32(0x3ff0_00d0, 0).unwrap();
         b.tick(64);
         assert_eq!(b.periph.wifi.step_calls, 1);
+    }
+
+    /// A loader byte through a mapped window is still a physical Flash write: the grant
+    /// withdraws, the reset re-measure covers the same array, and restoring the byte does not reopen it.
+    #[test]
+    fn mapped_flash_loader_revokes_a_cloud_grant() {
+        use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(MMU_PRO + 77 * 4, 1).unwrap();
+        let offset = b.flash_off(IBUS_LOW).unwrap();
+        let digest: String = esp_periph::sha::sha256(&b.flash[offset..offset + 1])
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        let watch = FlashWatch::new(vec![Measurement::parse(&format!("{offset},1,{digest}")).unwrap()], &b.flash, None);
+        b.periph.wifi.link.bind_flash_egress(watch);
+        b.load_bytes(IBUS_LOW + 1, &[0]).unwrap();
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(true));
+        b.load_bytes(IBUS_LOW, &[0]).unwrap();
+        assert_eq!(b.flash[offset], 0);
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(false));
+        b.flash[offset] = 0xff;
+        esp_soc::SocBus::reboot(&mut b, [0; 6]);
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(false));
     }
 
     #[test]

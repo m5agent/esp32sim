@@ -172,6 +172,27 @@ fn sha256_block(h: &mut [u32; 16], w0: &[u32]) {
     h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
 }
 
+/// SHA-256 of a complete byte slice, using the same compression as the SHA peripheral.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut sha = Sha::new();
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let mut first = true;
+    for block in blocks {
+        sha.hash_block(block, first);
+        first = false;
+    }
+    let mut last = [0; 128];
+    last[..tail.len()].copy_from_slice(tail);
+    last[tail.len()] = 0x80;
+    let end = if tail.len() < 56 { 64 } else { 128 };
+    last[end - 8..end].copy_from_slice(&(bytes.len() as u64 * 8).to_be_bytes());
+    for block in last[..end].as_chunks::<64>().0 {
+        sha.hash_block(block, first);
+        first = false;
+    }
+    std::array::from_fn(|i| sha.h[i / 4].to_be_bytes()[i % 4])
+}
+
 impl Device for Sha {
     fn read(&mut self, off: u32) -> u32 { Sha::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { Sha::write(self, off, v); WriteEffect::NONE }

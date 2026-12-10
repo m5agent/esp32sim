@@ -101,6 +101,7 @@ impl esp_soc::SocBus for SocBus {
     fn take_host_event(&mut self) -> bool { self.periph.radio.take_tx_started() }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
+    fn revalidate_flash_egress(&mut self) { self.periph.wifi_mac.link.revalidate_flash_egress(&self.flash); }
     fn flash_contents(&self) -> &[u8] { &self.flash }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
     /// Copy the RAM segments and map the flash-resident ones through the MMU, as the 2nd-stage
@@ -149,6 +150,7 @@ impl esp_soc::SocBus for SocBus {
 
     /// Digital peripherals re-created; SRAM, the LP domain and the efuses kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.revalidate_flash_egress();
         let cause = self.periph.lpsys.reset_cause;
         if esp_periph::rtc_cntl::cpu_reset_cause(cause) {
             self.periph.lpsys.sw_reset = false;
@@ -230,6 +232,7 @@ impl esp_soc::SocBus for SocBus {
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
     fn set_flash_size(&mut self, bytes: usize) {
+        self.periph.wifi_mac.link.flash_written(0, self.flash.len());
         self.flash = vec![0xff; bytes];
         self.invalidate_flash_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.0.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;

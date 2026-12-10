@@ -207,7 +207,12 @@ impl esp_soc::SocBus for SocBus {
     }
     /// Digital peripherals re-created; L2MEM, TCM, the LP domain, the efuses and the analog
     /// registers behind regi2c kept.
+    fn cloud_egress(&self) -> Option<bool> { self.flash_egress.as_ref().map(|watch| watch.active()) }
+    fn revalidate_flash_egress(&mut self) {
+        if let Some(watch) = &self.flash_egress { watch.revalidate(&self.flash); }
+    }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.revalidate_flash_egress();
         let cause = self.periph.lp.reset_cause;
         let cold = std::mem::take(&mut self.cold_reboot);
         if cold || cause == periph::RST_DEEP_SLEEP { self.l2mem.fill(0); self.tcm.fill(0); self.psram.fill(0); }
@@ -291,6 +296,7 @@ impl esp_soc::SocBus for SocBus {
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
     fn set_flash_size(&mut self, bytes: usize) {
+        if let Some(watch) = &self.flash_egress { watch.written(0, self.flash.len()); }
         self.flash = vec![0xff; bytes];
         self.invalidate_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;

@@ -349,7 +349,9 @@ impl SocBus {
         self.periph.spi1.execute(&mut self.flash, &mut no_psram);
         // Only a program or erase moves the flash version, and only where the MMU shows it.
         if self.periph.spi1.dirty.iter().any(|&(m, off, len)| m == esp_periph::DirtyMem::Flash && self.flash_mapped(off, len)) { self.bump_flash_code(); }
-        self.periph.spi1.dirty.clear();
+        for (mem, off, len) in self.periph.spi1.dirty.drain(..) {
+            if mem == esp_periph::DirtyMem::Flash { self.periph.wifi.link.flash_written(off, len); }
+        }
         self.periph.refresh_work();
     }
 
@@ -358,6 +360,7 @@ impl SocBus {
         let target = self.flash.get_mut(offset..).and_then(|tail| tail.get_mut(..data.len()))
             .ok_or("flash image too large")?;
         target.copy_from_slice(data);
+        self.periph.wifi.link.flash_written(offset, data.len());
         self.bump_flash_code();
         Ok(())
     }
@@ -494,6 +497,9 @@ impl SocBus {
                 Some((buf, off, _)) if off < buf.len() => buf[off] = *b,
                 _ => return Err(format!("load: address {:#010x} not mapped", a)),
             }
+            // `resolve` reaches the Flash array through the MMU, so a loader byte is a
+            // physical write even where the cache window would refuse one.
+            if let Some(offset) = self.flash_off(a) { self.periph.wifi.link.flash_written(offset, 1); }
             self.note_code_store(a, 1);
         }
         Ok(())
@@ -750,6 +756,29 @@ mod tests {
         bus.irq_dirty = false;
         bus.write32(0x6000_000c, 1).unwrap();
         assert!(!bus.irq_dirty, "a new enable still waits");
+    }
+
+    /// A loader byte through a mapped window is still a physical Flash write: the grant
+    /// withdraws, the reset re-measure covers the same array, and restoring the byte does not reopen it.
+    #[test]
+    fn mapped_flash_loader_revokes_a_cloud_grant() {
+        use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(MMU_TABLE, 0).unwrap();
+        let offset = b.flash_off(DBUS_LOW).unwrap();
+        let digest: String = esp_periph::sha::sha256(&b.flash[offset..offset + 1])
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        let watch = FlashWatch::new(vec![Measurement::parse(&format!("{offset},1,{digest}")).unwrap()], &b.flash, None);
+        b.periph.wifi.link.bind_flash_egress(watch);
+        b.load_bytes(DBUS_LOW + 1, &[0]).unwrap();
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(true));
+        b.load_bytes(DBUS_LOW, &[0]).unwrap();
+        assert_eq!(b.flash[offset], 0);
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(false));
+        b.flash[offset] = 0xff;
+        esp_soc::SocBus::reboot(&mut b, [0; 6]);
+        assert_eq!(b.periph.wifi.link.cloud_egress(), Some(false));
     }
 
     /// Queued host input bounds the idle deadline at the next byte time, and a byte store to the TX FIFO keeps RX bytes.

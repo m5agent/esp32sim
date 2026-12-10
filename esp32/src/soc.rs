@@ -150,6 +150,7 @@ impl esp_soc::SocBus for SocBus {
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
         SocBus::load_bytes(self, addr, data)
     }
+    fn revalidate_flash_egress(&mut self) { self.periph.wifi.link.revalidate_flash_egress(&self.flash); }
     fn flash_contents(&self) -> &[u8] { &self.flash }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
         SocBus::write_flash(self, offset, data)
@@ -158,6 +159,7 @@ impl esp_soc::SocBus for SocBus {
         Err("boot from ROM on the classic ESP32".into())
     }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.revalidate_flash_egress();
         self.deep_sleep = false;
         self.light_sleep = false;
         let cause = self.periph.rtc.0.reset_cause;
@@ -341,6 +343,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = f.has("mmio");
     }
     fn set_flash_size(&mut self, bytes: usize) {
+        self.periph.wifi.link.flash_written(0, self.flash.len());
         self.flash = vec![0xff; bytes];
         let cap = bytes.trailing_zeros() as u8;
         self.periph.spi0.0.jedec[2] = cap;

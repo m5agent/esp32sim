@@ -22,7 +22,9 @@ pub struct SpiMem {
     /// esp_rom/patches/esp_rom_spiflash.c:151-214).
     pub addr_msb_aligned: bool,
     pub regs: RegRam,
-    /// (memory, offset, len) ranges the last command wrote, for the bus's page versions
+    /// (memory, offset, len) of every array program/erase, for page versions and Flash policy.
+    /// Status-write commands consume WEL or change the serial protocol. The model does
+    /// not implement status-register remapping or any executable-array write through them.
     pub dirty: Vec<(DirtyMem, usize, usize)>,
     pub w: [u32; 16],
     pub pending_cmd: u32,

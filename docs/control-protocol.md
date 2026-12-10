@@ -95,6 +95,14 @@ egress, or `--wifi SPEC --net restricted` to keep guest packets inside the
 virtual AP, DHCP, DNS and SNTP model with no host NAT or port forwarding.
 `--net none` is the existing spelling of the same isolation.
 `--net diagnostic` adds virtual AP/network tracing with the same isolation.
+`--net allowlist` with `--net-allow` (and, for a measured Flash grant,
+`--net-flash-region`) admits only the launcher-resolved names, addresses and
+ports the grants name. It reports `allowlisted` from `/soc/wifi` and sends
+`{"t":"cloud-egress","active":true|false}` on the same text channel as serial
+output whenever the Flash grant changes, so the owner demultiplexes it beside
+serial, display, audio and stats messages. `false` is final for the lease and
+the runtime has already reset the admitted TCP flows; `true` means every
+measured region still matches.
 Use `--wifi-sta SPEC` for the guest SoftAP and its virtual station. The
 control socket cannot change an isolated session into a NAT session.
 `/soc/wifi` reports the mode, fault state, frame counters and available

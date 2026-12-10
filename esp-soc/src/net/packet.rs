@@ -59,21 +59,24 @@ pub(crate) fn udp_packet(src: &[u8; 4], dst: &[u8; 4], sport: u16, dport: u16, p
 
 /// The question of a DNS query: its name, its type and where the question ends
 /// (the header and the question are `&query[..end]`). None for a response or a malformed query.
-pub(crate) struct DnsQuestion { pub name: String, pub qtype: u16, pub end: usize }
+pub(crate) struct DnsQuestion { pub name: String, pub qtype: u16, pub end: usize, pub internet_hostname: bool }
 
 pub(crate) fn dns_question(q: &[u8]) -> Option<DnsQuestion> {
     if q.len() < 12 || u16::from_be_bytes([q[2], q[3]]) & 0x8000 != 0 { return None; }
     let mut i = 12;
     let mut name = String::new();
+    let mut internet_hostname = q[4..6] == [0, 1] && q[2] & 0x78 == 0;
     while i < q.len() && q[i] != 0 {
         let l = q[i] as usize;
         if l > 63 || i + 1 + l > q.len() { return None; }
         if !name.is_empty() { name.push('.'); }
-        name.push_str(&String::from_utf8_lossy(&q[i + 1..i + 1 + l]));
+        let label = &q[i + 1..i + 1 + l];
+        internet_hostname &= label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        name.push_str(&String::from_utf8_lossy(label));
         i += 1 + l;
     }
     if i + 5 > q.len() { return None; }
-    Some(DnsQuestion { name, qtype: u16::from_be_bytes([q[i + 1], q[i + 2]]), end: i + 5 })
+    Some(DnsQuestion { name, qtype: u16::from_be_bytes([q[i + 1], q[i + 2]]), end: i + 5, internet_hostname: internet_hostname && q[i + 3..i + 5] == [0, 1] })
 }
 
 /// The response to `query` (its header and first question, `dns_question`'s

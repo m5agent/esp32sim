@@ -610,6 +610,38 @@ fn mock_net(mock: &Mock) -> crate::net::VirtualNet {
 }
 
 #[test]
+fn allowlist_dns_and_socket_admission_use_the_same_pins() {
+    let mock = Mock::default();
+    mock.s().resolves = true;
+    let mut net = mock_net(&mock);
+    net.nat.as_mut().unwrap().allowlist = Some(crate::net::allowlist::Allowlist::parse(&[
+        "cloud.example,93.184.215.14,tcp,1883".into(),
+        "cloud.example,93.184.215.14,udp,8888".into(),
+        "unresolved.example".into(),
+    ]).unwrap());
+    for (name, expected) in [("CLOUD.example", REMOTE), ("cloud.example.invalid", net.dns_ip)] {
+        let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(1, name, 1)), 0).remove(0);
+        assert!(frame.ends_with(&expected));
+    }
+    let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(2, "unresolved.example", 1)), 0).remove(0);
+    assert_eq!(&frame[42..50], &[0, 2, 0x81, 0x83, 0, 1, 0, 0]); // NXDOMAIN, zero answers
+    assert!(mock.s().lookups.is_empty());
+    assert!(mock.s().udp_opens.is_empty());
+    let nat = net.nat.as_mut().unwrap();
+    for (dst, port) in [(REMOTE, 443), ([127, 0, 0, 1], 1883), ([1, 1, 1, 1], 1883)] {
+        nat.tcp_in(&[2; 6], &GUEST, &dst, &segment_ports(1024, port, 0, 0, SYN, &[]), 0);
+    }
+    for port in [53, 123, 1883, 8888] {
+        nat.udp_out(&[2; 6], &GUEST, 1024, &REMOTE, &REMOTE, port, b"probe", 0);
+    }
+    for sport in 1024..1035 {
+        nat.tcp_in(&[2; 6], &GUEST, &REMOTE, &segment_ports(sport, 1883, 0, 0, SYN, &[]), 0);
+    }
+    assert_eq!(mock.s().udp_opens, [SocketAddrV4::new(ip(&REMOTE), 8888)]);
+    assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 1883); 8]);
+}
+
+#[test]
 fn a_resolving_transport_answers_dns_from_the_guest_resolver_address() {
     let mock = Mock::default();
     mock.s().resolves = true;
@@ -946,4 +978,46 @@ fn udp_datagrams_over_the_mtu_are_dropped_both_ways() {
     nat.udp_out(&[2; 6], &GUEST, 1235, &[127, 0, 0, 1], &[127, 0, 0, 1], sport, &[0x77; MAX_UDP_PAYLOAD], 3);
     assert_eq!(server.recv_from(&mut buf).unwrap().0, MAX_UDP_PAYLOAD);
     assert_eq!(nat.udp_oversize, 4);
+}
+
+#[test]
+fn revoke_resets_the_guest_tcp_and_aborts_host_transport() {
+    let mock = Mock::default();
+    let mut nat = mock.nat();
+    let (id, _) = open_flow(&mock, &mut nat);
+    nat.tcp_in(&[2; 6], &GUEST, &REMOTE, &segment_ports(1025, 1883, 99, 0, SYN, &[]), 3);
+    let frames = nat.revoke();
+    assert_eq!(frames.iter().map(|f| flags(f)).collect::<Vec<_>>(), [RST | ACK, RST | ACK]);
+    assert_eq!(mock.s().closes, [(id, true), (id + 1, true)]);
+    assert_eq!(nat.tcp_flow_counts().active, 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allowlisted_transport_resets_host_sockets_during_and_after_connect_adoption() {
+    let listener = (19100..19300).find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+        .expect("in-range loopback listener");
+    listener.set_nonblocking(true).unwrap();
+    let std::net::SocketAddr::V4(dst) = listener.local_addr().unwrap() else { unreachable!() };
+    let mut transport = StdTransport::allowlisted();
+
+    for adopt in [false, true] {
+        let flow = transport.tcp_connect(dst).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut peer = loop {
+            match listener.accept() {
+                Ok((peer, _)) => break peer,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("allowlisted socket did not connect: {error}"),
+            }
+        };
+        if adopt { assert_eq!(transport.tcp_state(flow), Connect::Open); }
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        transport.tcp_close(flow, true);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap_err().kind(), ErrorKind::ConnectionReset);
+        assert_eq!(transport.tcp_state(flow), Connect::Failed(ErrorKind::NotConnected));
+    }
 }

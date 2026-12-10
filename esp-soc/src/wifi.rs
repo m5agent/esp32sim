@@ -547,6 +547,7 @@ pub struct StationLink {
     net: Option<crate::net::VirtualNet>,
     /// the host relays raw Ethernet (`set_ethernet_relay`) instead of the virtual network answering
     relay: bool,
+    flash_watch: Option<crate::net::flash_watch::FlashWatch>,
     /// Ethernet frames the station sent, for the network or the relay
     eth_tx: Vec<Vec<u8>>,
     /// Ethernet frames for the station, from the network or the relay
@@ -635,6 +636,41 @@ impl StationLink {
         net.local_ntp = local_ntp;
         Ok(())
     }
+    pub fn bind_flash_egress(&mut self, watch: crate::net::flash_watch::FlashWatch) {
+        self.flash_watch = Some(watch);
+        self.enforce_flash_egress();
+    }
+
+    pub fn cloud_egress(&self) -> Option<bool> {
+        self.flash_watch.as_ref().map(|watch| watch.active())
+    }
+
+    pub fn flash_written(&mut self, offset: usize, size: usize) {
+        if let Some(watch) = &self.flash_watch {
+            watch.written(offset, size);
+            self.enforce_flash_egress();
+        }
+    }
+
+    pub fn revalidate_flash_egress(&mut self, flash: &[u8]) {
+        if let Some(watch) = &self.flash_watch {
+            watch.revalidate(flash);
+            self.enforce_flash_egress();
+        }
+    }
+
+    /// Drop queued pinned DNS answers as well as removing socket admission.
+    pub fn enforce_flash_egress(&mut self) {
+        if self.cloud_egress() != Some(false) { return; }
+        let Some(net) = self.net.as_mut() else { return };
+        if !net.nat.as_ref().is_some_and(|nat| nat.is_allowlisted()) { return; }
+        if let Some(mut nat) = net.nat.take() {
+            let active = nat.tcp_flow_counts().active;
+            self.eth_rx = nat.revoke();
+            eprintln!("[emu] cloud egress revoked: executable_flash_modified (active TCP flows reset: {active})");
+        }
+    }
+
     /// What a guest reboot keeps: the host's access point, network and relay mode. The queues, the
     /// pacing and the counts start again. The NAT's flows belonged to the old
     /// guest's sockets, so they are aborted.
@@ -642,7 +678,7 @@ impl StationLink {
         let mut net = self.net;
         if let Some(nat) = net.as_mut().and_then(|net| net.nat.as_mut()) { nat.abort_all(); }
         let sta = self.sta.map(|mut s| { s.restart(); s });
-        StationLink { espnow: self.espnow.map(|_| Box::default()), aps: self.aps, net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
+        StationLink { flash_watch: self.flash_watch, espnow: self.espnow.map(|_| Box::default()), aps: self.aps, net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
     }
 
     /// Record every Ethernet frame the station sends and receives into `tap`.
@@ -692,7 +728,9 @@ impl StationLink {
     pub fn network_mode(&self) -> &'static str {
         if self.sta.is_some() { "softap" }
         else if self.relay { "relay" }
-        else if self.net.as_ref().is_some_and(|net| net.nat.is_some()) { "nat" }
+        else if let Some(nat) = self.net.as_ref().and_then(|net| net.nat.as_ref()) {
+            if nat.is_allowlisted() { "allowlist" } else { "nat" }
+        }
         else if self.diagnostic { "diagnostic" }
         else if self.net.is_some() { "restricted" }
         else if self.air { "diagnostic" }
@@ -954,6 +992,7 @@ impl StationLink {
     /// The network behind the access point answers what the station sent at once and reads the
     /// host's sockets every `NET_POLL_US`. Nothing to do in relay mode: the host has the frames.
     pub fn net_step(&mut self, now_us: u64) {
+        self.enforce_flash_egress();
         if self.relay || self.link_disabled || self.radio_disabled { return; }
         let sta = self.current().map(|i| self.aps[i].sta)
             .or_else(|| self.aps.iter().map(|ap| ap.sta).find(|m| *m != [0; 6]));

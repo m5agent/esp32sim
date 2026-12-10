@@ -101,6 +101,7 @@ impl Coproc {
     /// Run the C6 to the last of its cycles at or before `ns`, stopping where a data phase the
     /// host started hands its descriptors back. A chip in reset or stopped stays where it is.
     pub fn advance_to(&mut self, ns: u64) {
+        self.m.bus.periph.wifi_mac.link.enforce_flash_egress();
         let target = c6_cycle_of_ns(ns);
         if self.faults.wedged {
             self.m.bus.sdio_apply_all();
