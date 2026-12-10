@@ -25,9 +25,37 @@ impl Measurement {
         Ok(Self { bytes: start..end, digest })
     }
 
-    /// The trusted ESP-Hosted radio image has no guest filesystem.
-    pub fn entire_flash(flash: &[u8]) -> Self {
-        Self { bytes: 0..flash.len(), digest: esp_periph::sha::sha256(flash) }
+    fn from_flash(flash: &[u8], bytes: Range<usize>) -> Option<Self> {
+        let digest = esp_periph::sha::sha256(flash.get(bytes.clone())?);
+        Some(Self { bytes, digest })
+    }
+
+    /// The native launcher loads a trusted ESP-Hosted image at the standard
+    /// C6 offsets. Protect its executable regions, leaving PHY calibration/NVS writable.
+    pub fn hosted_radio(flash: &[u8]) -> Vec<Self> {
+        const TABLE: usize = 0x8000;
+        const ENTRY: usize = 32;
+        // ESP-IDF esp_partition_info_t, components/bootloader_support/include/esp_flash_partitions.h.
+        let Some(table) = flash.get(TABLE..TABLE + 0xc00) else { return Vec::new() };
+        let Some(boot) = Self::from_flash(flash, 0..TABLE + 4096) else { return Vec::new() };
+        let mut regions = vec![boot];
+        let mut apps = 0;
+        for entry in table.as_chunks::<ENTRY>().0 {
+            match u16::from_le_bytes([entry[0], entry[1]]) {
+                0xffff | 0xebeb if apps > 0 => return regions,
+                0x50aa => {}
+                _ => return Vec::new(),
+            }
+            let (kind, subtype) = (entry[2], entry[3]);
+            if !matches!(kind, 0 | 2 | 3) && (kind, subtype) != (1, 0) { continue; }
+            let start = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
+            let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let Some(end) = start.checked_add(size).filter(|_| size > 0) else { return Vec::new() };
+            let Some(measurement) = Self::from_flash(flash, start..end) else { return Vec::new() };
+            regions.push(measurement);
+            apps += usize::from(kind == 0);
+        }
+        Vec::new()
     }
 }
 
@@ -78,15 +106,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_radio_allows_calibration_writes_and_protects_ota_state_and_slots() {
+        let mut flash = vec![0xff; 0x5_0000];
+        for (index, (kind, subtype, start, size)) in [
+            (1u8, 2u8, 0x9000u32, 0x1000u32), (1, 0, 0xa000, 0x2000),
+            (0, 0, 0x10000, 0x10000), (0, 0x10, 0x20000, 0x10000),
+        ].into_iter().enumerate() {
+            let len = 32;
+            let offset = 0x8000 + len * index;
+            let entry = &mut flash[offset..offset + len];
+            entry[..4].copy_from_slice(&[0xaa, 0x50, kind, subtype]);
+            entry[4..8].copy_from_slice(&start.to_le_bytes());
+            entry[8..12].copy_from_slice(&size.to_le_bytes());
+        }
+        let watched = Measurement::hosted_radio(&flash);
+        assert_eq!(watched.len(), 4);
+        for (offset, expected) in [(0x9000, true), (0x8000, false), (0xa000, false), (0x20000, false)] {
+            let watch = FlashWatch::new(watched.clone(), &flash, None);
+            watch.written(offset, 1);
+            assert_eq!(watch.active(), expected);
+        }
+    }
+
+    #[test]
     fn measurements_fail_closed_and_hosted_chips_share_revocation() {
         let flash = [0xff; 16];
-        let main = FlashWatch::new(vec![Measurement::entire_flash(&flash)], &flash, None);
-        let c6 = FlashWatch::new(vec![Measurement::entire_flash(&flash)], &flash, Some(main.grant()));
+        let main = FlashWatch::new(vec![Measurement::from_flash(&flash, 0..flash.len()).unwrap()], &flash, None);
+        let c6 = FlashWatch::new(vec![Measurement::from_flash(&flash, 0..flash.len()).unwrap()], &flash, Some(main.grant()));
         assert!(main.active() && c6.active());
         c6.revalidate(&flash[..15]);
         assert!(!main.active() && !c6.active());
 
-        let watch = FlashWatch::new(vec![Measurement::entire_flash(&flash)], &[0xff; 15], None);
+        let watch = FlashWatch::new(vec![Measurement::from_flash(&flash, 0..flash.len()).unwrap()], &[0xff; 15], None);
         assert!(!watch.active());
         assert!(!FlashWatch::new(vec![], &flash, None).active());
     }

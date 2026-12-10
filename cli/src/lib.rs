@@ -568,7 +568,7 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
     if let Some(watch) = flash_egress_watch(&p4.bus, o) {
         use esp_soc::net::flash_watch::{FlashWatch, Measurement};
         let flash = c6.bus.flash_contents();
-        let radio = FlashWatch::new(vec![Measurement::entire_flash(flash)], flash, Some(watch.grant()));
+        let radio = FlashWatch::new(Measurement::hosted_radio(flash), flash, Some(watch.grant()));
         c6.bus.periph.wifi_mac.link.bind_flash_egress(radio);
         p4.bus.flash_egress = Some(watch);
     }
