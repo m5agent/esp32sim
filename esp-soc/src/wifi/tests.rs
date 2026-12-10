@@ -1509,7 +1509,7 @@ fn monitor_probe_is_one_frame_from_an_offline_virtual_station() {
     assert_eq!(&frame[16..22], &[0xff; 6]);
     assert_eq!(&frame[24..], b"\x00\x0dm5-fixture-07\x01\x01\x82");
     assert_eq!(link.rx_meta(&frame), (1, -40));
-    assert_eq!(link.rx_match(&frame), (1 << 31) | (1 << 28));
+    assert_eq!(link.rx_match(&frame), 1 << 28);
     assert_eq!(link.next_rx(100_000, false), None);
     let mut rebooted = link.surviving_reboot();
     assert_eq!(rebooted.next_rx(100_000, false), None);

@@ -1941,6 +1941,35 @@ fn wifi_rx_ctrl_carries_a_nearby_networks_channel_and_rssi() {
     }
 }
 
+/// `rx_ctrl` word 0 bit 31 is the sniffer interface's match, not an address match: silicon sets it
+/// on every frame received while promiscuous reception is on and leaves it clear otherwise
+/// (`docs/evidence/wifi-softap-rx-match`, four chips). libpp's `wDev_ProcessRxSucData` (IDF
+/// 87912cd291) calls `wDev_SnifferRxData` only with it set, so a promiscuous guest sees nothing
+/// without it. `hal_sniffer_enable` sets WDEV+0xe4 bit 15.
+#[test]
+fn wifi_rx_ctrl_bit_31_follows_promiscuous_reception() {
+    const DESC: u32 = 0x3fc9_0300;
+    const BUF: u32 = 0x3fc9_0400;
+    const SNIFFER: u32 = 0x6003_30e4;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.periph.wifi.link.attach(Some(esp_soc::wifi::VirtualAp::new(
+        esp_soc::wifi::ApConfig::parse("ssid=demo,chan=1").unwrap(), false)), None);
+    let mut frame = vec![0u8; 24];
+    frame[0] = 0x40;                                                     // probe request
+    frame[4..10].fill(0xff);
+    frame[16..22].fill(0xff);
+    for (sniffer, bit31) in [(false, 0u32), (true, 1u32 << 31), (false, 0u32)] {
+        bus.write32(SNIFFER, if sniffer { 1 << 15 } else { 0 }).unwrap();
+        bus.write32(DESC, (1 << 31) | 0xfff).unwrap();                     // owner DMA, size 4095
+        bus.write32(DESC + 4, BUF).unwrap();
+        bus.write32(DESC + 8, 0).unwrap();
+        bus.periph.wifi.rx_next = DESC & 0xf_ffff;
+        bus.wifi_rx_deliver(&frame, 1234);
+        assert_eq!(bus.read32(BUF).unwrap() & (1 << 31), bit31, "sniffer {sniffer}");
+        assert_eq!(bus.read32(BUF).unwrap() & 0xf000_0000, bit31 | (1 << 28), "address match stays");
+    }
+}
+
 /// EX254: a register write first delivers the deferred device time, then leaves the tick
 /// budget its own post-write state derives (the flush inside the write no longer refreshes
 /// it; the write's closing refresh does). The board deadline is absolute, so the budget also

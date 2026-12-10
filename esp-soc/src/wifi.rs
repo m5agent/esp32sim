@@ -805,12 +805,11 @@ impl StationLink {
     /// point's address slot on silicon (docs/evidence/wifi-softap-rx-match). Measured under
     /// emulation with `examples/wifi-softap`: with bits 28 and 29 both set, the S3's access point
     /// (ESP-IDF v5.5.4) never answered the station's authentication; with bit 29 alone the S3, C3
-    /// and C6 (v5.5.4) and the S31 (v6.1) take the station and lease it an address.
+    /// and C6 (v5.5.4) and the S31 (v6.1) take the station and lease it an address. Bit 31 is the
+    /// sniffer interface's match, not an address match: the chip's bus adds it while promiscuous
+    /// reception is on (`WifiMac::sniffer`, measured on four chips in
+    /// `docs/evidence/wifi-softap-rx-match`).
     pub fn rx_match(&self, frame: &[u8]) -> u32 {
-        // The S3 libpp at IDF 87912cd291 gates wDev_SnifferRxData on word 0
-        // bit 31. This fixture's only RX is a broadcast Probe Request from
-        // the probe-only station, so its descriptor carries the sniffer flag.
-        if self.sta.as_ref().is_some_and(|s| s.probe_only()) { return (1 << 31) | (1 << 28); }
         let to_ap = self.sta.as_ref().is_some_and(|s| s.bssid() != [0; 6] && frame.get(4..10) == Some(&s.bssid()[..]));
         if to_ap { 1 << 29 } else if frame.get(4).is_some_and(|a| a & 1 == 1) { 1 << 28 } else { (1 << 28) | (1 << 29) }
     }

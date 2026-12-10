@@ -197,6 +197,14 @@ within the first seconds. Not compared with silicon on these chips. `examples/wi
 for each is pinned by `wifi_softap_s3`, `wifi_softap_c3`, `wifi_softap_c6` (the console and counts
 as on the classic) and `wifi_softap_s31_mosaico` (the firmware's lines).
 
+Bit 31 is the sniffer interface's match, not an address match: silicon sets it on every frame
+received while promiscuous reception is on and clears it otherwise (a broadcast beacon read without
+promiscuous reception is `0x111b20ad`). `wDev_ProcessRxSucData` calls `wDev_SnifferRxData` only with
+it set, so a promiscuous guest sees nothing without it. `hal_sniffer_enable` sets WDEV+0xe4 bit 15
+and `hal_sniffer_disable` clears it; the S3 bus reads that bit and adds bit 31 to every frame it
+delivers (`WifiMac::sniffer`). The C3, C6 and S31 buses still leave it clear, since none of their
+promiscuous paths has been run.
+
 ## Scope
 
 Getting *unmodified* firmware to "joined + internet" meant walking the blob's state machine to

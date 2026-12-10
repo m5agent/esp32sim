@@ -779,11 +779,14 @@ impl SocBus {
         let (chan, rssi, log) = { let link = &self.periph.wifi.link; let (c, r) = link.rx_meta(frame); (c as u32, r, link.rx_log()) };
         let mut b = Vec::with_capacity(total);
         // rx_ctrl word 0 (silicon: a real broadcast beacon reads 0x111b20ad — bit 28 set, signed rssi in the low
-        // byte). The address-match bits say which interface the frame is for (`StationLink::rx_match`): a frame
-        // the hardware accepted because addr1 is our unicast MAC must carry the unicast-match bit (29) too, or
-        // wDev_IndicateFrame drops it as "not for me".
+        // byte, bit 31 clear without promiscuous reception). The address-match bits say which interface the
+        // frame is for (`StationLink::rx_match`): a frame the hardware accepted because addr1 is our unicast
+        // MAC must carry the unicast-match bit (29) too, or wDev_IndicateFrame drops it as "not for me".
+        // Bit 31 is the sniffer interface's match: libpp's wDev_ProcessRxSucData calls wDev_SnifferRxData only
+        // with it set, and silicon sets it on every frame received while promiscuous reception is on.
         let fm = self.periph.wifi.link.rx_match(frame);
-        let w0: u32 = fm | (rssi as u8 as u32);   // rssi as the network reports it (`rx_meta`), 1 Mbps, legacy
+        let sniffer: u32 = if self.periph.wifi.sniffer() { 1 << 31 } else { 0 };
+        let w0: u32 = fm | sniffer | (rssi as u8 as u32);   // rssi as the network reports it (`rx_meta`), 1 Mbps, legacy
         let w2: u32 = (chan << 16) | (chan << 20);                                        // channel, secondary
         let w5: u32 = 0xa6;                                                                // noise floor -90
         let w11: u32 = ((frame.len() + 4) as u32 & 0xfff) | (0 << 24);                    // sig_len (incl. FCS), rx_state OK
