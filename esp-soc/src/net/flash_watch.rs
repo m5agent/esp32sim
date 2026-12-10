@@ -32,6 +32,12 @@ impl Measurement {
 
     /// The native launcher loads a trusted ESP-Hosted image at the standard
     /// C6 offsets. Protect its executable regions, leaving PHY calibration/NVS writable.
+    /// The OTA selection sector is boot state, not code: every application slot below is
+    /// measured, so selecting one cannot introduce unmeasured code. A C6 image without a
+    /// factory partition starts with erased otadata, and IDF v5.4.2's bootloader then
+    /// selects ota_0 by writing that sector (`set_actual_ota_seq`,
+    /// components/bootloader_support/src/bootloader_utility.c), as silicon does; treating
+    /// that write as a tamper would withdraw the grant on every such boot.
     pub fn hosted_radio(flash: &[u8]) -> Vec<Self> {
         const TABLE: usize = 0x8000;
         const ENTRY: usize = 32;
@@ -46,8 +52,8 @@ impl Measurement {
                 0x50aa => {}
                 _ => return Vec::new(),
             }
-            let (kind, subtype) = (entry[2], entry[3]);
-            if !matches!(kind, 0 | 2 | 3) && (kind, subtype) != (1, 0) { continue; }
+            let kind = entry[2];
+            if !matches!(kind, 0 | 2 | 3) { continue; }
             let start = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]) as usize;
             let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
             let Some(end) = start.checked_add(size).filter(|_| size > 0) else { return Vec::new() };
@@ -106,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosted_radio_allows_calibration_writes_and_protects_ota_state_and_slots() {
+    fn hosted_radio_allows_calibration_and_boot_selection_and_protects_slots() {
         let mut flash = vec![0xff; 0x5_0000];
         for (index, (kind, subtype, start, size)) in [
             (1u8, 2u8, 0x9000u32, 0x1000u32), (1, 0, 0xa000, 0x2000),
@@ -120,12 +126,36 @@ mod tests {
             entry[8..12].copy_from_slice(&size.to_le_bytes());
         }
         let watched = Measurement::hosted_radio(&flash);
-        assert_eq!(watched.len(), 4);
-        for (offset, expected) in [(0x9000, true), (0x8000, false), (0xa000, false), (0x20000, false)] {
+        assert_eq!(watched.len(), 3);
+        // NVS, PHY and the OTA selection sector are writable; the boot sector and both app
+        // slots are executable Flash. An erased-otadata first boot writes 0xa000 as IDF does.
+        for (offset, expected) in [(0x9000, true), (0x8000, false), (0xa000, true), (0x20000, false)] {
             let watch = FlashWatch::new(watched.clone(), &flash, None);
             watch.written(offset, 1);
             assert_eq!(watch.active(), expected);
         }
+    }
+
+    #[test]
+    fn a_bootloaders_ota_selection_keeps_a_shared_grant_until_code_changes() {
+        // Tab5: the P4 and its ESP-Hosted C6 share one grant (cli/src/lib.rs run_cosim_on).
+        let mut c6 = vec![0xff; 0x4_0000];
+        for (index, (kind, subtype, start, size)) in [
+            (1u8, 2u8, 0x9000u32, 0x1000u32), (1, 0, 0xa000, 0x2000),
+            (0, 0, 0x10000, 0x10000), (0, 0x10, 0x20000, 0x10000),
+        ].into_iter().enumerate() {
+            let entry = &mut c6[0x8000 + 32 * index..0x8020 + 32 * index];
+            entry[..4].copy_from_slice(&[0xaa, 0x50, kind, subtype]);
+            entry[4..8].copy_from_slice(&start.to_le_bytes());
+            entry[8..12].copy_from_slice(&size.to_le_bytes());
+        }
+        let flash = [0xff; 16];
+        let p4 = FlashWatch::new(vec![Measurement::from_flash(&flash, 0..flash.len()).unwrap()], &flash, None);
+        let radio = FlashWatch::new(Measurement::hosted_radio(&c6), &c6, Some(p4.grant()));
+        radio.written(0xa000, 0x1000);   // bootloader: erase the sector, write ota_seq
+        assert!(p4.active() && radio.active());
+        radio.written(0x10000, 1);       // an application slot byte
+        assert!(!p4.active() && !radio.active());
     }
 
     #[test]
