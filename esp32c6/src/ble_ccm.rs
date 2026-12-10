@@ -13,6 +13,21 @@ pub(crate) struct Cipher {
 }
 
 impl Cipher {
+    pub(crate) fn from_ll_halves(
+        mut ltk: [u8; 16], skd_c: [u8; 8], skd_p: [u8; 8], iv_c: [u8; 4], iv_p: [u8; 4],
+    ) -> Self {
+        // Core Vol 6 Part B §5.1.3.1. LL octets are least significant first.
+        let mut skd = [0; 16];
+        skd[..8].copy_from_slice(&skd_c);
+        skd[8..].copy_from_slice(&skd_p);
+        skd.reverse();
+        ltk.reverse();
+        let mut iv = [0; 8];
+        iv[..4].copy_from_slice(&iv_c);
+        iv[4..].copy_from_slice(&iv_p);
+        Self { key: aes_block(&ltk, &skd, false), iv }
+    }
+
     fn nonce(self, counter: u64, central_to_peripheral: bool) -> [u8; 13] {
         let mut nonce = [0; 13];
         nonce[..5].copy_from_slice(&(counter & COUNTER_MASK).to_le_bytes()[..5]);
@@ -96,6 +111,32 @@ fn xor_prefix(block: &mut [u8; 16], bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_core_encryption_start_and_data_vectors() {
+        // Bluetooth Core 6.2, Vol 6 Part C §1, encryption sample data.
+        let cipher = Cipher::from_ll_halves(
+            0x4c68384139f574d836bcf34e9dfb01bfu128.to_le_bytes(),
+            0xacbdcedfe0f10213u64.to_le_bytes(),
+            0x0213243546576879u64.to_le_bytes(),
+            0xbadcab24u32.to_le_bytes(),
+            0xdeafbabeu32.to_le_bytes(),
+        );
+        assert_eq!(cipher.key, 0x99ad1b5226a37e3e058e3b8e27c2c666u128.to_be_bytes());
+        assert_eq!(cipher.iv, 0xdeafbabe_badcab24u64.to_le_bytes());
+        assert_eq!(cipher.seal(0, true, 0x0f, &[6]), [0x9f, 0xcd, 0xa7, 0xf4, 0x48]);
+        assert_eq!(cipher.seal(0, false, 0x07, &[6]), [0xa3, 0x4c, 0x13, 0xa4, 0x15]);
+        for (direction, header, plain, encrypted) in [
+            (true, 0x0e, b"\x17\0cdefghijklmnopq1234567890",
+             "7a70d66415226df26b17839a060405596bd6564f796b5b9ce6ff32f75a6d33"),
+            (false, 0x06, b"\x17\x0076543210ABCDEFGHIJKLMNOPQ",
+             "f38881e7bd94c9c369b9a66846dd4786aa8c39ce540d0dae3adcdf89b96088"),
+        ] {
+            let encrypted = esp_soc::web::hex_decode(encrypted).unwrap();
+            assert_eq!(cipher.seal(1, direction, header, plain), encrypted);
+            assert_eq!(cipher.open(1, direction, header, &encrypted).as_deref(), Some(plain.as_slice()));
+        }
+    }
 
     #[test]
     fn matches_independent_128_bit_ccm_vector_and_rejects_a_wrong_key() {

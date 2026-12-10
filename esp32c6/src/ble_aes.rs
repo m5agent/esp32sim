@@ -65,6 +65,10 @@ impl CcmDma {
         self.length + if self.encrypt { 0 } else { MIC_LEN }
     }
 
+    pub(crate) fn peripheral_rx_counter(&self) -> Option<u64> {
+        (!self.encrypt && self.central_to_peripheral).then_some(self.counter)
+    }
+
     pub(crate) fn transform(&self, input: &[u8]) -> Option<Vec<u8>> {
         if self.encrypt {
             Some(self.cipher.seal(self.counter, self.central_to_peripheral, self.header, input))

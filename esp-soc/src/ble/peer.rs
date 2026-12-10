@@ -151,6 +151,13 @@ impl std::str::FromStr for Command {
         match parts.as_slice() {
             ["connect"] => return Ok(Self::Connect),
             ["central-stop"] => return Ok(Self::CentralStop),
+            // Public test data, shared with examples/c3-ble-server on C6.
+            ["encrypt-test-bond"] => return Ok(Self::EncryptLtk(std::array::from_fn(|i| i as u8))),
+            ["encrypt-test-bond", "mismatch"] => {
+                let mut key = std::array::from_fn(|i| i as u8);
+                key[0] ^= 1;
+                return Ok(Self::EncryptLtk(key));
+            }
             ["encrypt-ltk", key] => {
                 let key = crate::web::hex_decode(key).and_then(|b| b.try_into().ok())
                     .ok_or("encrypt-ltk requires 32 hexadecimal digits")?;

@@ -339,11 +339,16 @@ impl SocBus {
         let request = self.periph.ble_aes.ccm_transaction();
         let Some(offset) = request.source.checked_sub(SRAM_LOW).map(|o| o as usize) else { return };
         let Some(input) = self.sram.get(offset..offset + request.input_length()) else { return };
+        let rx_counter = request.peripheral_rx_counter();
         let Some(output) = request.transform(input) else {
             self.periph.ble_aes.ccm_complete(false);
+            if let Some(counter) = rx_counter { self.periph.ble_mac.ccm_received(request.source, counter, false); }
             return;
         };
-        if self.sram_store(request.destination, &output) { self.periph.ble_aes.ccm_complete(true); }
+        if self.sram_store(request.destination, &output) {
+            self.periph.ble_aes.ccm_complete(true);
+            if let Some(counter) = rx_counter { self.periph.ble_mac.ccm_received(request.source, counter, true); }
+        }
     }
 
     /// Sixteen bytes of HP SRAM for a DMA engine, or `None` when the whole block is not there.

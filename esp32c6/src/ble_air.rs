@@ -143,6 +143,7 @@ pub(crate) struct Central {
     sequence: Sequence,
     outgoing: VecDeque<Vec<u8>>,
     sent_data: bool,
+    sent_encrypted: bool,
     read: Option<UuidRead>,
     security: Security,
     version_sent: bool,
@@ -159,13 +160,30 @@ const IVM: [u8; 4] = [0xa0, 0xa1, 0xa2, 0xa3];
 enum Security {
     #[default]
     Clear,
-    WaitingForKey([u8; 16]),
-    WaitingForStart(Cipher),
-    Encrypted {
-        cipher: Cipher,
-        tx_counter: u64,
-        rx_counter: u64,
-    },
+    WaitingForEncResponse([u8; 16]),
+    WaitingForStartRequest(Cipher),
+    WaitingForStartResponse(EncryptedLink),
+    Encrypted(EncryptedLink),
+}
+
+#[derive(Clone, Copy)]
+struct EncryptedLink {
+    cipher: Cipher,
+    tx_counter: u64,
+    rx_counter: u64,
+}
+
+impl Security {
+    fn encrypted_link(&mut self) -> Option<&mut EncryptedLink> {
+        match self {
+            Self::WaitingForStartResponse(link) | Self::Encrypted(link) => Some(link),
+            _ => None,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        !matches!(self, Self::Clear | Self::Encrypted(_))
+    }
 }
 
 #[derive(Default)]
@@ -206,6 +224,7 @@ impl Central {
             sequence: Sequence::default(),
             outgoing,
             sent_data: false,
+            sent_encrypted: false,
             read: None,
             security: Security::Clear,
             version_sent: false,
@@ -232,15 +251,14 @@ impl Central {
         let queued = self.outgoing.front();
         let mut pdu = queued.cloned().unwrap_or_else(|| vec![1, 0]);
         pdu[0] = self.sequence.header(pdu[0]);
-        if let Security::Encrypted {
-            cipher, tx_counter, ..
-        } = self.security
-        {
-            if pdu.len() > 2 {
-                let body = cipher.seal(tx_counter, true, pdu[0], &pdu[2..]);
+        let mut encrypted = false;
+        if pdu.len() > 2 {
+            if let Some(link) = self.security.encrypted_link() {
+                let body = link.cipher.seal(link.tx_counter, true, pdu[0], &pdu[2..]);
                 pdu.truncate(2);
                 pdu[1] = body.len() as u8;
                 pdu.extend_from_slice(&body);
+                encrypted = true;
             }
         }
         let frame = Frame::transmit(channel, DATA_ACCESS_ADDRESS, DATA_CRC, self.anchor, &pdu);
@@ -248,6 +266,7 @@ impl Central {
             return None;
         }
         self.sent_data = queued.is_some();
+        self.sent_encrypted = encrypted;
         self.sequence.sent = true;
         self.anchor += INTERVAL_US;
         self.unmapped = (self.unmapped + HOP) % 37;
@@ -258,13 +277,16 @@ impl Central {
         if !matches!(self.security, Security::Clear) {
             return Err("BLE link encryption is already active or pending".into());
         }
+        if self.read.is_some() || self.stopping || self.stopped {
+            return Err("BLE link is busy or disconnected".into());
+        }
         // Zero Rand and EDIV select the fixture's pre-provisioned LTK.
         let mut body = vec![3];
         body.extend_from_slice(&[0; 10]);
         body.extend_from_slice(&SKDM);
         body.extend_from_slice(&IVM);
         self.control(&body);
-        self.security = Security::WaitingForKey(ltk);
+        self.security = Security::WaitingForEncResponse(ltk);
         Ok(())
     }
 
@@ -280,6 +302,9 @@ impl Central {
     }
 
     pub(crate) fn start_read(&mut self, read: UuidRead) -> Result<(), String> {
+        if self.security.pending() || self.stopping || self.stopped {
+            return Err("BLE link is busy or disconnected".into());
+        }
         if self.read.is_some() {
             return Err("a BLE read is already pending".into());
         }
@@ -308,38 +333,38 @@ impl Central {
         let mut pdu = frame.receive(frame.channel, DATA_ACCESS_ADDRESS, DATA_CRC)?;
         let fresh_packet = ((pdu[0] >> 3) & 1) == self.sequence.nesn;
         let mut mic = None;
-        if let Security::Encrypted {
-            cipher, rx_counter, ..
-        } = &mut self.security
-        {
-            if pdu.len() > 2 {
+        // The peripheral can repeat its clear START_ENC_REQ if the central's
+        // first encrypted response has not reached it. The same SN must be
+        // acknowledged without advancing a CCM counter.
+        let repeated_start_request = matches!(self.security, Security::WaitingForStartResponse(_))
+            && !fresh_packet && pdu[0] & 3 == 3 && pdu[1..] == [1, 5];
+        if pdu.len() > 2 && !repeated_start_request {
+            if let Some(link) = self.security.encrypted_link() {
                 let packet_counter = if fresh_packet {
-                    *rx_counter
+                    link.rx_counter
                 } else {
-                    rx_counter.checked_sub(1)?
+                    link.rx_counter.checked_sub(1)?
                 };
-                let Some(body) = cipher.open(packet_counter, false, pdu[0], &pdu[2..]) else {
+                let Some(body) = link.cipher.open(packet_counter, false, pdu[0], &pdu[2..]) else {
                     self.stopped = true;
-                    return Some(format!(
-                        "[ble-ccm] peer MIC failure counter={packet_counter}"
-                    ));
+                    return Some(format!("[ble-ccm] peer MIC failure counter={packet_counter} reason=0x3d"));
                 };
                 if fresh_packet {
-                    *rx_counter += 1;
+                    link.rx_counter += 1;
                 }
                 pdu.truncate(2);
                 pdu[1] -= MIC_LEN as u8;
                 pdu.extend_from_slice(&body);
-                mic = Some(format!(
-                    "[ble-ccm] peer MIC verified counter={packet_counter}"
-                ));
+                mic = Some(packet_counter);
             }
         }
         let (fresh, ack) = self.sequence.receive(pdu[0]);
         if ack && self.sent_data {
             let sent = self.outgoing.pop_front()?;
-            if let Security::Encrypted { tx_counter, .. } = &mut self.security {
-                *tx_counter += 1;
+            if self.sent_encrypted {
+                if let Some(link) = self.security.encrypted_link() {
+                    link.tx_counter += 1;
+                }
             }
             if sent.starts_with(&[3, 2, 2]) {
                 self.stopped = true;
@@ -352,32 +377,43 @@ impl Central {
             3 => match *pdu.get(2)? {
                 2 => self.stopped = true,
                 8 | 0x0e => self.control(&[9, 1, 0, 0, 0, 0, 0, 0, 0]),
-                7 | 9 | 0x0d | 0x11 => (),
-                4 if pdu.len() == 15 => {
-                    if let Security::WaitingForKey(mut ltk) = self.security {
-                        let mut skd = [0; 16];
-                        skd[..8].copy_from_slice(&SKDM);
-                        skd[8..].copy_from_slice(&pdu[3..11]);
-                        skd.reverse();
-                        ltk.reverse(); // LL octet order to the AES block order.
-                        let key = esp_periph::crypto::aes_block(&ltk, &skd, false);
-                        let mut iv = [0; 8];
-                        iv[..4].copy_from_slice(&IVM);
-                        iv[4..].copy_from_slice(&pdu[11..]);
-                        self.security = Security::WaitingForStart(Cipher { key, iv });
+                7 | 9 => (),
+                0x0d | 0x11 => {
+                    let reason = match pdu[2..] {
+                        [0x0d, reason] | [0x11, 3, reason] => Some(reason),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason.filter(|_| self.security.pending()) {
+                        self.security = Security::Clear;
+                        return Some(format!("[ble-encryption] LL_ENC_REQ rejected reason=0x{reason:02x}"));
                     }
                 }
-                5 => {
-                    if let Security::WaitingForStart(cipher) = self.security {
-                        self.security = Security::Encrypted {
-                            cipher,
-                            tx_counter: 0,
-                            rx_counter: 0,
-                        };
+                4 if pdu.len() == 15 => {
+                    if let Security::WaitingForEncResponse(ltk) = self.security {
+                        let cipher = Cipher::from_ll_halves(
+                            ltk, SKDM, pdu[3..11].try_into().unwrap(),
+                            IVM, pdu[11..15].try_into().unwrap(),
+                        );
+                        self.security = Security::WaitingForStartRequest(cipher);
+                    }
+                }
+                5 if pdu.len() == 3 => {
+                    // Core Vol 6 Part B §5.1.3.1: the peripheral sends the
+                    // clear request. The central's response is encrypted with
+                    // counter zero. Data remains gated until the peer responds.
+                    if let Security::WaitingForStartRequest(cipher) = self.security {
+                        self.security = Security::WaitingForStartResponse(EncryptedLink {
+                            cipher, tx_counter: 0, rx_counter: 0,
+                        });
                         self.control(&[6]);
                     }
                 }
-                6 => (),
+                6 if pdu.len() == 3 => {
+                    if let Security::WaitingForStartResponse(link) = self.security {
+                        self.security = Security::Encrypted(link);
+                        return Some("[ble-encryption] started peer START_ENC_RSP MIC verified counter=0".into());
+                    }
+                }
                 0x0c if !self.version_sent => {
                     self.version_sent = true;
                     self.control(&[0x0c, 9, 0xff, 0xff, 0, 0]);
@@ -402,9 +438,10 @@ impl Central {
                     }
                     Ok(ReadStep::Value(value)) => {
                         return Some(format!(
-                            "[ble-att] value={} text={:?}",
+                            "[ble-att] value={} text={:?}{}",
                             esp_soc::ble::peer::hex(&value),
-                            String::from_utf8_lossy(&value)
+                            String::from_utf8_lossy(&value),
+                            mic.map_or_else(String::new, |counter| format!(" MIC verified counter={counter}"))
                         ));
                     }
                     Err(error) => return Some(format!("[ble-att] {error}")),
@@ -412,6 +449,77 @@ impl Central {
             }
             _ => (),
         }
-        mic
+        mic.map(|counter| format!("[ble-ccm] peer MIC verified counter={counter}"))
+    }
+}
+
+#[cfg(test)]
+mod central_tests {
+    use super::*;
+
+    const LTK: [u8; 16] = [0x12; 16];
+    const SKDP: [u8; 8] = [0x23; 8];
+    const IVP: [u8; 4] = [0x34; 4];
+
+    fn next(central: &mut Central) -> Vec<u8> {
+        let channel = central.unmapped;
+        central.next_frame(central.anchor, central.anchor + 1000, channel)
+            .unwrap().receive(channel, DATA_ACCESS_ADDRESS, DATA_CRC).unwrap()
+    }
+
+    fn reply(central: &mut Central, pdu: &[u8]) -> Option<String> {
+        central.receive(&Frame::transmit(5, DATA_ACCESS_ADDRESS, DATA_CRC, 0, pdu))
+    }
+
+    fn wait_for_start_response() -> (Central, Cipher) {
+        let mut central = Central::new(0);
+        assert_eq!(next(&mut central)[2], 8);
+        reply(&mut central, &[0x07, 9, 9, 1, 0, 0, 0, 0, 0, 0, 0]);
+        central.start_encryption(LTK).unwrap();
+        let enc_req = next(&mut central);
+        assert_eq!(&enc_req[1..13], &[23, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut enc_rsp = vec![0x0b, 13, 4];
+        enc_rsp.extend_from_slice(&SKDP);
+        enc_rsp.extend_from_slice(&IVP);
+        assert!(reply(&mut central, &enc_rsp).is_none());
+        assert!(matches!(central.security, Security::WaitingForStartRequest(_)));
+        assert_eq!(next(&mut central), [1, 0]);
+        let read = UuidRead::new([0; 16], [0; 16]);
+        assert!(central.start_read(read).is_err());
+        assert!(reply(&mut central, &[0x07, 1, 5]).is_none());
+
+        let cipher = Cipher::from_ll_halves(LTK, SKDM, SKDP, IVM, IVP);
+        let response = next(&mut central);
+        assert_eq!(response[1], 5);
+        assert_eq!(cipher.open(0, true, response[0], &response[2..]), Some(vec![6]));
+        assert!(reply(&mut central, &[0x07, 1, 5]).is_none());
+        assert_eq!(next(&mut central), response);
+        (central, cipher)
+    }
+
+    #[test]
+    fn central_requires_both_start_responses_before_encrypted_att() {
+        let (mut central, cipher) = wait_for_start_response();
+        assert!(central.start_read(UuidRead::new([0; 16], [0; 16])).is_err());
+        let mut final_rsp = vec![0x0b, 5];
+        final_rsp.extend(cipher.seal(0, false, final_rsp[0], &[6]));
+        assert!(reply(&mut central, &final_rsp).unwrap().contains("started"));
+        assert!(reply(&mut central, &final_rsp).is_none());
+
+        central.start_read(UuidRead::new([0; 16], [0; 16])).unwrap();
+        let att_req = next(&mut central);
+        let att = cipher.open(1, true, att_req[0], &att_req[2..]).unwrap();
+        assert_eq!(att[4], 6); // ATT Find By Type Value Request
+    }
+
+    #[test]
+    fn central_stops_on_a_start_response_with_the_wrong_key() {
+        let (mut central, mut wrong_cipher) = wait_for_start_response();
+        wrong_cipher.key[0] ^= 1;
+        let mut final_rsp = vec![0x0b, 5];
+        final_rsp.extend(wrong_cipher.seal(0, false, final_rsp[0], &[6]));
+        assert!(reply(&mut central, &final_rsp).unwrap().contains("MIC failure counter=0 reason=0x3d"));
+        assert!(central.next_frame(central.anchor, central.anchor + 1000, central.unmapped).is_none());
+        assert!(central.start_read(UuidRead::new([0; 16], [0; 16])).is_err());
     }
 }
