@@ -9,6 +9,7 @@
 //! answers everything on the local subnet.
 
 pub(crate) mod packet;
+pub mod allowlist;
 use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
 
 /// `epoch=S` as `--wifi` and `--net` take it: seconds since 1970, at most 32 bits of them
@@ -109,6 +110,17 @@ impl VirtualNet {
         }
         let mut sip = [0u8; 4]; sip.copy_from_slice(&p[12..16]);
         let mut dip = [0u8; 4]; dip.copy_from_slice(&p[16..20]);
+        // Scoped guest DNS and SNTP never enter the host transport.
+        if let Some(policy) = self.nat.as_ref().and_then(|nat| nat.allowlist.as_ref()) {
+            match proto {
+                17 if be16(&body[2..4]) == 53 => return self.dns(&body[8..], src, &sip, &dip, be16(&body[0..2])),
+                17 if be16(&body[2..4]) == 123 && dip == self.dns_ip =>
+                    return self.ntp(&body[8..], src, &sip, &dip, be16(&body[0..2])),
+                6 if body.len() >= 20 && body[13] & 0x12 == 0x02
+                    && !policy.allows(6, dip, be16(&body[2..4])) => return self.tcp_reject(body, src, &sip, &dip),
+                _ => {}
+            }
+        }
         match proto {
             17 if body.len() >= 8 && be16(&body[2..4]) == 67 => self.dhcp(&body[8..], src),
             17 if body.len() >= 8 && self.local_ntp && be16(&body[2..4]) == 123 => self.ntp(&body[8..], src, &sip, &dip, be16(&body[0..2])),
@@ -208,10 +220,14 @@ impl VirtualNet {
     fn dns(&mut self, q: &[u8], src: &[u8; 6], sip: &[u8; 4], dip: &[u8; 4], sport: u16) -> Vec<Vec<u8>> {
         let Some(question) = dns_question(q) else { return Vec::new() };
         let qtype = question.qtype;
-        let r = dns_reply(&q[..question.end], qtype, &[self.dns_ip], 60, 0);
+        let static_answer = [self.dns_ip];
+        let pinned = self.nat.as_ref().and_then(|nat| nat.allowlist.as_ref())
+            .filter(|_| question.internet_hostname).map(|policy| policy.answers(&question.name));
+        let answers = pinned.as_deref().filter(|addresses| !addresses.is_empty()).unwrap_or(&static_answer);
+        let r = dns_reply(&q[..question.end], qtype, answers, 60, 0);
         self.dns_answers += 1;
         if self.log { eprintln!("[net] DNS {} {} -> {}", question.name, if qtype == 1 { "A" } else { "AAAA" },
-                                if qtype == 1 { format!("{}.{}.{}.{}", self.dns_ip[0], self.dns_ip[1], self.dns_ip[2], self.dns_ip[3]) } else { "(none)".into() }); }
+                                if qtype == 1 { std::net::Ipv4Addr::from(answers[0]).to_string() } else { "(none)".into() }); }
         let udp = udp_packet(dip, sip, 53, sport, &r);
         vec![self.frame(src, 0x0800, &ip_packet(17, dip, sip, &udp))]
     }
@@ -253,7 +269,7 @@ impl VirtualNet {
         r.extend_from_slice(&[0x50, 0x14, 0, 0, 0, 0, 0, 0]);            // RST|ACK
         let c = transport_checksum(dip, sip, 6, &r).to_be_bytes(); r[16] = c[0]; r[17] = c[1];
         self.tcp_rejects += 1;
-        if self.log { eprintln!("[net] TCP {}.{}.{}.{}:{} -> refused (no NAT backend yet)", dip[0], dip[1], dip[2], dip[3], dport); }
+        if self.log { eprintln!("[net] TCP {}.{}.{}.{}:{} -> refused (no permitted TCP route)", dip[0], dip[1], dip[2], dip[3], dport); }
         vec![self.frame(src, 0x0800, &ip_packet(6, dip, sip, &r))]
     }
 }

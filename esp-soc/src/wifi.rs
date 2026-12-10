@@ -692,7 +692,9 @@ impl StationLink {
     pub fn network_mode(&self) -> &'static str {
         if self.sta.is_some() { "softap" }
         else if self.relay { "relay" }
-        else if self.net.as_ref().is_some_and(|net| net.nat.is_some()) { "nat" }
+        else if let Some(nat) = self.net.as_ref().and_then(|net| net.nat.as_ref()) {
+            if nat.is_allowlisted() { "allowlist" } else { "nat" }
+        }
         else if self.diagnostic { "diagnostic" }
         else if self.net.is_some() { "restricted" }
         else if self.air { "diagnostic" }

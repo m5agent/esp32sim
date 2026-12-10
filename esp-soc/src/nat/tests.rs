@@ -610,6 +610,35 @@ fn mock_net(mock: &Mock) -> crate::net::VirtualNet {
 }
 
 #[test]
+fn allowlist_dns_and_socket_admission_use_the_same_pins() {
+    let mock = Mock::default();
+    mock.s().resolves = true;
+    let mut net = mock_net(&mock);
+    net.nat.as_mut().unwrap().allowlist = Some(crate::net::allowlist::Allowlist::parse(&[
+        "cloud.example,93.184.215.14,tcp,1883".into(),
+        "cloud.example,93.184.215.14,udp,8888".into(),
+    ]).unwrap());
+    for (name, expected) in [("CLOUD.example", REMOTE), ("cloud.example.invalid", net.dns_ip)] {
+        let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(1, name, 1)), 0).remove(0);
+        assert!(frame.ends_with(&expected));
+    }
+    assert!(mock.s().lookups.is_empty());
+    assert!(mock.s().udp_opens.is_empty());
+    let nat = net.nat.as_mut().unwrap();
+    for (dst, port) in [(REMOTE, 443), ([127, 0, 0, 1], 1883), ([1, 1, 1, 1], 1883)] {
+        nat.tcp_in(&[2; 6], &GUEST, &dst, &segment_ports(1024, port, 0, 0, SYN, &[]), 0);
+    }
+    for port in [53, 123, 1883, 8888] {
+        nat.udp_out(&[2; 6], &GUEST, 1024, &REMOTE, &REMOTE, port, b"probe", 0);
+    }
+    for sport in 1024..1035 {
+        nat.tcp_in(&[2; 6], &GUEST, &REMOTE, &segment_ports(sport, 1883, 0, 0, SYN, &[]), 0);
+    }
+    assert_eq!(mock.s().udp_opens, [SocketAddrV4::new(ip(&REMOTE), 8888)]);
+    assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 1883); 8]);
+}
+
+#[test]
 fn a_resolving_transport_answers_dns_from_the_guest_resolver_address() {
     let mock = Mock::default();
     mock.s().resolves = true;

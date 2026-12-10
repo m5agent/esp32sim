@@ -38,6 +38,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --wifi ssid=…,psk=…   a virtual access point with DHCP, DNS, NTP and NAT to the host network");
     eprintln!("  --wifi-sta ssid=…,psk=…   a virtual station that joins the guest's own access point (not the P4)");
     eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
+    eprintln!("  --net allowlist --net-allow NAME,IP,tcp|udp,PORT  fixed IPv4 DNS/egress grants (repeatable; needs --wifi)");
     eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi)");
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
     eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");
@@ -172,6 +173,7 @@ pub struct Opts {
     pub wifi_sta: Option<String>,
     /// whether `--net` was given, which `--wifi-sta` refuses: it configures `--wifi`'s network
     pub net_given: bool,
+    pub net_allow: Vec<String>,
     pub lora_peer: Option<(u16, u16)>,
     pub cap: Option<String>, pub cap_peer: Option<(u16, u16)>,
     pub board: String, pub wifi: Vec<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub hostfwd: Vec<String>, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
@@ -265,6 +267,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
                 if full { i += 1; o.ble_full = true; } else { o.ble = true; }
             },
             "--net" => { o.net = next(); o.net_given = true; }
+            "--net-allow" => o.net_allow.push(next()),
             "--port-a-unit" => {
                 if o.port_a_unit.replace(next()).is_some() {
                     usage_error("--port-a-unit accepts one attachment");
@@ -381,6 +384,12 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         if matches!(o.chip.as_str(), "p4" | "esp32p4") && o.coproc.is_none() { usage_error("--wifi-sta: the P4 needs a WiFi co-processor (--coproc)"); }
     }
     if !o.hostfwd.is_empty() && !matches!(o.net.split(',').next(), Some("nat" | "user")) { usage_error("--hostfwd requires --net nat"); }
+    if o.net.split(',').next() == Some("allowlist") {
+        if o.wifi.is_empty() { usage_error("--net allowlist requires --wifi"); }
+        if let Err(e) = esp_soc::net::allowlist::Allowlist::parse(&o.net_allow) {
+            usage_error(&format!("--net-allow: {e}"));
+        }
+    } else if !o.net_allow.is_empty() { usage_error("--net-allow requires --net allowlist"); }
     for spec in &o.hostfwd {
         if let Err(e) = esp_soc::nat::HostFwdSpec::parse(spec) { usage_error(&format!("--hostfwd: {e}")); }
     }
@@ -734,7 +743,7 @@ fn fault_label(f: &cosim::Fault) -> String {
 /// `user`); `epoch` fixes the virtual network's clock (its SNTP answers) at power-on.
 /// Each `--wifi` spec is one joinable access point; the first one's `epoch` (or `--net`'s) is the
 /// network's clock.
-fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -> (Vec<esp_soc::wifi::ApConfig>, Option<esp_soc::nat::Nat>) {
+fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String], allow: &[String]) -> (Vec<esp_soc::wifi::ApConfig>, Option<esp_soc::nat::Nat>) {
     let mut cfgs = esp_soc::wifi::ApConfig::parse_all(specs).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
     let (mode, opts) = net.split_once(',').unwrap_or((net, ""));
     for kv in opts.split(',').filter(|kv| !kv.is_empty()) {
@@ -745,8 +754,8 @@ fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -
     }
     let nat = match mode {
         "nat" | "user" => true,
-        "none" | "restricted" | "diagnostic" => false,
-        _ => usage_error("--net expects nat, user, none, restricted or diagnostic"),
+        "none" | "restricted" | "diagnostic" | "allowlist" => false,
+        _ => usage_error("--net expects nat, user, none, restricted, allowlist or diagnostic"),
     };
     for cfg in &cfgs {
         eprintln!("[emu] virtual AP '{}' bssid {} channel {} ({})", cfg.ssid, esp_soc::wifi::mac_str(&cfg.bssid), cfg.channel, if cfg.psk.is_some() { "WPA2-PSK" } else { "open" });
@@ -766,6 +775,13 @@ fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -
         let mut nat = esp_soc::nat::Nat::with_transport(net_log, Box::new(transport));
         nat.hostfwd = hostfwd.len() as u64;
         nat
+    }).or_else(|| {
+        (mode == "allowlist").then(|| {
+            let policy = esp_soc::net::allowlist::Allowlist::parse(allow)
+                .unwrap_or_else(|e| usage_error(&format!("--net-allow: {e}")));
+            eprintln!("[emu] session-scoped IPv4 egress allowlist enabled");
+            esp_soc::nat::Nat::new_allowlisted(net_log, policy)
+        })
     });
     let net = esp_soc::net::VirtualNet::new(false);   // its fixed addresses, for the line below
     eprintln!("[emu] virtual network: station {}.{}.{}.{}, gateway {}.{}.{}.{} (DHCP, ARP, ICMP, DNS, NTP)", net.sta_ip[0], net.sta_ip[1], net.sta_ip[2], net.sta_ip[3], net.gw_ip[0], net.gw_ip[1], net.gw_ip[2], net.gw_ip[3]);
@@ -774,7 +790,7 @@ fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -
 
 /// Every `--wifi` access point, and the network behind them, on the bus's air.
 fn attach_wifi<B: SocBus>(bus: &mut B, o: &Opts, net_log: bool) {
-    let (cfgs, nat) = wifi_config(&o.wifi, &o.net, net_log, &o.hostfwd);
+    let (cfgs, nat) = wifi_config(&o.wifi, &o.net, net_log, &o.hostfwd, &o.net_allow);
     let mut cfgs = cfgs.into_iter();
     let first = cfgs.next().expect("at least one --wifi");
     bus.attach_wifi(first, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
