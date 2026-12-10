@@ -257,6 +257,24 @@ fn a_reboot_keeps_the_host_side_only() {
     assert_eq!((l.tx_frames(), l.rx_frames(), l.rx_dropped(), l.tx_dropped()), (0, 0, 0, 0), "counts start again");
 }
 
+#[test]
+fn a_reboot_drops_the_station_that_was_joined() {
+    let mut l = two_ap_link();
+    let bssid = l.aps()[0].cfg.bssid;
+    join(&mut l, bssid, 0);
+    assert_eq!(l.aps()[0].state, StaState::Associated);
+    l.aps[0].queue.push(AirFrame { at_us: 0, frame: vec![0x80; 24] });
+    let mut l = l.surviving_reboot();
+    assert_eq!(l.aps()[0].state, StaState::Idle, "the association does not outlive the guest's MAC");
+    assert_eq!(l.aps()[0].sta, [0; 6]);
+    assert!(l.aps()[0].queue.is_empty(), "nothing queued for the old station survives");
+    assert_eq!(l.aps()[0].cfg.bssid, bssid, "the access point and its configuration stay");
+    assert_eq!(l.aps().len(), 2);
+    // the fresh station authenticates and associates as on a first boot
+    join(&mut l, bssid, 1_000_000);
+    assert_eq!(l.aps()[0].state, StaState::Associated);
+}
+
 // ------------------------------------------------------------------ networks around the station
 
 fn nearby() -> Vec<BeaconAp> {

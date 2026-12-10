@@ -166,13 +166,21 @@ fn relay_bounds_mode_changes_and_reset() {
         bus.set_ethernet_relay(false).unwrap();
         bus.set_ethernet_relay(true).unwrap();
         bus.receive_ethernet_frame(&[0; 14]).unwrap();
-        bus.reboot(STA);
-        bus.receive_ethernet_frame(&[0; 14]).unwrap();
         for _ in 0..65 {
             transmit(&mut *bus, ram, mac, c6, &discover());
             bus.tick(cycles);
         }
-        assert_eq!(bus.take_ethernet_frames().len(), 64);
+        assert_eq!(bus.take_ethernet_frames().len(), 64, "the guest-to-host relay queue stays bounded");
+        bus.reboot(STA);
+        bus.receive_ethernet_frame(&[0; 14]).unwrap();
+        // The rebooted station dropped its association; frames it sends before
+        // authenticating again are not relayed.
+        for _ in 0..65 {
+            transmit(&mut *bus, ram, mac, c6, &discover());
+            bus.tick(cycles);
+        }
+        bus.flush_ticks();
+        assert!(bus.take_ethernet_frames().is_empty(), "an unassociated station is not relayed");
     }
 }
 
@@ -213,15 +221,21 @@ fn s3_reboot_preserves_the_host_ap_and_network() {
     net.gw_ip = [10, 1, 2, 3]; net.dhcp_acks = 7;
     net.nat = Some(esp_soc::nat::Nat::new(false));
     bus.periph.wifi.link.attach(Some(ap()), Some(net)); bus.refresh_tick_budget();
+    let (bssid, ssid) = {
+        let ap = bus.periph.wifi.link.ap().unwrap();
+        (ap.cfg.bssid, ap.cfg.ssid.clone())
+    };
     bus.reboot(STA);
     let ap = bus.periph.wifi.link.ap().expect("AP survives reboot");
-    assert_eq!(ap.sta, STA); assert_eq!(ap.state, StaState::Associated);
+    assert_eq!((ap.cfg.bssid, ap.cfg.ssid.as_str()), (bssid, ssid.as_str()), "the host AP config survives");
+    assert_eq!(ap.state, StaState::Idle, "the rebooted station must authenticate again");
+    assert_eq!(ap.sta, [0; 6], "the old association does not outlive the guest's MAC");
     let net = bus.periph.wifi.link.net().expect("network survives reboot");
     assert_eq!(net.gw_ip, [10, 1, 2, 3]); assert_eq!(net.dhcp_acks, 7); assert!(net.nat.is_some());
     transmit(&mut bus, 0x3fc90000, 0x60033000, false, &discover());
     bus.tick(240_000); bus.flush_ticks();
     assert!(bus.periph.wifi.link.eth_tx_pending() == 0);
-    assert_eq!(bus.periph.wifi.link.ap().unwrap().stats.2, 1);
+    assert_eq!(bus.periph.wifi.link.ap().unwrap().stats.2, 0, "data before re-association is not relayed");
 }
 
 #[test]

@@ -59,6 +59,8 @@ fn the_efuse_hands_the_phy_to_otg_when_software_does_not_choose() {
 fn a_chip_reset_keeps_the_usb_cable_and_the_phy_owner() {
     let mut b = bus();
     powered(&mut b);
+    // A chip (digital-core) reset, not a power cycle: the RTC domain and SRAM stay.
+    b.periph.rtc.reset_cause = esp_periph::RST_SW_SYS;
     b.write32(RTC_USB_CONF, 1 << 20 | 1 << 19).unwrap();
     assert!(connected(&mut b));
     esp_soc::SocBus::reboot(&mut b, [0; 6]);

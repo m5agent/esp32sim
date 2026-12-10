@@ -298,6 +298,13 @@ impl VirtualAp {
         }
         (self.cfg.channel, -40)
     }
+    /// What a guest reboot keeps of an access point: its configuration. The station that was
+    /// joined is gone with the guest's MAC, so the association it held and anything still queued
+    /// for it do not survive; a fresh station authenticates and associates as on a first boot.
+    fn surviving_reboot(mut self) -> Self {
+        self.state = StaState::Idle; self.sta = [0; 6]; self.aid = 1; self.queue.clear();
+        self.seq = 0; self.pn = 0; self.wpa.state = WpaState::Idle; self
+    }
     fn send(&mut self, at_us: u64, frame: Vec<u8>) {
         if self.log { let d = describe(&frame); if d.contains("auth") || d.contains("assoc") || d.contains("888e") { eprintln!("[wifi] AP -> {}  hex={:02x?}", d, frame); } else { eprintln!("[wifi] AP -> {} (t+{} us)", d, at_us); } }
         self.queue.push(AirFrame { at_us, frame });
@@ -678,7 +685,7 @@ impl StationLink {
         let mut net = self.net;
         if let Some(nat) = net.as_mut().and_then(|net| net.nat.as_mut()) { nat.abort_all(); }
         let sta = self.sta.map(|mut s| { s.restart(); s });
-        StationLink { flash_watch: self.flash_watch, espnow: self.espnow.map(|_| Box::default()), aps: self.aps, net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
+        StationLink { flash_watch: self.flash_watch, espnow: self.espnow.map(|_| Box::default()), aps: self.aps.into_iter().map(VirtualAp::surviving_reboot).collect(), net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
     }
 
     /// Record every Ethernet frame the station sends and receives into `tap`.
