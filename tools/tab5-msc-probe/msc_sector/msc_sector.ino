@@ -8,6 +8,7 @@ static bool done;
 
 static void client_event(const usb_host_client_event_msg_t *msg, void *) {
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) address = msg->new_dev.address;
+    if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) Serial0.println("MSC_REMOVED");
 }
 
 static void library(void *) {
