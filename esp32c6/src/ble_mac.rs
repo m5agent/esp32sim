@@ -107,6 +107,8 @@ struct State {
     peer: Option<ble_air::Central>,
     peripheral: ble_air::Sequence,
     tx_descriptor: Option<u32>,
+    acknowledged_tx: Option<u32>,
+    software_rx_source: Option<u32>,
     rx_counter: u64,
     realtime: (u32, u32),
     pending_read: Option<esp_soc::ble::peer::UuidRead>,
@@ -230,12 +232,30 @@ impl BleMac {
             }
             _ => {
                 return Err(
-                    "C6 full BLE supports connect, disconnect, central-stop and read-uuid".into(),
+                    "C6 full BLE supports connect, disconnect, central-stop, encrypt-ltk, encrypt-test-bond and read-uuid".into(),
                 );
             }
         }
         Ok(())
     }
+    pub(crate) fn ccm_received(&mut self, source: u32, counter: u64, authenticated: bool) {
+        let Some(s) = self.state.as_mut() else { return };
+        // IDF v5.5.5 r_ble_lll_conn_decrypt_cipher_data authenticates the
+        // first START_ENC_RSP through the AES DMA before enabling link RX.
+        // Match the packet in the guest RX buffer before advancing its counter.
+        if s.software_rx_source != Some(source & PTR_MASK) {
+            return;
+        }
+        s.software_rx_source = None;
+        if authenticated {
+            s.rx_counter = counter + 1;
+        }
+        if s.observe {
+            let result = if authenticated { "verified" } else { "failure" };
+            Self::note(&mut self.trace, format!("[ble-ccm] controller DMA MIC {result} counter={counter}"));
+        }
+    }
+
     pub(crate) fn pending_commands(&self) -> usize {
         self.state.as_ref().map_or(0, |s| {
             usize::from(s.connect)
@@ -365,7 +385,7 @@ impl BleMac {
         freq: u32,
         counter: Option<u64>,
         realtime: &mut (u32, u32),
-    ) -> Option<()> {
+    ) -> Option<u32> {
         let link = dma(mem.bytes, link_ptr, 52)?;
         let mut rx_ptr = word(link, 8);
         if usize::from(pdu[1]) > ((rx_ptr >> 20) & 0xff) as usize {
@@ -414,7 +434,7 @@ impl BleMac {
         mem.write((link_ptr & PTR_MASK) + 8, &cursor.to_le_bytes());
         mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
         realtime.1 = cursor & PTR_MASK;
-        Some(())
+        Some((buffer_ptr & PTR_MASK) + 30) // payload after 28 bytes of metadata and the LL header
     }
 
     fn link_cipher(sram: &[u8], ptr: u32) -> Option<Cipher> {
@@ -423,6 +443,25 @@ impl BleMac {
             key: link[52..68].try_into().unwrap(),
             iv: link[28..36].try_into().unwrap(),
         })
+    }
+
+    fn staged_tx(mem: &mut Dma<'_>, link_ptr: u32, cursor: u32, acknowledged: Option<u32>) -> Option<u32> {
+        let mut tx = cursor & PTR_MASK;
+        // IDF v5.5.5 r_ble_lll_get_txed_buffer leaves the tail as a sentinel
+        // after extracting its completed buffer. Follow the chain once the
+        // guest appends a new buffer. Bound traversal of guest-owned links.
+        for _ in 0..64 {
+            let desc = dma(mem.bytes, tx, 8)?;
+            let payload = word(desc, 4) & PTR_MASK;
+            if Some(tx) != acknowledged && payload != 0 && payload != tx - 4 {
+                if tx != cursor & PTR_MASK {
+                    mem.write(link_ptr, &((cursor & !PTR_MASK) | tx).to_le_bytes());
+                }
+                return Some(tx);
+            }
+            tx = word(desc, 0) & PTR_MASK;
+        }
+        None
     }
 
     fn data_packet(sram: &[u8], ptr: u32) -> Option<(Vec<u8>, u64)> {
@@ -443,7 +482,10 @@ impl BleMac {
         };
         let next = word(tx, 0) & PTR_MASK;
         let cursor = (word(link, 0) & !PTR_MASK) | if next == 0 { tx_ptr } else { next };
-        let flags = word(link, 20) | TX_IDLE;
+        // With no successor the cursor still names the completed tail.
+        // IDF v5.5.5 r_ble_lll_get_txed_buffer uses !TX_IDLE to copy its
+        // transmitted buffer out and leave an empty insertion sentinel.
+        let flags = if next == 0 { word(link, 20) & !TX_IDLE } else { word(link, 20) | TX_IDLE };
         mem.write((link_ptr & PTR_MASK) + 20, &flags.to_le_bytes());
         mem.write(link_ptr, &cursor.to_le_bytes());
         realtime.0 = cursor & PTR_MASK;
@@ -518,6 +560,8 @@ impl BleMac {
                     }
                     s.peripheral = ble_air::Sequence::default();
                     s.tx_descriptor = None;
+                    s.acknowledged_tx = None;
+                    s.software_rx_source = None;
                     s.rx_counter = 0;
                     s.peer = Some(peer);
                     Self::end(s, due, 0);
@@ -573,7 +617,7 @@ impl BleMac {
                         mem.write((link_ptr & PTR_MASK) + 16, &flags.to_le_bytes());
                         Self::note(
                             &mut self.trace,
-                            format!("[ble-ccm] controller MIC failure counter={counter}"),
+                            format!("[ble-ccm] controller MIC failure counter={counter} reason=0x3d"),
                         );
                         Self::end(s, due, FIRST_RX);
                         return false;
@@ -583,20 +627,38 @@ impl BleMac {
                     pdu.extend_from_slice(&body);
                 }
                 let (fresh, ack) = s.peripheral.receive(pdu[0]);
-                if fresh {
-                    if Self::receive(mem, link_ptr, &pdu, tick, freq, Some(s.rx_counter), &mut s.realtime).is_some()
-                    {
+                // The controller acknowledges Empty PDUs in the link engine.
+                // They do not consume a receive DMA buffer or enter CCM.
+                if fresh && pdu[1] != 0 {
+                    if let Some(source) = Self::receive(
+                        mem, link_ptr, &pdu, tick, freq, Some(s.rx_counter), &mut s.realtime,
+                    ) {
                         if encrypted {
+                            if observe {
+                                let llid = pdu[0] & 3;
+                                let opcode = match llid {
+                                    3 => pdu.get(2),
+                                    2 if pdu.get(4..6) == Some(&[4, 0]) => pdu.get(6),
+                                    _ => None,
+                                };
+                                if let Some(opcode) = opcode {
+                                    Self::note(&mut self.trace, format!(
+                                        "[ble-ccm] controller MIC verified counter={} llid={llid} opcode={opcode:02x}",
+                                        s.rx_counter
+                                    ));
+                                }
+                            }
                             s.rx_counter += 1;
+                        } else {
+                            s.software_rx_source = Some(source);
                         }
                     } else {
                         s.peripheral.nesn ^= 1;
                     }
                 }
-                if ack {
-                    if let Some(tx) = s.tx_descriptor.take() {
-                        Self::acknowledge_tx(mem, link_ptr, tx, &mut s.realtime);
-                    }
+                if let Some(tx) = s.tx_descriptor.take_if(|_| ack) {
+                    Self::acknowledge_tx(mem, link_ptr, tx, &mut s.realtime);
+                    s.acknowledged_tx = Some(tx);
                 }
                 let link = dma(mem.bytes, link_ptr, 52).unwrap();
                 // ble_single_conn_write_back records SN, NESN and sync time in
@@ -616,18 +678,18 @@ impl BleMac {
             }
             Event::PeripheralSend { channel, start } => {
                 let link = dma(mem.bytes, link_ptr, 52).unwrap();
-                let crc = word(link, 36) & 0xff_ffff;
+                let link_security = word(link, 36);
+                let crc = link_security & 0xff_ffff;
                 let aa = word(link, 48);
                 let tx = if s.peripheral.sent {
                     s.tx_descriptor
                 } else {
-                    // The guest stages the next TX buffer in link state +0;
-                    // the high bits are flags, not ownership. A buffer without
-                    // a payload pointer has nothing to send yet.
-                    let tx = word(link, 0) & PTR_MASK;
-                    let tx = dma(mem.bytes, tx, 8)
-                        .filter(|desc| word(desc, 4) & PTR_MASK != 0)
-                        .map(|_| tx);
+                    let cursor = word(link, 0);
+                    let tx = Self::staged_tx(mem, link_ptr, cursor, s.acknowledged_tx);
+                    if let Some(tx) = tx {
+                        s.acknowledged_tx = None;
+                        s.realtime.0 = tx;
+                    }
                     s.tx_descriptor = tx;
                     tx
                 };
@@ -642,7 +704,7 @@ impl BleMac {
                 pdu[0] = s.peripheral.header(llid);
                 // The guest writes direction enables, IV and session key to
                 // the link state and the counter to each TX DMA buffer.
-                if pdu.len() > 2 && word(link, 36) & TX_ENCRYPT != 0 {
+                if pdu.len() > 2 && link_security & TX_ENCRYPT != 0 {
                     if let Some(cipher) = Self::link_cipher(mem.bytes, link_ptr) {
                         let body = cipher.seal(counter, false, pdu[0], &pdu[2..]);
                         pdu.truncate(2);

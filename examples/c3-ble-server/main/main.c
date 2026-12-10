@@ -84,6 +84,16 @@ static void advertise(void)
     assert(ble_gap_adv_start(address_type, NULL, BLE_HS_FOREVER, &params, gap, NULL) == 0);
     puts("server: advertising");
 }
+static void synced(void)
+{
+#ifdef CONFIG_IDF_TARGET_ESP32C6
+    // IDF v5.5.5 NimBLE initializes the default store during host startup
+    // (ble_hs_pvcy_ensure_started). Install the fixture after that setup.
+    ble_hs_cfg.store_read_cb = read_test_bond;
+#endif
+    advertise();
+}
+
 static void host(void *arg)
 {
     (void)arg;
@@ -101,12 +111,11 @@ void app_main(void)
 #ifdef CONFIG_IDF_TARGET_ESP32C6
     // The isolated virtual central starts encryption with the pre-provisioned
     // bond: enable LE security so the host answers LL_ENC_REQ from that LTK.
-    ble_hs_cfg.store_read_cb = read_test_bond;
     ble_hs_cfg.sm_sc = 1;
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC;
 #endif
-    ble_hs_cfg.sync_cb = advertise;
+    ble_hs_cfg.sync_cb = synced;
     nimble_port_freertos_init(host);
 }

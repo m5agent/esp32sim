@@ -474,12 +474,9 @@ scanning](esp32c6.md#ble-controller-and-legacy-advertising). The passive
 receiver writes `[ble-observer]` lines to stderr with the received bytes.
 On C6, `[ble-central]` lines report the virtual scanner's SCAN_REQ, and
 `--ble-scan` completes SCAN_REQ/SCAN_RSP exchanges through the guest's own RX
-descriptors on channels 37–39. The C6 virtual central (`ble connect`,
-`ble read-uuid`, `ble disconnect`, `ble central-stop`) and link-layer CCM are
-modeled but not yet verified end to end: a stock NimBLE peripheral accepts the
-CONNECT_IND and then panics in its controller while inserting the first LL
-control PDU, before any data-channel PDU reaches the peer. The following
-active scan and virtual central description applies to C3.
+descriptors on channels 37–39. The C6 virtual central supports
+`ble connect`, `ble read-uuid`, `ble disconnect` and `ble central-stop`, plus
+Link Layer Encryption Start and encrypted ATT on the NanoC6 test bond.
 
 On C3 the model implements initialization, clock capture, timer IRQs and legacy advertising on
 channels 37–39. Completion IRQs let the guest schedule its next event. `--ble-observe`
@@ -501,12 +498,14 @@ For example, pass this file with `--ble full --script connection.txt`:
 3.1 ble central-stop
 ```
 
-On C6, `ble encrypt-ltk KEY` (32 hex digits) starts the link-layer encryption
-procedure with that long-term key; the model is present but unverified. The C6
-central commands are rejected on C3 and the C3-only `discover`/`read`/`write`
-commands are rejected in C6 full mode.
+On C6, `ble encrypt-test-bond` uses the public bond in the NimBLE example
+built for C6. Add `mismatch` for the wrong-LTK negative control.
+`ble encrypt-ltk KEY` accepts a fixture LTK as 32 hex digits in LL octet
+order with zero Rand and EDIV. Wait for `[ble-encryption] started` before
+`read-uuid` on the encrypted link. C3 rejects the encryption commands. C6
+full mode rejects the C3-only `discover`, `read` and `write` commands.
 
-The model supports one unencrypted 1M CSA#1 link, a fixed 30 ms interval and
+The C3 model supports one unencrypted 1M CSA#1 link, a fixed 30 ms interval and
 2 s supervision timeout, default ATT MTU 23 and no L2CAP fragmentation. It replies
 to LL_VERSION_IND even without an ATT request. Pairing, CSA#2, PHY updates and
 optional LL procedures are unsupported. Register meanings and packet timing
