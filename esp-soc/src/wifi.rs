@@ -724,6 +724,14 @@ impl StationLink {
         *self = StationLink { relay: self.relay, tap: self.tap.take(), sta: Some(station), air: true, ..Default::default() };
         Ok(())
     }
+    /// Queue the single built-in monitor probe on a previously offline radio.
+    pub fn queue_monitor_probe(&mut self, now_us: u64) -> bool {
+        if self.air || self.net.is_some() || self.relay || self.radio_disabled { return false; }
+        self.sta = Some(sta::VirtualSta::monitor_probe(now_us));
+        self.air = true;
+        true
+    }
+
     /// Attach a client to the guest AP while keeping the restricted uplink AP.
     /// Only an Ethernet relay with the isolated AP fixture enabled can do both.
     pub fn attach_fixture_station(&mut self, config: sta::StaConfig) -> Result<(), String> {
@@ -744,7 +752,7 @@ impl StationLink {
     pub fn on_air(&self) -> bool { self.air && !self.radio_disabled }
 
     pub fn network_mode(&self) -> &'static str {
-        if self.sta.is_some() { "softap" }
+        if let Some(sta) = &self.sta { if sta.probe_only() { "monitor" } else { "softap" } }
         else if self.relay { "relay" }
         else if let Some(nat) = self.net.as_ref().and_then(|net| net.nat.as_ref()) {
             if nat.is_allowlisted() { "allowlist" } else { "nat" }
@@ -799,6 +807,10 @@ impl StationLink {
     /// (ESP-IDF v5.5.4) never answered the station's authentication; with bit 29 alone the S3, C3
     /// and C6 (v5.5.4) and the S31 (v6.1) take the station and lease it an address.
     pub fn rx_match(&self, frame: &[u8]) -> u32 {
+        // The S3 libpp at IDF 87912cd291 gates wDev_SnifferRxData on word 0
+        // bit 31. This fixture's only RX is a broadcast Probe Request from
+        // the probe-only station, so its descriptor carries the sniffer flag.
+        if self.sta.as_ref().is_some_and(|s| s.probe_only()) { return (1 << 31) | (1 << 28); }
         let to_ap = self.sta.as_ref().is_some_and(|s| s.bssid() != [0; 6] && frame.get(4..10) == Some(&s.bssid()[..]));
         if to_ap { 1 << 29 } else if frame.get(4).is_some_and(|a| a & 1 == 1) { 1 << 28 } else { (1 << 28) | (1 << 29) }
     }

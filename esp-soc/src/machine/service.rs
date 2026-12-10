@@ -76,6 +76,11 @@ impl<S: Soc> Machine<S> {
             ("state-set", [path, "input_drive", level]) => {
                 self.service_gpio_drive(path, level).then_some(Json::Null)
             }
+            ("state-set", ["/soc/wifi", "monitor-probe", "true"])
+                if self.bus.board_ref().name() == "m5stack-sticks3" => {
+                let now_us = self.bus.cycles() / (S::CPU_HZ / 1_000_000);
+                self.bus.wifi_link_mut().is_some_and(|link| link.queue_monitor_probe(now_us)).then_some(Json::Null)
+            }
             ("state-set", ["/board/camera", "auto-increment", enabled @ ("true" | "false")]) => {
                 self.bus.board().set_camera_auto_increment(*enabled == "true").then_some(Json::Null)
             }
