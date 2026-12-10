@@ -248,6 +248,7 @@ impl esp_soc::SocBus for SocBus {
         p.gpio.g.restore_external(&old.gpio.g);         // the board still drives its inputs
         p.i2s0.pcm = std::mem::take(&mut old.i2s0.pcm); p.i2s0.frames_out = old.i2s0.frames_out;
         p.i2s1.pcm = std::mem::take(&mut old.i2s1.pcm); p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
+        p.i2s0.stereo_pcm = old.i2s0.stereo_pcm.take();
         p.i2s1.stereo_pcm = old.i2s1.stereo_pcm.take();
         // The card in the socket keeps its power and its state; IDF's init resets it with CMD0.
         p.sdmmc.devices = old.sdmmc.devices;
@@ -337,10 +338,12 @@ impl esp_soc::SocBus for SocBus {
         (&port.pcm, port.sample_rate)
     }
     fn service_stereo_audio(&self) -> Option<(&[i16], u32)> {
-        Some((self.periph.i2s1.stereo_pcm.as_deref()?, self.periph.i2s1.sample_rate))
+        let i2s = if self.periph.i2s0.stereo_pcm.is_some() { &self.periph.i2s0 } else { &self.periph.i2s1 };
+        Some((i2s.stereo_pcm.as_deref()?, i2s.sample_rate))
     }
     fn restart_service_stereo_audio(&mut self) -> bool {
-        let Some(samples) = self.periph.i2s1.stereo_pcm.as_mut() else { return false };
+        let samples = self.periph.i2s0.stereo_pcm.as_mut().or(self.periph.i2s1.stereo_pcm.as_mut());
+        let Some(samples) = samples else { return false };
         samples.clear();
         true
     }
@@ -444,6 +447,21 @@ mod tests {
         assert!(bus.periph.i2c1.has_device(0x38) && bus.periph.i2c1.has_device(0x18), "the board's I2C devices are gone");
         assert!(bus.periph.gpio.g.level(50));
         assert_eq!(bus.periph.i2s1.pcm, [1, 2, 3]);
+    }
+
+    #[test]
+    fn selected_stereo_sink_survives_reboot_and_can_be_restarted() {
+        for port in [0, 1] {
+            let mut bus = SocBus::new(16 << 20, [0; 6], (1, 0));
+            let i2s = if port == 0 { &mut bus.periph.i2s0 } else { &mut bus.periph.i2s1 };
+            i2s.sample_rate = 48000;
+            i2s.stereo_pcm = Some(vec![1, -1]);
+            assert_eq!(esp_soc::SocBus::service_stereo_audio(&bus), Some((&[1, -1][..], 48000)));
+            esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+            assert_eq!(esp_soc::SocBus::service_stereo_audio(&bus).unwrap().0, [1, -1]);
+            assert!(esp_soc::SocBus::restart_service_stereo_audio(&mut bus));
+            assert!(esp_soc::SocBus::service_stereo_audio(&bus).unwrap().0.is_empty());
+        }
     }
 
     #[test]

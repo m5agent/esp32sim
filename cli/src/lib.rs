@@ -193,7 +193,7 @@ pub struct Opts {
     pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
     pub service_fd: Option<i32>,
     pub fixture_fd: Option<i32>,
-    pub service_stereo: bool,
+    pub service_stereo: Option<usize>,
     pub service_usb_cdc: bool,
     pub service_flash_out: Option<std::path::PathBuf>,
     pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
@@ -303,7 +303,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--service-flash-out" => o.service_flash_out = Some(next().into()),
             "--wifi-fixture-fd" => o.fixture_fd = Some(next().parse().unwrap_or_else(|_| usage_error("--wifi-fixture-fd expects a descriptor"))),
             "--service-fd" => o.service_fd = Some(next().parse().expect("service socket descriptor")),
-            "--service-stereo" => o.service_stereo = true,
+            "--service-stereo" => o.service_stereo = Some(1),
+            "--service-stereo-i2s0" => o.service_stereo = Some(0),
             "--service-usb-cdc" => o.service_usb_cdc = true,
             "--web" => o.web_port = Some(next().parse().expect("port")),
             "--web-dir" => o.web_dir = Some(next()),
@@ -454,10 +455,10 @@ pub fn run_cli(default_chip: &str) {
         || !matches!(o.chip.as_str(), "s3" | "esp32s3")) {
         usage_error("--service-usb-cdc requires an ESP32-S3 service socket and no --usb-host script");
     }
-    if o.service_stereo && (o.service_fd.is_none() || !matches!(o.chip.as_str(), "p4" | "esp32p4")
+    if o.service_stereo.is_some() && (o.service_fd.is_none() || !matches!(o.chip.as_str(), "p4" | "esp32p4")
         || !matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto"))
     {
-        usage_error("--service-stereo requires a Tab5 service session");
+        usage_error("service stereo capture requires a Tab5 service session");
     }
     if o.cap_peer.is_some() && o.cooja { usage_error("--cap-peer requires a standalone session"); }
     if o.cap_peer.is_some() && o.cap.is_none() && !matches!(o.chip.as_str(), "c6" | "esp32c6") { usage_error("--cap-peer requires --cap"); }
@@ -1004,7 +1005,10 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
     for (pins, unit) in port_a::parse_bus(&o.i2c_units, 54).unwrap_or_else(|error| usage_error(error)) {
         unit.attach(pins, [&mut m.bus.periph.i2c0, &mut m.bus.periph.i2c1]);
     }
-    if o.service_stereo { m.bus.periph.i2s1.stereo_pcm = Some(Vec::new()); }
+    if let Some(port) = o.service_stereo {
+        let i2s = if port == 0 { &mut m.bus.periph.i2s0 } else { &mut m.bus.periph.i2s1 };
+        i2s.stereo_pcm = Some(Vec::new());
+    }
     for (flag, on) in [("--wifi", !o.wifi.is_empty() && o.coproc.is_none()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the P4{}", flag, if flag == "--wifi" { " (it goes to a co-processor: --coproc)" } else { "" }); std::process::exit(2); }
     }
