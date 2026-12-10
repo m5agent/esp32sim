@@ -1641,3 +1641,50 @@ mod tests {
         assert_eq!(b.read8(ctrl + 3).unwrap(), 0x40);
     }
 }
+
+#[cfg(test)]
+mod cloud_egress_tests {
+    use super::*;
+    use esp_soc::net::flash_watch::{FlashWatch, Measurement};
+
+    /// A launcher-style measurement of one P4 region.
+    fn measured(flash: &[u8], range: std::ops::Range<usize>) -> Measurement {
+        let digest: String = esp_periph::sha::sha256(&flash[range.clone()]).iter().map(|b| format!("{b:02x}")).collect();
+        Measurement::parse(&format!("{},{},{}", range.start, range.end - range.start, digest)).unwrap()
+    }
+
+    /// The Tab5 P4 and its ESP-Hosted C6 share one grant. On a factory-less C6 with erased
+    /// otadata, IDF v5.4.2's bootloader selects ota_0 by erasing and writing the otadata
+    /// sector (`set_actual_ota_seq`, components/bootloader_support/src/bootloader_utility.c).
+    /// That is boot state, not executable Flash: it must keep the P4's grant. A write into a
+    /// measured P4 application slot still withdraws it.
+    #[test]
+    fn tab5_c6_boot_selection_keeps_the_shared_grant_until_p4_code_changes() {
+        let mut p4 = SocBus::new(0x2_0000, [0; 6], (1, 0));
+        for (index, byte) in p4.flash[0..0x9000].iter_mut().enumerate() { *byte = index as u8; }
+        for (index, byte) in p4.flash[0x10000..0x20000].iter_mut().enumerate() { *byte = index as u8; }
+        let regions = vec![measured(&p4.flash, 0..0x9000), measured(&p4.flash, 0x10000..0x20000)];
+        p4.flash_egress = Some(FlashWatch::new(regions, &p4.flash, None));
+        let grant = p4.flash_egress.as_ref().unwrap().grant();
+
+        let mut c6 = vec![0xff; 0x4_0000];
+        for (index, (kind, subtype, start, size)) in [
+            (1u8, 2u8, 0x9000u32, 0x1000u32), (1, 0, 0xa000, 0x2000),
+            (0, 0x10, 0x10000, 0x10000), (0, 0x11, 0x20000, 0x10000),
+        ].into_iter().enumerate() {
+            let entry = &mut c6[0x8000 + 32 * index..0x8020 + 32 * index];
+            entry[..4].copy_from_slice(&[0xaa, 0x50, kind, subtype]);
+            entry[4..8].copy_from_slice(&start.to_le_bytes());
+            entry[8..12].copy_from_slice(&size.to_le_bytes());
+        }
+        let radio = FlashWatch::new(Measurement::hosted_radio(&c6), &c6, Some(grant));
+
+        radio.written(0xa000, 0x1000);   // bootloader erase + ota_seq write
+        assert_eq!(p4.flash_egress.as_ref().map(FlashWatch::active), Some(true));
+        assert!(radio.active());
+
+        p4.write_flash(0x10000, &[0]).unwrap();
+        assert_eq!(p4.flash_egress.as_ref().map(FlashWatch::active), Some(false));
+        assert!(!radio.active());
+    }
+}
