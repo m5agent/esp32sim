@@ -11,6 +11,7 @@
 //! (the one-microframe interrupt threshold Linux's EHCI driver programs, USBCMD.ITC) and submits
 //! the next one there; host-side waits (debounce, reset recovery) are emulated time. The port
 //! the host runs on (`UsbPort`) lets emulated time pass: a `Machine` runs its firmware meanwhile.
+pub mod cdc;
 pub mod fat32;
 pub mod msc;
 pub mod script;

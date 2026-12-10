@@ -33,7 +33,7 @@
 use super::fat32::{file_bytes, write_paced, Fat32};
 use super::msc::{Msc, MscError, Recovery};
 use esp_periph::usb_otg::LinkFault;
-use super::{UsbError, UsbHost, UsbPort};
+use super::{cdc::Cdc, UsbError, UsbHost, UsbPort};
 
 /// FNV-1a, to name what was read.
 pub fn hash(data: &[u8]) -> u64 { data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
@@ -172,30 +172,17 @@ impl<'p> Runner<'p> {
             }
             Cmd::Cdc(dur, send) => {
                 let h = self.host();
-                let cfg = h.config.clone().ok_or("no configured device (attach)")?;
-                let comm = cfg.interfaces.iter().find(|f| f.class == 0x02 && f.subclass == 0x02).map(|f| f.number).ok_or("the device has no CDC-ACM interface")?;
-                let ep = cfg.interfaces.iter().filter(|f| f.class == 0x0a).flat_map(|f| f.endpoints.iter())
-                    .find(|e| e.address & 0x80 != 0 && e.attributes & 3 == 2).cloned().ok_or("the CDC data interface has no bulk IN endpoint")?;
-                // CDC PSTN 1.2 §6.3.10 SET_LINE_CODING, §6.3.12 SET_CONTROL_LINE_STATE (DTR | RTS).
-                let mut coding = 115_200u32.to_le_bytes().to_vec(); coding.extend([0, 0, 8]);
-                h.control(super::setup_packet(0x21, 0x20, 0, comm as u16, 7), coding).map_err(u)?;
-                h.control(super::setup_packet(0x21, 0x22, 3, comm as u16, 0), Vec::new()).map_err(u)?;
-                h.say(format_args!("CDC-ACM interface {comm}: DTR+RTS up, reading endpoint {:02x}", ep.address));
+                let cdc = Cdc::open(h).map_err(u)?;
                 if let Some(text) = send {
-                    let out = cfg.interfaces.iter().filter(|f| f.class == 0x0a).flat_map(|f| f.endpoints.iter())
-                        .find(|e| e.address & 0x80 == 0 && e.attributes & 3 == 2).cloned().ok_or("the CDC data interface has no bulk OUT endpoint")?;
-                    h.bulk_out(out.address, out.mps, format!("{text}\r\n").into_bytes(), 1000 * ms).map_err(u)?;
+                    cdc.write(h, format!("{text}\r\n").into_bytes()).map_err(u)?;
                     h.say(format_args!("CDC: sent {:?}", text));
                 }
-                let end = h.now_ns() + dur * ms;
-                let mut total = 0usize;
-                while h.now_ns() < end {
-                    match h.bulk_in(ep.address, ep.mps, ep.mps as usize * 8, 2 * ms) {
-                        Ok(d) => { total += d.len(); use std::io::Write; let mut o = std::io::stdout().lock(); let _ = o.write_all(&d); let _ = o.flush(); }
-                        Err(UsbError::Timeout) => {}
-                        Err(x) => return Err(x.to_string()),
-                    }
-                }
+                let total = cdc.read(h, dur * ms, usize::MAX, |data| {
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(data);
+                    let _ = out.flush();
+                }).map_err(u)?;
                 h.say(format_args!("CDC: {total} bytes received"));
             }
             Cmd::Msc => {

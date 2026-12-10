@@ -232,6 +232,26 @@ fn msc(port: &mut FakePort) -> Msc<'_> {
 }
 
 #[test]
+fn cdc_read_keeps_a_full_packet_even_if_the_next_packet_naks() {
+    let mut port = FakePort::new(FakeMsc::new(1));
+    let mut host = UsbHost::new(&mut port);
+    host.enumerate(1_500_000_000).unwrap();
+    let data = vec![b'x'; 64];
+    port.dev.bot = Bot::DataIn(data.clone(), 0);
+    port.dev.want = data.len() as u32;
+    port.dev.hang_after = Some(1);
+
+    let cdc = cdc::Cdc { input: EndpointInfo { address: 0x81, attributes: 2, mps: 64, interval: 0 }, output: None };
+    let mut received = Vec::new();
+    let count = cdc.read(&mut UsbHost::new(&mut port), 10_000_000, 4096,
+        |packet| received.extend_from_slice(packet)).unwrap();
+
+    assert_eq!(count, data.len());
+    assert_eq!(received, data);
+    assert!(port.link.stats.naks > 0);
+}
+
+#[test]
 fn enumeration_follows_chapter_9_in_emulated_time() {
     let mut port = FakePort::new(FakeMsc::new(2048));
     let mut h = UsbHost::new(&mut port);

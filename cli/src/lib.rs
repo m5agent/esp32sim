@@ -194,6 +194,7 @@ pub struct Opts {
     pub service_fd: Option<i32>,
     pub fixture_fd: Option<i32>,
     pub service_stereo: bool,
+    pub service_usb_cdc: bool,
     pub service_flash_out: Option<std::path::PathBuf>,
     pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
     pub i2s_tone: Vec<String>,
@@ -303,6 +304,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--wifi-fixture-fd" => o.fixture_fd = Some(next().parse().unwrap_or_else(|_| usage_error("--wifi-fixture-fd expects a descriptor"))),
             "--service-fd" => o.service_fd = Some(next().parse().expect("service socket descriptor")),
             "--service-stereo" => o.service_stereo = true,
+            "--service-usb-cdc" => o.service_usb_cdc = true,
             "--web" => o.web_port = Some(next().parse().expect("port")),
             "--web-dir" => o.web_dir = Some(next()),
             "--pcap" => o.pcap = Some(next()),
@@ -448,6 +450,10 @@ pub fn run_cli(default_chip: &str) {
         usage_error("--lora-peer requires a standalone PaperMono session");
     }
     if o.usb_msc_image.is_some() && !matches!(o.chip.as_str(), "p4" | "esp32p4") { usage_error("--usb-msc-image requires the P4"); }
+    if o.service_usb_cdc && (o.service_fd.is_none() || o.usb_host.is_some()
+        || !matches!(o.chip.as_str(), "s3" | "esp32s3")) {
+        usage_error("--service-usb-cdc requires an ESP32-S3 service socket and no --usb-host script");
+    }
     if o.service_stereo && (o.service_fd.is_none() || !matches!(o.chip.as_str(), "p4" | "esp32p4")
         || !matches!(o.board.as_str(), "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto"))
     {
@@ -507,6 +513,7 @@ fn run_cooja(o: &mut Opts) {
     if o.console.is_none() { o.console = Some("uart0".into()); }
     let mut m = setup_c6(o);
     let boot = prepare(&mut m, o);
+    m.host.service_usb_cdc = o.service_usb_cdc;
     let cfg = cooja::Config {
         slice_ns: o.cooja_slice_us.max(1).saturating_mul(1000),
         console_mask: console_mask(o.console.as_deref().unwrap_or("uart0")),
@@ -1086,6 +1093,7 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         eprintln!("[emu] APPROXIMATE timing: {:?}; use --boot rom; accuracy unvalidated", model.config);
     }
     let boot = prepare(&mut m, o);
+    m.host.service_usb_cdc = o.service_usb_cdc;
     let cmds = o.usb_host.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("--usb-host {path}: {e}")));
         let cmds = esp_soc::usb_host::script::parse(&text).unwrap_or_else(|e| usage_error(&format!("--usb-host {path}: {e}")));
@@ -1167,15 +1175,78 @@ impl<S: Soc> esp_soc::usb_host::UsbPort for CliPort<'_, S> {
     fn console(&mut self, text: &str) { self.m.bus.uart_input(0, text.as_bytes()); }
 }
 
+/// Live CDC transactions run at the CLI boundary, where running guest time through
+/// the USB host preserves the same reset policy and instruction budget as the main run.
+fn service_usb_cdc<S: Soc>(port: &mut CliPort<'_, S>, cdc: &mut Option<(u64, esp_soc::usb_host::cdc::Cdc)>,
+    request: esp_soc::usb_host::cdc::ServiceRequest) -> Result<String, String>
+{
+    use esp_soc::usb_host::{cdc::{Cdc, ServiceRequest}, UsbHost, UsbPort};
+    let usb_error = |error: esp_soc::usb_host::UsbError| error.to_string();
+    let reset = port.m.reboots;
+    match request {
+        ServiceRequest::Open => {
+            *cdc = None;
+            if port.link().is_none() { port.m.bus.attach_usb_host(Default::default())?; }
+            let mut host = UsbHost::new(port);
+            host.timing.control_timeout_ns = 250_000_000;
+            host.enumerate(1_500_000_000).map_err(usb_error)?;
+            let interface = Cdc::open(&mut host).map_err(usb_error)?;
+            let device = host.device.ok_or("USB device descriptor unavailable")?;
+            let output = interface.output.ok_or("missing CDC bulk OUT endpoint")?;
+            let value = format!(r#"{{"vid":{},"pid":{},"bulk_in":{},"bulk_out":{}}}"#,
+                device.vendor, device.product, interface.input.address, output.address);
+            *cdc = Some((reset, interface));
+            Ok(value)
+        }
+        ServiceRequest::Transfer { duration_ns, bytes } => {
+            let (_, interface) = cdc.as_ref().filter(|(opened_at, _)| *opened_at == reset).ok_or("open USB CDC first")?;
+            let mut host = UsbHost::new(port);
+            let sent = bytes.len();
+            if sent != 0 { interface.write(&mut host, bytes).map_err(usb_error)?; }
+            let mut received = Vec::new();
+            interface.read(&mut host, duration_ns, 4096, |bytes| received.extend_from_slice(bytes)).map_err(usb_error)?;
+            Ok(format!(r#"{{"tx_bytes":{sent},"rx_hex":"{}"}}"#, esp_soc::web::hex_encode(&received)))
+        }
+        ServiceRequest::Close => {
+            *cdc = None;
+            if port.link().is_some() { UsbHost::new(port).power_off().map_err(usb_error)?; }
+            Ok("null".into())
+        }
+    }
+}
+
 /// Run, coming back up after a chip reset where that is possible: through the ROM when it booted
 /// the run (`reboot`), and for an app-mode run (`app`) when the reset was the page's Restart — the
 /// chip is reset and the app mapped and entered again, as at startup. A reset the firmware asked
 /// for still ends an app-mode run: there is no ROM to take it through.
 fn run_with_reboots<S: Soc>(m: &mut Machine<S>, mut remaining: u64, reboot: bool, app: bool) -> Stop {
+    let mut cdc = None;
     loop {
         let before = m.run_steps();
         let stop = m.run(remaining);
         remaining = remaining.saturating_sub(m.run_steps().saturating_sub(before));
+        if let Some((id, cycle_limit, request)) = m.host.service_usb_cdc_request.take() {
+            m.max_cycles = cycle_limit;
+            let can_run = matches!(stop, Stop::Halted) && m.host.ended.is_none()
+                && remaining > 0 && m.bus.cycles() < cycle_limit;
+            let mut port = CliPort { m, insns: remaining, reboot, app, ended: None };
+            port.m.host.service_usb_cdc = false;
+            let result = if can_run { service_usb_cdc(&mut port, &mut cdc, request) }
+                else { Err("guest stopped before the USB transaction".into()) };
+            port.m.host.service_usb_cdc = true;
+            if let Some(web) = &port.m.web {
+                web.send_text(&match result {
+                    Ok(value) => format!(r#"{{"t":"service","id":{id},"ok":true,"value":{value}}}"#),
+                    Err(error) => format!(r#"{{"t":"service","id":{id},"ok":false,"message":"{}"}}"#, esp_soc::web::json_escape(&error)),
+                });
+            }
+            if can_run {
+                if let Some(stop) = port.ended { return stop; }
+                if port.m.max_cycles == 0 { return Stop::Halted; }
+                remaining = port.insns;
+                continue;
+            }
+        }
         if let Stop::SwReset = stop {
             let cause = m.bus.reset_cause();
             eprintln!("[emu] chip reset at t={:.3}s: cause {:#x} ({})", m.seconds(), cause, esp_periph::reset_cause_name(cause));
