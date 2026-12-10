@@ -1392,11 +1392,11 @@ mod tests {
         for (off, value) in [(0x08, 2), (0x3c, 2), (0x20, desc), (0x1c, 1 << 22)] {
             b.write32(rx + off, value).unwrap();
         }
-        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xf800), (0x34, 13)] {
+        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xff08_0c18), (0x34, 13)] {
             b.write32(ppa + off, value).unwrap();
         }
-        assert_eq!(b.read32(dst + 8).unwrap(), 0xf800_0000);
-        assert_eq!(b.read32(dst + 12).unwrap(), 0x0000_f800);
+        assert_eq!(b.read32(dst + 8).unwrap(), 0x0863_0000);
+        assert_eq!(b.read32(dst + 12).unwrap(), 0x0000_0863);
         assert_eq!(b.read32(rx + 0x28).unwrap(), desc);
         let mask = (1 << (crate::periph::src::DMA2D_IN_CH0 - 96)) | (1 << (crate::periph::src::PPA - 96));
         b.periph.refresh_lines();
@@ -1423,7 +1423,7 @@ mod tests {
         for (off, value) in [(0x08, 2), (0x3c, 2), (0x20, desc), (0x1c, 1 << 22)] {
             b.write32(rx + off, value).unwrap();
         }
-        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xf800), (0x34, 13)] {
+        for (off, value) in [(0x18, 2), (0x24, 2 << 8), (0x3c, 2 | 1 << 14), (0x4c, 0xffff_0000), (0x34, 13)] {
             b.write32(ppa + off, value).unwrap();
         }
         b.periph.refresh_lines();

@@ -508,11 +508,11 @@ mod tests {
         let (w0, w1, w2) = d2(2, 2, 3, 4, 3, 1, 1); desc(&mut m, 0x200, w0, w1, w2, 0x2000, 0);
         let (mut d, mut p) = (Dma2d::new(), Ppa::new());
         start(&mut d, true, 2, 0x200, PERI_PPA_BLEND_RX, false);
-        p.write(0x24, 2 << 8); p.write(0x3c, 2 | 2 << 14); p.write(0x4c, 0xf800);
+        p.write(0x24, 2 << 8); p.write(0x3c, 2 | 2 << 14); p.write(0x4c, 0xffff_d000);
         p.write(0x34, 1 | 1 << 2 | 1 << 3);
         assert!(d.service(&mut p, &mut m).is_empty());
         let px = |x: usize, y: usize| u16::from_le_bytes([m.0[0x2000 + (y * 4 + x) * 2], m.0[0x2001 + (y * 4 + x) * 2]]);
-        assert_eq!([px(1, 1), px(2, 1), px(1, 2), px(2, 2)], [0xf800; 4]);
+        assert_eq!([px(1, 1), px(2, 1), px(1, 2), px(2, 2)], [0xfe80; 4]);
         assert_eq!([px(0, 1), px(3, 1), px(1, 0)], [0; 3]);
         assert_eq!(p.read(0x10) & 2, 2);
         assert_eq!(d.inp[2].int_raw() & IN_SUC_EOF, IN_SUC_EOF);
