@@ -849,6 +849,7 @@ impl SocBus {
     #[cold]
     fn service_ble_mac(&mut self) {
         let now = self.periph.clock_cycles();
+        self.periph.route_ble_rtc_edges(now);
         if self.periph.ble_mac.deadline().is_none_or(|due| now < due) { return }
         let mut mem = crate::ble_mac::Dma { bytes: &mut self.sram, written: None };
         let irq = self.periph.ble_mac.service(&mut mem, now);

@@ -564,6 +564,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     // 0x600A9800 (IDF v5.5.4 components/soc/esp32c6/include/modem/reg_base.h), so this 0x100-byte
     // slice of block 0xa9 is the only modelled device there; the rest stays register RAM.
     0xa9 "BLE_AES" (ble_aes) delta -0x400 @ 0x400..=0x4ff => [];
+    0xa8 "MODEM_ETM" alias (ble_rtc) delta 0x800 @ 0x800..=0x914 => [];
     0xae "BLE_RTC" optional (ble_rtc) @ 0x000..=0x063 => [src::LP_TIMER];
     0xaf "I2C_ANA_MST" optional (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
     // the LP address space: PMU at 0xb0000 is generic; the four LP blocks below are one device
@@ -598,7 +599,7 @@ impl DeviceSet for Peripherals {
             let now = self.clock.cycles();
             self.ble_mac.set_now(now);
             if write && off == crate::ble_mac::CLOCK_LOAD {
-                self.ble_mac.set_rtc_sync(self.ble_rtc.sync_delay().map(|delay| now + delay));
+                self.ble_mac.set_clock_load_trigger(self.ble_rtc.loads_mac_clock());
             }
         }
     }
@@ -701,6 +702,10 @@ impl Peripherals {
             self.mcpwm.clock_enabled = conf & 3 == 1 && clock & (1 << 22) != 0 && source != 0;
             self.refresh_optional(0x14);
         }
+    }
+
+    pub(crate) fn route_ble_rtc_edges(&mut self, now: u64) {
+        self.ble_mac.apply_rtc_edges(now, self.ble_rtc.take_clock_edges());
     }
 
     pub fn refresh_work(&mut self) { self.work_pending = self.spi_exec || self.optional.i2s0.active(); }

@@ -73,7 +73,7 @@ pub(crate) struct BleMac {
     ram: RegRam,
     state: Option<Box<State>>,
     trace: Option<Box<Trace>>,
-    rtc_sync_at: Option<u64>,
+    clock_load_on_etm: bool,
 }
 
 #[derive(Default)]
@@ -98,7 +98,8 @@ struct State {
     now: u64,
     clock_base: u32,
     clock_at: u64,
-    clock_load: Option<(u64, u32)>,
+    clock_capture: Option<u32>,
+    clock_load_pending: bool,
     irq: u32,
     current: u32,
     previous: u32,
@@ -117,14 +118,13 @@ struct State {
 }
 
 impl State {
-    fn advance_clock(&mut self, now: u64) {
-        self.now = now;
-        if let Some((at, value)) = self.clock_load.take_if(|(at, _)| *at <= now) {
-            self.clock_base = value;
-            self.clock_at = at;
-            if self.deadline.is_some() && matches!(self.event, Event::Start) {
-                self.deadline = Some(now);
-            }
+    fn load_clock(&mut self, at: u64, value: u32) {
+        self.clock_base = value;
+        self.clock_at = at;
+        self.clock_capture = None;
+        self.clock_load_pending = false;
+        if self.deadline.is_some() && matches!(self.event, Event::Start) {
+            self.deadline = Some(at);
         }
     }
 
@@ -282,7 +282,7 @@ impl BleMac {
         self.state.as_ref().is_some_and(|s| s.observe)
     }
     pub(crate) fn reset(&mut self, now: u64) {
-        self.rtc_sync_at = None;
+        self.clock_load_on_etm = false;
         if let Some(s) = self.state.as_mut() {
             **s = State {
                 observe: s.observe,
@@ -297,20 +297,34 @@ impl BleMac {
     }
     pub(crate) fn set_now(&mut self, now: u64) {
         if let Some(s) = &mut self.state {
-            s.advance_clock(now);
+            s.now = now;
         }
     }
 
-    pub(crate) fn set_rtc_sync(&mut self, at: Option<u64>) {
-        self.rtc_sync_at = at;
+    pub(crate) fn set_clock_load_trigger(&mut self, on_etm: bool) {
+        self.clock_load_on_etm = on_etm;
+    }
+
+    pub(crate) fn apply_rtc_edges(&mut self, now: u64, edges: crate::ble_rtc::ClockEdges) {
+        let Some(s) = &mut self.state else { return; };
+        let capture = edges.capture.map(|age| now - age);
+        let load = edges.load.filter(|_| s.clock_load_pending).map(|age| now - age);
+        if let Some(at) = capture.filter(|at| load.is_none_or(|load| *at <= load)) {
+            s.clock_capture = Some(s.clock_value(at));
+        }
+        if let Some(at) = load {
+            s.load_clock(at, self.ram.read(CLOCK_PRESET));
+            if let Some(at) = capture.filter(|&capture| capture > at) {
+                s.clock_capture = Some(s.clock_value(at));
+            }
+        }
     }
 
     pub(crate) fn deadline(&self) -> Option<u64> {
         let s = self.state.as_ref()?;
-        let radio = s.deadline.filter(|_| {
+        s.deadline.filter(|_| {
             self.ram.read(ENTRY_LOCK) & REQUEST == 0 || !matches!(s.event, Event::Start)
-        });
-        radio.into_iter().chain(s.clock_load.map(|(at, _)| at)).min()
+        })
     }
 
     fn advertising<'a>(
@@ -520,7 +534,7 @@ impl BleMac {
         let Some(s) = self.state.as_mut() else {
             return false;
         };
-        s.advance_clock(now);
+        s.now = now;
         if self.ram.read(ENTRY_LOCK) & REQUEST != 0 && matches!(s.event, Event::Start) {
             return false;
         }
@@ -836,8 +850,10 @@ impl Device for BleMac {
                     }
             }
             PREVIOUS_ENTRY => s.previous,
-            CLOCK_VALUE => s.clock_value(s.now),
-            CLOCK_LOAD => self.ram.read(off) | if s.clock_load.is_some() { REQUEST } else { 0 },
+            // The sleep callback can finish long after the RTC capture.
+            // Firmware reads the latched MAC time to pair it with that RTC edge.
+            CLOCK_VALUE => s.clock_capture.unwrap_or_else(|| s.clock_value(s.now)),
+            CLOCK_LOAD => self.ram.read(off) | if s.clock_load_pending { REQUEST } else { 0 },
             PHY_STATUS => 1 << 8,
             REALTIME_TX => s.realtime.0,
             REALTIME_RX => s.realtime.1,
@@ -877,11 +893,11 @@ impl Device for BleMac {
             INT_CLEAR => s.irq &= !v,
             CLOCK_LOAD => {
                 if v & REQUEST != 0 {
-                    // The low-power clock synchronization sequence presets the
-                    // MAC for the pending RTC compare, not the CPU write cycle.
-                    let at = self.rtc_sync_at.take().unwrap_or(s.now);
-                    s.clock_load = Some((at, self.ram.read(CLOCK_PRESET)));
-                    s.advance_clock(s.now);
+                    if self.clock_load_on_etm {
+                        s.clock_load_pending = true;
+                    } else {
+                        s.load_clock(s.now, self.ram.read(CLOCK_PRESET));
+                    }
                 }
                 self.ram.write(off, v & !REQUEST);
             }
@@ -1020,19 +1036,27 @@ mod tests {
     }
 
     #[test]
-    fn mac_clock_load_latches_on_the_rtc_compare() {
+    fn mac_clock_capture_and_load_follow_rtc_edges() {
+        use crate::ble_rtc::ClockEdges;
         let mut mac = BleMac::default();
         mac.enable(false);
         mac.set_now(10 * CYCLES_PER_US);
-        mac.set_rtc_sync(Some(40 * CYCLES_PER_US));
-        mac.write(CLOCK_PRESET, 100);
+        mac.apply_rtc_edges(350 * CYCLES_PER_US,
+            ClockEdges { capture: Some(340 * CYCLES_PER_US), load: None });
+        mac.set_now(350 * CYCLES_PER_US);
+        assert_eq!(mac.read(CLOCK_VALUE), 10);
+
+        mac.set_clock_load_trigger(true);
+        mac.write(CLOCK_PRESET, 400);
         mac.write(CLOCK_LOAD, REQUEST);
-        assert_eq!(mac.deadline(), Some(40 * CYCLES_PER_US));
-        mac.set_now(39 * CYCLES_PER_US);
-        assert_eq!(mac.read(CLOCK_VALUE), 39);
+        mac.set_now(399 * CYCLES_PER_US);
+        assert_eq!(mac.read(CLOCK_VALUE), 10);
         assert_eq!(mac.read(CLOCK_LOAD), REQUEST);
-        mac.set_now(41 * CYCLES_PER_US);
-        assert_eq!(mac.read(CLOCK_VALUE), 101);
+
+        mac.apply_rtc_edges(402 * CYCLES_PER_US,
+            ClockEdges { capture: None, load: Some(2 * CYCLES_PER_US) });
+        mac.set_now(402 * CYCLES_PER_US);
+        assert_eq!(mac.read(CLOCK_VALUE), 402);
         assert_eq!(mac.read(CLOCK_LOAD), 0);
     }
 
