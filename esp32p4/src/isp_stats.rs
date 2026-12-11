@@ -43,6 +43,7 @@ const HIST_BIN: u32 = 0x1e0;
 pub(super) struct Stats {
     ae_armed: bool,
     af_armed: bool,
+    awb_armed: bool,
 }
 
 impl Stats {
@@ -51,11 +52,19 @@ impl Stats {
         Self::default()
     }
 
+    pub fn write_control(&mut self, old: u32, value: u32) {
+        // P4 rev 1.3 TRM §34.7.11: start once on 0 -> 1. ESP-IDF
+        // v5.5.5 isp_awb.c toggles AWB_EN in the continuous-mode ISR.
+        if (old ^ value) & AWB_EN != 0 {
+            self.awb_armed = value & AWB_EN != 0;
+        }
+    }
+
     pub fn engines(&self, cntl: u32, regs: &RegRam) -> u32 {
         let mut events = 0;
         if cntl & AE_EN != 0 && self.ae_armed { events |= AE_DONE; }
         if cntl & AF_EN != 0 && (self.af_armed || regs.read(AF_CTRL0) & 1 != 0) { events |= AF_DONE; }
-        if cntl & AWB_EN != 0 { events |= AWB_DONE; }
+        if self.awb_armed { events |= AWB_DONE; }
         if cntl & HIST_EN != 0 { events |= HIST_DONE; }
         if cntl & SHARP_EN != 0 { events |= SHARP_DONE; }
         events
@@ -74,12 +83,15 @@ impl Stats {
         }
         if events & AF_DONE != 0 {
             self.af_armed = false;
-            for (i, (edge, luma)) in result.af.into_iter().enumerate() {
-                regs.write(AF_SUM + i as u32 * 4, edge.min((1 << 30) - 1));
-                regs.write(AF_LUM + i as u32 * 4, luma.min((1 << 28) - 1));
+            if let Some(windows) = result.af {
+                for (i, (edge, luma)) in windows.into_iter().enumerate() {
+                    regs.write(AF_SUM + i as u32 * 4, edge.min((1 << 30) - 1));
+                    regs.write(AF_LUM + i as u32 * 4, luma.min((1 << 28) - 1));
+                }
             }
         }
         if events & AWB_DONE != 0 {
+            self.awb_armed = false;
             for (i, val) in result.awb.into_iter().enumerate() {
                 regs.write(AWB_COUNT + i as u32 * 4, val);
             }
@@ -115,7 +127,7 @@ impl Stats {
 #[derive(Default)]
 pub(super) struct Results {
     ae: [(u32, u32); 25],
-    af: [(u32, u32); 3],
+    af: Option<[(u32, u32); 3]>,
     awb: [u32; 4],
     hist: [u32; 16],
     max_edge: u32,
@@ -145,6 +157,15 @@ impl Window {
         Self { x: h >> 16 & 0xfff, y: v >> 16 & 0xfff, right: h & 0xfff, bottom: v & 0xfff }
     }
 
+    fn af_window(regs: &RegRam, hscale: u32) -> Option<Self> {
+        let window = Self::new(regs, hscale);
+        // The endpoints are inclusive. TRM §34.7.10 limits the extent
+        // to 1024x1024 and does not specify oversize behavior. Leave
+        // the registers readable and omit invalid windows from sampling.
+        (window.right.checked_sub(window.x)? < 1024
+            && window.bottom.checked_sub(window.y)? < 1024).then_some(window)
+    }
+
     fn contains(&self, x: u32, y: u32) -> bool {
         self.x <= x && x <= self.right && self.y <= y && y <= self.bottom
     }
@@ -164,8 +185,8 @@ fn within(value: u32, limits: u32) -> bool {
 }
 
 // Use the pixels of this frame and the guest-programmed regions. Each quad
-// contributes four pixels of the model's demosaiced output. AF and sharpen
-// use horizontal luma differences as a digital approximation of their filters.
+// contributes four pixels of the model's demosaiced output. Horizontal
+// luma differences approximate edge metrics at this sample granularity.
 pub(super) fn measure(
     regs: &RegRam,
     width: u32,
@@ -180,7 +201,7 @@ pub(super) fn measure(
     let awb = Window::new(regs, AWB_HSCALE);
     let limits = [AWB_LUM, AWB_RG, AWB_BG].map(|off| regs.read(off));
     let edge_threshold = regs.read(AF_THRESHOLD) & 0xffff;
-    let af: [Window; 3] = std::array::from_fn(|i| Window::new(regs, AF_HSCALE + i as u32 * 8));
+    let af: [Option<Window>; 3] = std::array::from_fn(|i| Window::af_window(regs, AF_HSCALE + i as u32 * 8));
     let offs = regs.read(HIST_OFFS);
     let size = regs.read(HIST_SIZE);
     let hist = Grid { x: offs >> 16 & 0xfff, y: offs & 0xfff, w: size >> 16 & 0x1ff, h: size & 0x1ff };
@@ -190,17 +211,27 @@ pub(super) fn measure(
     });
     let hist_mode = regs.read(HIST_MODE) & 7;
     let coeff = regs.read(HIST_COEFF);
-    let mut result = Results::default();
+    // AF samples the sharpen output (TRM §34.5.2.11). The modeled
+    // bypass passes post-gamma luma through. With the filter enabled
+    // retain completion timing but leave AF counters at their last value.
+    let mut result = Results {
+        af: (events & (AF_DONE | SHARP_DONE) == AF_DONE).then_some([(0, 0); 3]),
+        ..Results::default()
+    };
     for y in (0..height).step_by(2) {
-        let mut previous = 0;
+        let mut previous_raw = 0;
+        let mut previous_gamma = 0;
         for x in (0..width).step_by(2) {
             let (raw, corrected) = sample((y * width + x) as usize);
             let raw = raw.map(u32::from);
             let corrected = corrected.map(u32::from);
             let y0 = luma(raw);
             let y1 = luma(corrected);
-            let edge = if x > 0 { y0.abs_diff(previous) } else { 0 };
-            previous = y0;
+            if events & SHARP_DONE != 0 {
+                let edge = if x > 0 { y0.abs_diff(previous_raw) } else { 0 };
+                result.max_edge = result.max_edge.max(edge);
+                previous_raw = y0;
+            }
             if let Some(block) = ae.block(x, y).filter(|_| events & AE_DONE != 0) {
                 result.ae[block].0 += if ae_after_gamma { y1 } else { y0 };
                 result.ae[block].1 += 1;
@@ -215,11 +246,13 @@ pub(super) fn measure(
                     }
                 }
             }
-            if events & AF_DONE != 0 {
-                for (window, (definition, lum)) in af.iter().zip(&mut result.af) {
-                    if window.contains(x, y) {
+            if let Some(windows) = &mut result.af {
+                let edge = if x > 0 { y1.abs_diff(previous_gamma) } else { 0 };
+                previous_gamma = y1;
+                for (window, (definition, lum)) in af.iter().zip(windows) {
+                    if window.as_ref().is_some_and(|window| window.contains(x, y)) {
                         if edge >= edge_threshold { *definition += edge * 4; }
-                        *lum += y0 * 4;
+                        *lum += y1 * 4;
                     }
                 }
             }
@@ -233,7 +266,6 @@ pub(super) fn measure(
                 let bin = thresholds.iter().take_while(|&&limit| sample >= limit).count();
                 result.hist[bin] += weights[block] * 4;
             }
-            result.max_edge = result.max_edge.max(edge);
         }
     }
     result

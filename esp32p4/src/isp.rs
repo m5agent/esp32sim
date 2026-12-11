@@ -196,6 +196,10 @@ impl Device for Isp {
                 self.regs.write(off, value & 0xe);
                 if value & GAMMA_UPDATE != 0 { self.update_gamma(value); }
             }
+            CNTL => {
+                self.stats.write_control(self.regs.read(CNTL), value);
+                self.regs.write(CNTL, value);
+            }
             off => self.stats.write(&mut self.regs, off, value),
         }
         WriteEffect::NONE
@@ -264,7 +268,10 @@ mod tests {
         };
         const EVENTS: u32 = (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 24);
         isp.write(FRAME_CFG, (3 << 12) | 1);
-        isp.write(CNTL, RGB565 | DEMOSAIC_EN | MIPI_DATA_EN | ISP_EN | (0xf << 14) | (1 << 11));
+        const RUN: u32 = RGB565 | DEMOSAIC_EN | MIPI_DATA_EN | ISP_EN | (0xf << 14);
+        const SHARP_DONE: u32 = 1 << 24;
+        const AWB_DONE: u32 = 1 << 12;
+        isp.write(CNTL, RUN);
         isp.write(0xc8, 2); // 2x2 AE blocks
         isp.write(0xcc, 2);
         isp.write(0xc0, 1); // one-shot AE
@@ -287,7 +294,7 @@ mod tests {
         assert_eq!(isp.read(0x1dc), 1);
         isp.write(INT_ENA, 0);
         assert!(isp.process(&frame).is_some());
-        assert_eq!(isp.read(INT_RAW) & EVENTS, EVENTS);
+        assert_eq!(isp.read(INT_RAW) & EVENTS, EVENTS & !SHARP_DONE);
         assert_eq!(isp.read(INT_ST), 0);
         assert_eq!(isp.read(0xd8), 0x2060_0000);
         assert_eq!(isp.read(0x14c), 64 * 4);
@@ -296,19 +303,77 @@ mod tests {
         assert_eq!(isp.read(0x180), (32 + 96) * 4);
         assert_eq!(isp.read(0x1e0 + 2 * 4), 2);
         assert_eq!(isp.read(0x1e0 + 6 * 4), 2);
-        assert_eq!(isp.read(0x108) & 0xff, 64);
 
         isp.write(INT_ENA, EVENTS);
         assert_eq!(isp.irq_sources(), 1);
         isp.write(INT_CLR, EVENTS);
         assert_eq!(isp.irq_sources(), 0);
         assert_ne!(isp.read(INT_RAW) & FRAME_DONE, 0);
-        assert!(isp.process(&frame).is_some());
-        assert_eq!(isp.read(INT_ST), EVENTS & !(1 << 9));
+        let changed = CsiFrame { bytes: vec![72; 8].into(), ..frame };
+        assert!(isp.process(&changed).is_some());
+        assert_eq!(isp.read(INT_ST), EVENTS & !((1 << 9) | AWB_DONE | SHARP_DONE));
+        assert_eq!(isp.read(0x180), (32 + 96) * 4);
         isp.write(INT_CLR, EVENTS);
+        isp.write(CNTL, RUN); // Writing an already-high AWB_EN is not an edge.
+        assert!(isp.process(&changed).is_some());
+        assert_eq!(isp.read(INT_RAW) & AWB_DONE, 0);
+        isp.write(INT_CLR, EVENTS);
+
+        // Re-arm as the continuous IDF ISR does. A falling edge before
+        // the next valid frame cancels a pending measurement.
+        isp.write(CNTL, RUN & !(1 << 16));
+        isp.write(CNTL, RUN);
+        isp.write(CNTL, RUN & !(1 << 16));
+        assert!(isp.process(&changed).is_some());
+        assert_eq!(isp.read(INT_RAW) & AWB_DONE, 0);
+        isp.write(INT_CLR, EVENTS);
+        isp.write(CNTL, RUN);
         isp.write(0xc0, 1);
-        assert!(isp.process(&frame).is_some());
-        assert_eq!(isp.read(INT_ST), EVENTS);
+        let changed = CsiFrame { bytes: vec![80; 8].into(), ..changed };
+        assert!(isp.process(&changed).is_some());
+        assert_eq!(isp.read(INT_ST), EVENTS & !SHARP_DONE);
+        assert_eq!(isp.read(0x180), 80 * 8);
     }
 
+    #[test]
+    fn af_uses_post_gamma_luma_through_sharpen_bypass() {
+        let mut isp = Isp::default();
+        let frame = CsiFrame {
+            width: 4, height: 2, data_type: 0x2a,
+            bytes: vec![32, 32, 96, 96, 32, 32, 96, 96].into(),
+        };
+        const RUN: u32 = RGB565 | DEMOSAIC_EN | GAMMA_EN | MIPI_DATA_EN | ISP_EN | (1 << 15);
+        const AF_DONE: u32 = 1 << 10;
+        isp.write(FRAME_CFG, (3 << 12) | 1);
+        isp.write(CNTL, RUN);
+        for channel in 0..3 {
+            for (word, values) in [0x08101820, 0x28303840, 0x48505860, 0x68707880].into_iter().enumerate() {
+                isp.write(0x78 + channel * 16 + word as u32 * 4, values);
+            }
+        }
+        isp.write(GAMMA_CTRL, 0xf);
+        isp.write(0x11c, 1);
+        isp.write(0x134, 1023);
+        isp.write(0x138, 1023);
+        isp.write(0x13c, 1024); // B exceeds the width limit by one pixel.
+        isp.write(0x140, 1);
+        isp.write(0x144, 3);
+        isp.write(0x148, 1024); // C exceeds the height limit by one pixel.
+        assert!(isp.process(&frame).is_some());
+        assert_eq!(isp.read(INT_RAW) & AF_DONE, AF_DONE);
+        assert_eq!(isp.read(0x14c), 32 * 4);
+        assert_eq!(isp.read(0x158), (16 + 48) * 4);
+        for result_reg in [0x150, 0x154, 0x15c, 0x160] {
+            assert_eq!(isp.read(result_reg), 0);
+        }
+
+        isp.write(INT_CLR, AF_DONE);
+        isp.write(CNTL, RUN | (1 << 11));
+        let changed = CsiFrame { bytes: vec![128; 8].into(), ..frame };
+        assert!(isp.process(&changed).is_some());
+        assert_eq!(isp.read(INT_RAW) & AF_DONE, AF_DONE);
+        // Filtered AF is unsupported; preserve cadence and the last valid counters.
+        assert_eq!(isp.read(0x14c), 32 * 4);
+        assert_eq!(isp.read(0x158), (16 + 48) * 4);
+    }
 }
