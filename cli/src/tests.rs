@@ -29,9 +29,11 @@ fn cardputer_adv_grove_is_separate_from_the_onboard_i2c_bus() {
         .map(str::to_owned).to_vec();
     let mut machine = setup_s3(&parse(&args, "esp32s3"));
     assert_eq!(probe(&mut machine.bus, (2, 1), 0x63), INT_TRANS_COMPLETE);
-    assert_eq!(probe(&mut machine.bus, (8, 9), 0x63), INT_NACK);
+    // TRM §27.4.9: a checked ACK mismatch raises NACK and the controller's own STOP
+    // then completes, so an absent peer reports both bits.
+    assert_eq!(probe(&mut machine.bus, (8, 9), 0x63), INT_NACK | INT_TRANS_COMPLETE);
     assert_eq!(probe(&mut machine.bus, (8, 9), 0x34), INT_TRANS_COMPLETE);
-    assert_eq!(probe(&mut machine.bus, (2, 1), 0x34), INT_NACK);
+    assert_eq!(probe(&mut machine.bus, (2, 1), 0x34), INT_NACK | INT_TRANS_COMPLETE);
 
     args.truncate(3);
     for fixture in ["2,1,joystick2,1234,0,false", "2,1,env-iii,25,60,100000", "2,1,tof4m,850,true", "2,1,cardkb,97"] {
@@ -40,7 +42,7 @@ fn cardputer_adv_grove_is_separate_from_the_onboard_i2c_bus() {
     let mut machine = setup_s3(&parse(&args, "esp32s3"));
     for address in [0x63, 0x44, 0x70, 0x29, 0x5f] {
         assert_eq!(probe(&mut machine.bus, (2, 1), address), INT_TRANS_COMPLETE);
-        assert_eq!(probe(&mut machine.bus, (8, 9), address), INT_NACK);
+        assert_eq!(probe(&mut machine.bus, (8, 9), address), INT_NACK | INT_TRANS_COMPLETE);
     }
 }
 

@@ -88,6 +88,9 @@ struct Program<const N: usize> {
     cmd: [u32; N],
     fifo_wait: Option<FifoWait>,
     recovering: bool,
+    /// A checked ACK mismatch ended the sequence and the controller is only
+    /// finishing the STOP it generates for that error.
+    nack_stop: bool,
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     external_clock_config: Option<u32>,
 }
@@ -102,7 +105,7 @@ impl I2c<16> { pub fn new_classic() -> Self { Self::with_slots() } }
 macro_rules! i2c_impl { ($n:literal) => {
 impl I2c<$n> {
     fn with_slots() -> Self {
-        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, external_clock_config: None }),
+        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, nack_stop: false, external_clock_config: None }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
               command_index: 0, byte_index: 0 }
     }
@@ -192,6 +195,7 @@ impl I2c<$n> {
                 if reset {
                     self.remaining = None;
                     self.program.recovering = false;
+                    self.program.nack_stop = false;
                     self.cur.clear();
                     self.expect_addr = false;
                     self.nack = false;
@@ -253,6 +257,15 @@ impl I2c<$n> {
     // S3:160-171 and C3:164-175 use the same convention.
     // S3 i2c_reg.h:16-26, 932-1006 gives 9-bit periods and 7-bit wait-high.
     fn schedule(&mut self) {
+        if self.program.nack_stop {
+            // The STOP the controller generates for an ACK mismatch uses the programmed
+            // STOP setup/hold timing (TRM §27.4.7 tSU:STO and tBUF).
+            let mask = if $n == 16 { 0x3fff } else { 0x1ff };
+            let setup_mask = if $n == 16 { 0x3ff } else { mask };
+            let cycles = (self.regs.read(0x48) & mask) + (self.regs.read(0x4c) & setup_mask) + 2;
+            self.remaining = Some(if $n == 16 { u64::from(cycles.max(1)) } else { self.clock_ticks(u64::from(cycles)) });
+            return;
+        }
         if usize::from(self.command_index) >= $n { self.remaining = None; return; }
         // Classic uses APB directly and has 14-bit SCL periods.
         let mask = if $n == 16 { 0x3fff } else { 0x1ff };
@@ -277,6 +290,7 @@ impl I2c<$n> {
     fn run(&mut self) {
         if self.is_active() { return; }
         self.nack = false;
+        self.program.nack_stop = false;
         self.transactions += 1;
         self.command_index = 0;
         self.byte_index = 0;
@@ -345,6 +359,16 @@ impl I2c<$n> {
     }
 
     fn step(&mut self) {
+        if self.program.nack_stop {
+            // The STOP generated for the ACK mismatch completes here: release the
+            // addressed peers and raise TRANS_COMPLETE, as for a listed STOP.
+            self.program.nack_stop = false;
+            for &k in &self.cur { self.devices[k].1.stop(); }
+            self.cur.clear();
+            self.int_raw |= INT_TRANS_COMPLETE;
+            self.remaining = None;
+            return;
+        }
         let i = usize::from(self.command_index);
         let c = self.program.cmd[i];
         let n = c as u8;
@@ -385,8 +409,13 @@ impl I2c<$n> {
                     ack
                 };
                 if !ack && c & (1 << 8) != 0 {
+                    // ESP32-S3 TRM §27.4.9 ack_check_en: when the received ACK does not match
+                    // ack_exp, "the master will generate an I2C_NACK_INT interrupt and a STOP
+                    // condition for data transfer". The sequence does not continue, so the
+                    // remaining commands (further READ bytes) never run; the STOP this error
+                    // generates raises TRANS_COMPLETE when it completes, like a listed STOP.
                     self.nack = true; self.int_raw |= INT_NACK; self.program.cmd[i] |= 1 << 31;
-                    self.cur.clear(); self.remaining = None;
+                    self.program.nack_stop = true;
                     return;
                 }
                 self.byte_index += 1;
@@ -481,6 +510,33 @@ mod tests {
         assert!(!i2c.is_active());
         assert_eq!(i2c.read(0x80), 9 << 1);
         assert_eq!(i2c.int_raw, 0);
+    }
+
+    #[test]
+    fn checked_ack_mismatch_ends_the_sequence_with_a_stop() {
+        let mut i2c = I2c::new();
+        // TRM §27.4.9 ack_check_en: a mismatched ACK raises NACK_INT and the master
+        // generates a STOP condition. The READ after the address never runs, and the
+        // STOP completion raises TRANS_COMPLETE like any other STOP.
+        i2c.write(0x28, INT_TRANS_START); // stepwise path, so the STOP timing is visible
+        i2c.write(0x58, 6 << 11); // START
+        i2c.write(0x5c, (1 << 11) | (1 << 8) | 1); // WRITE, ACK checked, one byte
+        i2c.write(0x60, (3 << 11) | 1); // READ one byte
+        i2c.write(0x64, 2 << 11); // STOP
+        i2c.write(0x1c, 0x63 << 1); // address 0x63, write
+        i2c.write(0x04, 1 << 5);
+        for _ in 0..200 {
+            if i2c.int_raw & INT_NACK != 0 { break; }
+            i2c.advance(1);
+        }
+        assert_ne!(i2c.int_raw & INT_NACK, 0);
+        assert_eq!(i2c.int_raw & INT_TRANS_COMPLETE, 0, "the STOP has not completed yet");
+        assert!(i2c.is_active(), "the error STOP keeps the bus busy until it completes");
+        i2c.advance(u64::MAX);
+        assert_ne!(i2c.int_raw & INT_TRANS_COMPLETE, 0);
+        assert!(!i2c.is_active());
+        assert_eq!(i2c.rx.len(), 0, "the READ after the NACK does not run");
+        assert_eq!(i2c.read(0x60) & (1 << 31), 0, "the unexecuted READ is not marked done");
     }
 
     #[test]
