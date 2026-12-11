@@ -27,7 +27,7 @@ const CURRENT_ENTRY: u32 = 0x900;
 const PREVIOUS_ENTRY: u32 = 0x904;
 const ENTRY_LOCK: u32 = 0x90c;
 const CLOCK_VALUE: u32 = 0x924;
-const CLOCK_LOAD: u32 = 0x928;
+pub(crate) const CLOCK_LOAD: u32 = 0x928;
 const CLOCK_PRESET: u32 = 0x92c;
 // r_ble_lll_sched_get_realtime_info and ble_hw_rst_soft_lc_wb read the last
 // transmitted and received buffer pointers and the PHY link status.
@@ -73,6 +73,7 @@ pub(crate) struct BleMac {
     ram: RegRam,
     state: Option<Box<State>>,
     trace: Option<Box<Trace>>,
+    rtc_sync_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -97,6 +98,7 @@ struct State {
     now: u64,
     clock_base: u32,
     clock_at: u64,
+    clock_load: Option<(u64, u32)>,
     irq: u32,
     current: u32,
     previous: u32,
@@ -115,6 +117,17 @@ struct State {
 }
 
 impl State {
+    fn advance_clock(&mut self, now: u64) {
+        self.now = now;
+        if let Some((at, value)) = self.clock_load.take_if(|(at, _)| *at <= now) {
+            self.clock_base = value;
+            self.clock_at = at;
+            if self.deadline.is_some() && matches!(self.event, Event::Start) {
+                self.deadline = Some(now);
+            }
+        }
+    }
+
     fn clock_value(&self, now: u64) -> u32 {
         self.clock_base
             .wrapping_add(((now - self.clock_at) / CYCLES_PER_US) as u32)
@@ -269,6 +282,7 @@ impl BleMac {
         self.state.as_ref().is_some_and(|s| s.observe)
     }
     pub(crate) fn reset(&mut self, now: u64) {
+        self.rtc_sync_at = None;
         if let Some(s) = self.state.as_mut() {
             **s = State {
                 observe: s.observe,
@@ -283,16 +297,20 @@ impl BleMac {
     }
     pub(crate) fn set_now(&mut self, now: u64) {
         if let Some(s) = &mut self.state {
-            s.now = now;
+            s.advance_clock(now);
         }
     }
+
+    pub(crate) fn set_rtc_sync(&mut self, at: Option<u64>) {
+        self.rtc_sync_at = at;
+    }
+
     pub(crate) fn deadline(&self) -> Option<u64> {
         let s = self.state.as_ref()?;
-        if self.ram.read(ENTRY_LOCK) & REQUEST != 0 && matches!(s.event, Event::Start) {
-            None
-        } else {
-            s.deadline
-        }
+        let radio = s.deadline.filter(|_| {
+            self.ram.read(ENTRY_LOCK) & REQUEST == 0 || !matches!(s.event, Event::Start)
+        });
+        radio.into_iter().chain(s.clock_load.map(|(at, _)| at)).min()
     }
 
     fn advertising<'a>(
@@ -502,8 +520,11 @@ impl BleMac {
         let Some(s) = self.state.as_mut() else {
             return false;
         };
-        s.now = now;
-        let Some(due) = s.deadline else { return false };
+        s.advance_clock(now);
+        if self.ram.read(ENTRY_LOCK) & REQUEST != 0 && matches!(s.event, Event::Start) {
+            return false;
+        }
+        let Some(due) = s.deadline.filter(|&due| due <= now) else { return false };
         let Some(entry) = dma(mem.bytes, s.current, 52) else {
             s.current = 0;
             s.deadline = None;
@@ -816,6 +837,7 @@ impl Device for BleMac {
             }
             PREVIOUS_ENTRY => s.previous,
             CLOCK_VALUE => s.clock_value(s.now),
+            CLOCK_LOAD => self.ram.read(off) | if s.clock_load.is_some() { REQUEST } else { 0 },
             PHY_STATUS => 1 << 8,
             REALTIME_TX => s.realtime.0,
             REALTIME_RX => s.realtime.1,
@@ -855,8 +877,11 @@ impl Device for BleMac {
             INT_CLEAR => s.irq &= !v,
             CLOCK_LOAD => {
                 if v & REQUEST != 0 {
-                    s.clock_base = self.ram.read(CLOCK_PRESET);
-                    s.clock_at = s.now;
+                    // The low-power clock synchronization sequence presets the
+                    // MAC for the pending RTC compare, not the CPU write cycle.
+                    let at = self.rtc_sync_at.take().unwrap_or(s.now);
+                    s.clock_load = Some((at, self.ram.read(CLOCK_PRESET)));
+                    s.advance_clock(s.now);
                 }
                 self.ram.write(off, v & !REQUEST);
             }
@@ -992,6 +1017,23 @@ mod tests {
             .unwrap();
         assert_eq!(word(&ram, 0x208) & PTR_MASK, 0x30c, "the advertising cursor advances");
         assert_eq!(word(&ram, 0x214) & RX_IDLE, RX_IDLE);
+    }
+
+    #[test]
+    fn mac_clock_load_latches_on_the_rtc_compare() {
+        let mut mac = BleMac::default();
+        mac.enable(false);
+        mac.set_now(10 * CYCLES_PER_US);
+        mac.set_rtc_sync(Some(40 * CYCLES_PER_US));
+        mac.write(CLOCK_PRESET, 100);
+        mac.write(CLOCK_LOAD, REQUEST);
+        assert_eq!(mac.deadline(), Some(40 * CYCLES_PER_US));
+        mac.set_now(39 * CYCLES_PER_US);
+        assert_eq!(mac.read(CLOCK_VALUE), 39);
+        assert_eq!(mac.read(CLOCK_LOAD), REQUEST);
+        mac.set_now(41 * CYCLES_PER_US);
+        assert_eq!(mac.read(CLOCK_VALUE), 101);
+        assert_eq!(mac.read(CLOCK_LOAD), 0);
     }
 
     #[test]

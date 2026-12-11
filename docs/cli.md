@@ -64,7 +64,7 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--sd-prg-us N`, `--sd-serial HEX` | (P4, S3) the card's programming time after a write or an erase, in microseconds of emulated time (default 0: instant), and its CID serial number (default: derived from the image size) |
 | `--sd-timing` | (P4 only: the S3 refuses it, its SDMMC clock tree is not decoded) commands and data take their time on the SD bus at the slot's card clock and width: CMD_DONE, DATA_OVER and the auto-stop come when the bits are through (default: at once); with `--coproc` the SDIO link's too. See [esp32p4.md](esp32p4.md), "The host" |
 | `--usb-host F` | (P4, S3, S31) a USB host on the USB-OTG port (high speed on the P4 and S31, full speed on the S3), running the commands in F (below) from power-up; the run then goes on to `--max-seconds`. On the S3 the host sees the device only once the firmware gives the internal PHY to USB-OTG (TinyUSB does). See [esp32p4.md](esp32p4.md), "USB", and [peripherals.md](peripherals.md) |
-| `--coproc c6:KEY=VALUE,...` | (P4) an ESP32-C6 co-processor on SDIO slot 1, run in lock-step with the P4 (below); `--wifi`, `--wifi-sta` and `--net` configure the C6's radio/network |
+| `--coproc c6:KEY=VALUE,...` | (P4) an ESP32-C6 co-processor on SDIO slot 1, run in lock-step with the P4 (below); `--wifi`, `--wifi-sta`, `--net` and `--ble full` configure the C6 |
 | `--board atech14\|waveshare-cam\|waveshare-lcd4b\|waveshare-amoled18-v2\|stopwatch\|none` | board model (default atech14); on the C6: `waveshare-c6-lcd147`, `xiao-esp32c6`, `m5stack-nanoc6`, `m5stack-nanoc6-enviii`, `arduino-nesso-n1` or `none`; on the P4: `waveshare-p4-lcd35` (rev ≥ 3) or `none`; on the S31: `mosaico` (alias `esp-mosaico`) or `none`; on the classic ESP32: `m5stack-basic-v27`, `m5stack-core2`, `m5stack-core2-axp192`, `ttgo-tdisplay` (alias `tdisplay`), `cyd` (alias `esp32-2432s028`), `ulanzi-tc001` (alias `tc001`), `ai-thinker-cam` (alias `esp32cam`), `esp32dev-loopback`, [classic Stick models](lx6-stick.md) or `none`/`esp32dev` |
 | `--strap HEX`, `--reset-cause HEX`, `--efuse-regs F`, `--regs-init F` | reproduce a real chip's boot state (used by the differential tests) |
 | `--no-reboot` | stop at the first chip reset instead of rebooting from ROM |
@@ -398,7 +398,8 @@ esp32sim-p4 --flash-mb 2 --bootloader p4-bootloader.bin --ptable p4-ptable.bin -
 
 | Key | Meaning |
 | --- | --- |
-| `bootloader=F`, `ptable=F`, `app=F` | the C6's images, at 0x0, 0x8000 and 0x10000 (`app` is required) |
+| `bootloader=F`, `ptable=F`, `app=F` | the C6's segmented images, at 0x0, 0x8000 and 0x10000 (`app` is required in segmented mode) |
+| `flash=F` | a merged C6 Flash image at 0x0. Use this key by itself for the images |
 | `otadata=F[@OFFSET]` | the OTA data partition's image, at 0xD000 unless an offset follows (hex) |
 | `elf=F` (repeatable), `stub=SYMBOL[=value]` (repeatable) | the C6's symbols and function stubs, as `--elf` and `--stub` for a C6 run (a C6 radio run needs `stub=bb_init=0`) |
 | `rom=F` | the C6's mask ROM ELF (default: `esp32c6_rev0_rom.elf` found as for `--rom`) |
@@ -480,6 +481,12 @@ On C6, `[ble-central]` lines report the virtual scanner's SCAN_REQ, and
 descriptors on channels 37–39. The C6 virtual central supports
 `ble connect`, `ble read-uuid`, `ble disconnect` and `ble central-stop`, plus
 Link Layer Encryption Start and encrypted ATT on the NanoC6 test bond.
+
+With a P4 and `--coproc`, `--ble full` enables this same radio on the C6.
+Use ESP-Hosted firmware with HCI over SDIO on both chips. The virtual central
+exchanges air frames with the C6, and the guest firmware exchanges HCI over SDIO.
+BLE script commands and Device Service observations address the C6 through
+the session's P4.
 
 On C3 the model implements initialization, clock capture, timer IRQs and legacy advertising on
 channels 37–39. Completion IRQs let the guest schedule its next event. `--ble-observe`

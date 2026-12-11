@@ -421,8 +421,9 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         if !o.ble { usage_error("--ble-nearby needs the virtual controller of --ble"); }
         if let Err(e) = esp_soc::ble::peer::Nearby::parse_all(&o.ble_nearby) { usage_error(&format!("--ble-nearby: {e}")); }
     }
-    let c6 = matches!(o.chip.as_str(), "c6" | "esp32c6");
-    if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3 or C6"); }
+    let c6 = matches!(o.chip.as_str(), "c6" | "esp32c6")
+        || (matches!(o.chip.as_str(), "p4" | "esp32p4") && o.coproc.is_some());
+    if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3, C6 or a P4 with a C6 co-processor"); }
     if let Some(path) = &o.script {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
         for (ln, line) in text.lines().enumerate() {
@@ -556,7 +557,7 @@ fn set_camera_image(board: &mut esp_soc::Board, path: Option<&str>) {
 }
 
 /// `--coproc`: the P4 with an ESP32-C6 on its SDIO bus, both run in lock-step (`cosim`). The P4
-/// is set up and booted as for a normal run; `--wifi`, `--net` and `--debug` also go to the C6.
+/// is set up and booted as for a normal run; `--wifi`, `--net`, `--ble full` and `--debug` go to the C6.
 /// Both consoles go to stdout line by line, the C6's prefixed `[c6] ` (or to `console=FILE`).
 fn run_cosim(o: &Opts) {
     if !matches!(o.chip.as_str(), "p4" | "esp32p4") { usage_error("--coproc: the co-processor joins an ESP32-P4 (--chip p4)"); }
@@ -591,6 +592,7 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
     let mut c6_file = spec.console.as_ref().map(|p| std::fs::File::create(p).unwrap_or_else(|e| usage_error(&format!("--coproc console={p}: {e}"))));
     let prefix = o.console_prefix;
     let mut cs = cosim::CoSim::new(p4, c6, cfg);
+    load_script(&mut cs.p4, o);
     cs.c6.borrow_mut().faults.plan = spec.faults.clone();
     let t0 = std::time::Instant::now();
     let stdout = std::io::stdout();
@@ -630,6 +632,8 @@ fn setup_coproc(o: &Opts, spec: &cosim::CoprocSpec) -> esp32c6::Machine {
     let flash = spec.flash_mb.unwrap_or(4) << 20;
     // 40:4C:CA is an Espressif OUI; the rest is made up, so the C6 reports a MAC of its own
     let mut m = esp32c6::machine(spec.mac.unwrap_or([0x40, 0x4c, 0xca, 0x00, 0x11, 0x22]), flash);
+    configure_c6_ble(&mut m, o);
+    if o.ble_full && o.ble_observe && o.service_fd.is_some() { m.bus.capture_ble_full(); }
     m.bus.set_flash_size(flash);
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     if !o.wifi.is_empty() {
@@ -643,6 +647,7 @@ fn setup_coproc(o: &Opts, spec: &cosim::CoprocSpec) -> esp32c6::Machine {
     let image = std::fs::read(&rom).unwrap_or_else(|e| usage_error(&format!("--coproc rom {}: {e}", rom.display())));
     m.load_rom(&image).unwrap_or_else(|e| usage_error(&format!("--coproc rom {}: {e}", rom.display())));
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| usage_error(&format!("--coproc {p}: {e}")));
+    if let Some(p) = &spec.flash { m.write_flash(0, &read(p)).unwrap_or_else(|e| usage_error(&format!("--coproc {p}: {e}"))); }
     for (off, path) in [(0, &spec.bootloader), (0x8000, &spec.ptable), (0x10000, &spec.app)] {
         if let Some(p) = path { m.write_flash(off, &read(p)).unwrap_or_else(|e| usage_error(&format!("--coproc {p}: {e}"))); }
     }
@@ -932,15 +937,26 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     m
 }
 
+fn configure_c6_ble(m: &mut esp32c6::Machine, o: &Opts) {
+    if o.ble_full {
+        m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
+        m.bus.scan_ble_full(o.ble_scan);
+    }
+}
+
+fn load_script<S: Soc>(m: &mut Machine<S>, o: &Opts) {
+    if let Some(p) = &o.script {
+        let script = std::fs::read_to_string(p).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
+        m.load_script(&script).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
+    }
+}
+
 fn setup_c6(o: &Opts) -> esp32c6::Machine {
     let name = if o.board == "atech14" { "none" } else { o.board.as_str() };
     let flash_mb = o.flash_mb.unwrap_or(if matches!(name, "arduino-nesso-n1" | "m5stack-unit-c6l") { 16 } else { 4 });
     let mac = o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc]);
     let mut m = esp32c6::machine(mac, flash_mb << 20);
-    if o.ble_full {
-        m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
-        m.bus.scan_ble_full(o.ble_scan);
-    }
+    configure_c6_ble(&mut m, o);
     if name == "arduino-nesso-n1" {
         m.bus.periph.efuse = esp32c6::periph::nesso_n1_efuse(mac);
     }
@@ -1344,7 +1360,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         }
         m.bus.ble_nearby(list).unwrap_or_else(|e| usage_error(&format!("--ble-nearby: {e}")));
     }
-    if let Some(p) = &o.script { m.load_script(&std::fs::read_to_string(p).unwrap_or_else(|e| usage_error(&format!("script: {e}")))).unwrap_or_else(|e| usage_error(&format!("script: {e}"))); }
+    if o.coproc.is_none() { load_script(m, o); }
     if let Some(s) = &o.serial { m.bus.serial_input(s.as_bytes()); }
     if !o.injects.is_empty() { m.add_injections(&inject_plan(o)); }
     m.host.exit_on = o.exit_on.clone().map(String::into_bytes);

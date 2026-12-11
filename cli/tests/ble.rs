@@ -54,7 +54,8 @@ fn c6_ble_without_elf_names_the_missing_symbol() {
 #[test]
 fn full_ble_mode_restricts_chips_and_excludes_hci() {
     let cases: &[(&[&str], &str)] = &[
-        (&["--chip", "s3", "--ble", "full"], "requires C3 or C6"),
+        (&["--chip", "s3", "--ble", "full"], "requires C3, C6 or a P4 with a C6 co-processor"),
+        (&["--chip", "p4", "--ble", "full"], "requires C3, C6 or a P4 with a C6 co-processor"),
         (&["--chip", "c3", "--ble", "--ble", "full"], "mutually exclusive"),
         (&["--chip", "c6", "--ble", "full", "--ble"], "mutually exclusive"),
     ];

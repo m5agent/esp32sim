@@ -17,6 +17,7 @@
 //! is the same to the instruction every time, however `run_until` is called.
 use esp32c6::Machine as C6Machine;
 use esp_periph::sdmmc::{SdCmdError, SdDataError, SdDevice, SdResponse};
+use esp_soc::json::Json;
 use esp_soc::{RunUntil, SocBus, Stop};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -83,11 +84,12 @@ pub struct Coproc {
     pub late_commands: u64,
     /// the faults the link injects, and their state
     pub faults: FaultState,
+    hci: Option<HostedHci>,
 }
 
 impl Coproc {
     pub fn new(m: C6Machine) -> Self {
-        Coproc { m, origin: 0, held: false, held_at: 0, en_glitches: 0, halted: None, reboot: true, console_mask: 2, console: Vec::new(), power_ups: 0, resets: 0, late_commands: 0, faults: FaultState::default() }
+        Coproc { m, origin: 0, held: false, held_at: 0, en_glitches: 0, halted: None, reboot: true, console_mask: 2, console: Vec::new(), power_ups: 0, resets: 0, late_commands: 0, faults: FaultState::default(), hci: None }
     }
 
     /// Where the C6 stands on the shared clock, in its own cycles.
@@ -140,6 +142,19 @@ impl Coproc {
         self.power_ups += 1;
     }
 
+    pub(crate) fn ble_observation(&self) -> Option<Json> {
+        let mut observation = self.m.bus.ble_link_observation()?;
+        if let (Json::Obj(fields), Some(hci)) = (&mut observation, &self.hci) {
+            let status = |value: Option<u8>| value.map_or(Json::Null, |code| Json::Int(i64::from(code)));
+            fields.push(("hosted-hci".into(), Json::object([
+                ("reset-requested", Json::Bool(hci.reset_requested)),
+                ("reset-status", status(hci.reset_status)),
+                ("scan-enable-status", status(hci.scan_enable_status)),
+            ])));
+        }
+        Some(observation)
+    }
+
     fn collect_console(&mut self) {
         // what the machine drained itself on a stop, then what is still in the UARTs
         for (bit, backlog) in [(1, std::mem::take(&mut self.m.console.usb)), (2, std::mem::take(&mut self.m.console.uart0))] {
@@ -149,6 +164,50 @@ impl Coproc {
         let streams = self.m.bus.console_take();
         for (i, s) in streams.iter().enumerate().take(3) {
             if self.console_mask & (1 << i) != 0 { self.console.extend_from_slice(s); }
+        }
+    }
+}
+
+/// Bounded status of controller initialization over the actual SDIO FIFO. ESP-Hosted 2.12.6
+/// common/esp_hosted_header.h puts the host's H4 command type in the last header byte;
+/// slave/main/slave_bt.c sends the controller's H4 event type as the first payload byte.
+#[derive(Default)]
+struct HostedHci {
+    fifo_start: bool,
+    reset_requested: bool,
+    reset_status: Option<u8>,
+    scan_start: Option<u16>,
+    scan_enable_status: Option<u8>,
+}
+
+impl HostedHci {
+    fn observe(&mut self, data: &[u8], from_slave: bool) {
+        if !std::mem::take(&mut self.fifo_start) {
+            return;
+        }
+        let Some(header) = data.get(..12) else { return; };
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let offset = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        // ESP_HCI_IF is 4. These short commands and events fit in the first data block
+        // and are present even when the rest of the SDIO block contains padding.
+        if header[0] != 4 || offset != header.len() {
+            return;
+        }
+        match (from_slave, header[11], data.get(offset..offset + len)) {
+            (false, 1, Some([0x03, 0x0c, 0])) => self.reset_requested = true,
+            (true, _, Some([4, 0x0e, 4, _, 0x03, 0x0c, status])) if self.reset_requested => {
+                self.reset_status = Some(*status);
+            }
+            (false, 1, Some([opcode @ (0x0c | 0x42), 0x20, _, enabled, ..])) => {
+                self.scan_start = (*enabled == 1).then_some(u16::from_le_bytes([*opcode, 0x20]));
+            }
+            (true, _, Some([4, 0x0e, 4, _, low, high, status]))
+                if self.scan_start == Some(u16::from_le_bytes([*low, *high])) =>
+            {
+                self.scan_start = None;
+                self.scan_enable_status = Some(*status);
+            }
+            _ => {}
         }
     }
 }
@@ -166,6 +225,11 @@ impl SdDevice for SdioLink {
         let fault = c.faults.on_command(now, cmd, arg);
         if fault == Some(FaultKind::CmdTimeout) { return Err(SdCmdError::NoResponse); }
         let r = c.m.bus.sdio_command(cmd, arg);
+        if let Some(hci) = &mut c.hci {
+            let function = (arg >> 28) & 7;
+            let address = (arg >> 9) & 0x1ffff;
+            hci.fifo_start = cmd == 53 && r.is_ok() && function == 1 && address >= esp32c6::sdio::FIFO_START;
+        }
         c.m.sync_irq();
         match (fault, r) {
             (Some(FaultKind::RespCrc), Ok(resp)) => Err(SdCmdError::Crc(resp)),
@@ -185,7 +249,10 @@ impl SdDevice for SdioLink {
         match c.faults.on_read_block(buf.len(), last) {
             Some(FaultKind::ReadTimeout) => Err(SdDataError::Timeout),
             Some(_) => Err(SdDataError::Crc),
-            None => Ok(()),
+            None => {
+                if let Some(hci) = &mut c.hci { hci.observe(buf, true); }
+                Ok(())
+            }
         }
     }
     fn write_data(&mut self, now: u64, data: &[u8]) -> Result<(), SdDataError> {
@@ -197,6 +264,9 @@ impl SdDevice for SdioLink {
         let r = c.m.bus.sdio_write_data(data, done);
         c.m.sync_irq();
         if fault == Some(FaultKind::WriteNoStatus) { return Err(SdDataError::NoCrcStatus); }
+        if r.is_ok() {
+            if let Some(hci) = &mut c.hci { hci.observe(data, false); }
+        }
         r
     }
     fn bus_width(&self) -> Option<u8> { let c = self.0.borrow(); (c.running() && !c.faults.dead).then(|| c.m.bus.sdio_bus_width()) }
@@ -393,6 +463,8 @@ impl FaultState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CoprocSpec {
     pub bootloader: Option<String>, pub ptable: Option<String>, pub app: Option<String>,
+    /// A vendor merged Flash image loaded at offset zero.
+    pub flash: Option<String>,
     /// the OTA data partition's image and its flash offset (0xD000 in ESP-Hosted's
     /// partitions.esp32c6.csv)
     pub otadata: Option<(String, usize)>,
@@ -415,6 +487,7 @@ impl CoprocSpec {
                 "bootloader" => s.bootloader = Some(v.into()),
                 "ptable" => s.ptable = Some(v.into()),
                 "app" => s.app = Some(v.into()),
+                "flash" => s.flash = Some(v.into()),
                 "otadata" => {
                     let (path, off) = match v.rsplit_once('@') {
                         Some((p, o)) => (p, usize::from_str_radix(o.trim_start_matches("0x"), 16).map_err(|_| format!("otadata: bad offset {o}"))?),
@@ -438,10 +511,13 @@ impl CoprocSpec {
                 "slice-us" => s.slice_ns = Some(v.parse::<u64>().ok().filter(|&u| u > 0).ok_or_else(|| format!("slice-us: {v}"))?.saturating_mul(1000)),
                 "console" => s.console = Some(v.into()),
                 "fault" => s.faults.push(Fault::parse(v)?),
-                _ => return Err(format!("unknown key {k:?} (bootloader, ptable, app, otadata, elf, stub, rom, flash-mb, mac, en, slice-us, console, fault)")),
+                _ => return Err(format!("unknown key {k:?} (bootloader, ptable, app, flash, otadata, elf, stub, rom, flash-mb, mac, en, slice-us, console, fault)")),
             }
         }
-        if s.app.is_none() { return Err("app=FILE is needed".into()); }
+        if s.flash.is_some() && (s.bootloader.is_some() || s.ptable.is_some() || s.app.is_some() || s.otadata.is_some()) {
+            return Err("flash=FILE cannot be combined with bootloader, ptable, app or otadata".into());
+        }
+        if s.flash.is_none() && s.app.is_none() { return Err("app=FILE or flash=FILE is needed".into()); }
         Ok(s)
     }
 }
@@ -472,7 +548,10 @@ impl<R: crate::Revision> CoSim<R> {
         c6.console.capture = true;
         let mut coproc = Coproc::new(c6);
         (coproc.reboot, coproc.console_mask) = (cfg.reboot_c6, cfg.c6_console);
+        let hosted_ble = coproc.m.bus.ble_enabled();
+        coproc.hci = hosted_ble.then(HostedHci::default);
         let c6 = Rc::new(RefCell::new(coproc));
+        if hosted_ble { p4.bus.hosted_ble = Some(c6.clone()); }
         let (pins, _) = crate::board::hosted_wiring(p4.bus.board.name());
         p4.bus.attach_sdio(pins, Box::new(SdioLink(c6.clone())));
         let mut s = CoSim { p4, c6, cfg, now_ns: 0, en: true, p4_console: Vec::new(), lines: Vec::new(), summary: Summary::default() };

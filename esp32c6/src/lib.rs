@@ -26,6 +26,7 @@ mod ble_aes;
 mod ble_air;
 mod ble_ccm;
 mod ble_mac;
+mod ble_rtc;
 mod ecc;
 
 mod watchdog;
