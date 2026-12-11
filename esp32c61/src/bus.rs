@@ -142,17 +142,17 @@ impl SocBus {
         for v in &mut self.code_ver[FLASH_CODE..=PSRAM_CODE] { *v = v.wrapping_add(1); }
     }
 
-    fn dma_read(&self, addr: u32, len: usize) -> Option<&[u8]> {
+    fn dma_read(sram: &[u8], addr: u32, len: usize) -> Option<&[u8]> {
         let off = addr.checked_sub(SRAM.start)? as usize;
-        self.sram.get(off..off.checked_add(len)?)
+        sram.get(off..off.checked_add(len)?)
     }
 
-    fn dma_word(&self, addr: u32) -> u32 {
-        self.dma_read(addr, 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
+    fn dma_word(sram: &[u8], addr: u32) -> u32 {
+        Self::dma_read(sram, addr, 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
     }
 
     fn dma_write(&mut self, addr: u32, bytes: &[u8]) -> bool {
-        self.dma_read(addr, bytes.len()).is_some() && self.write_memory(addr, bytes).is_ok()
+        Self::dma_read(&self.sram, addr, bytes.len()).is_some() && self.write_memory(addr, bytes).is_ok()
     }
 
     fn wifi_tx(&mut self, now_us: u64) {
@@ -160,11 +160,11 @@ impl SocBus {
         // TX packet has an 8-byte control header, whose low 14 bits are the frame length.
         const TX_HEADER: usize = 8;
         for (queue, desc) in std::mem::take(&mut self.periph.wifi.tx_pending) {
-            let control = self.dma_word(desc);
-            let pkt = self.dma_word(desc + 4);
+            let control = Self::dma_word(&self.sram, desc);
+            let pkt = Self::dma_word(&self.sram, desc + 4);
             let size = ((control >> 14) & wifi::DESC_LEN) as usize;
-            let len = (self.dma_word(pkt) & wifi::DESC_LEN) as usize;
-            let frame = self.dma_read(pkt, size)
+            let len = (Self::dma_word(&self.sram, pkt) & wifi::DESC_LEN) as usize;
+            let frame = Self::dma_read(&self.sram, pkt, size)
                 .and_then(|p| p.get(TX_HEADER..TX_HEADER + len)).filter(|f| f.len() >= 10)
                 .map(<[u8]>::to_vec);
             let mac = &mut self.periph.wifi;
@@ -181,10 +181,12 @@ impl SocBus {
     fn wifi_rx(&mut self, now_us: u64) {
         let link = &self.periph.wifi.link;
         if link.nothing_due(now_us) { return; }
-        let busy = self.dma_word(link.last_rx_desc()) & RX_DESC_HAS_DATA != 0;
+        let busy = Self::dma_word(&self.sram, link.last_rx_desc()) & RX_DESC_HAS_DATA != 0;
         let Some(frame) = self.periph.wifi.link.next_rx(now_us, busy) else { return };
         let Some(desc) = self.periph.wifi.rx_descriptor() else { self.periph.wifi.link.drop_rx_unarmed(); return };
-        let (control, buf, next) = (self.dma_word(desc), self.dma_word(desc + 4), self.dma_word(desc + 8));
+        let control = Self::dma_word(&self.sram, desc);
+        let buf = Self::dma_word(&self.sram, desc + 4);
+        let next = Self::dma_word(&self.sram, desc + 8);
         let total = wifi::RX_HEADER + frame.len() + 4;
         if control & (wifi::DESC_OWNER | RX_DESC_HAS_DATA) != wifi::DESC_OWNER || total > (control & wifi::DESC_LEN) as usize {
             self.periph.wifi.link.drop_rx();
@@ -254,7 +256,8 @@ impl SocBus {
             }
             wifi::BASE..wifi::END => {
                 let off = addr - wifi::BASE;
-                self.periph.wifi.write(off, v, self.cycles);
+                let sram = &self.sram;
+                self.periph.wifi.write(off, v, self.cycles, |addr| Self::dma_word(sram, addr));
                 self.irq_dirty = true;
             }
             wifi::MODEM_RESET => {
@@ -506,6 +509,28 @@ impl esp_soc::SocBus for SocBus {
 mod tests {
     use super::*;
     use esp_soc::SocBus as _;
+
+    #[test]
+    fn wifi_rx_reload_follows_the_appended_tail_link() {
+        let mut bus = SocBus::new([0; 6], 4 * 1024 * 1024, 0);
+        let rx_control = wifi::BASE + 0x80;
+        let rx_base = wifi::BASE + 0x84;
+        let rx_next = wifi::BASE + 0x88;
+        let enable = 1 << 31;
+        let tail = wifi::DMA_BASE + 0x100;
+        let new_head = wifi::DMA_BASE + 0x200;
+
+        bus.write32(rx_base, tail).unwrap();
+        bus.write32(rx_control, enable).unwrap();
+        bus.periph.wifi.rx_filled(tail, 0);
+        bus.write32(rx_control, enable | 1).unwrap();
+        assert_eq!(bus.read32(rx_next).unwrap(), 0);
+
+        bus.write32(tail + 8, new_head).unwrap();
+        bus.write32(rx_control, enable | 1).unwrap();
+        assert_eq!(bus.read32(rx_next).unwrap(), 0x200);
+        assert_eq!(bus.periph.wifi.rx_descriptor(), Some(new_head));
+    }
 
     #[test]
     fn lp_aon_software_reset_uses_the_register_address_and_trigger_bit() {

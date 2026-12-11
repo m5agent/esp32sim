@@ -75,7 +75,7 @@ impl WifiMac {
         }
     }
 
-    pub fn write(&mut self, off: u32, value: u32, cycles: u64) {
+    pub fn write(&mut self, off: u32, value: u32, cycles: u64, read_dma_word: impl FnOnce(u32) -> u32) {
         match off {
             INIT => {
                 if value & 2 != 0 {
@@ -93,7 +93,13 @@ impl WifiMac {
                 if self.rx_next == 0 { self.rx_next = value & DESC_OFFSET; }
             }
             RX_CONTROL => {
-                if value & 1 != 0 && self.rx_next == 0 { self.rx_next = self.ram[0].read(RX_BASE) & DESC_OFFSET; }
+                if value & 1 != 0 && self.rx_next == 0 {
+                    // rev100 ROM wDev_AppendRxBlocks links new buffers from the old tail
+                    // before pulsing reload. RX_BASE can still point to a consumed buffer.
+                    let last = self.link.last_rx_desc();
+                    let next = if last == 0 { self.ram[0].read(RX_BASE) } else { read_dma_word(last + 8) };
+                    self.rx_next = next & DESC_OFFSET;
+                }
                 self.ram[0].write(off, value & !1);
             }
             TX_DONE_CLEAR => self.tx_done &= !value,
@@ -146,31 +152,32 @@ mod tests {
         let mut mac = WifiMac::default();
         let ap = esp_soc::wifi::ApConfig::parse("ssid=c61-test").unwrap();
         mac.link.attach_new(ap, None, &Default::default());
-        mac.write(INIT, 2, 123);
+        let no_dma = |_| panic!("unexpected DMA read");
+        mac.write(INIT, 2, 123, no_dma);
         assert_eq!(mac.read(INIT, 123) & 1, 0);
         assert_eq!(mac.read(INIT, 123 + crate::bus::CYCLES_PER_US) & 1, 1);
         assert!(mac.link.on_air());
 
-        mac.write(RX_BASE, 0x100, 0);
+        mac.write(RX_BASE, 0x100, 0, no_dma);
         assert_eq!(mac.rx_descriptor(), None);
-        mac.write(RX_CONTROL, RX_ENABLE | 1, 0);
+        mac.write(RX_CONTROL, RX_ENABLE | 1, 0, no_dma);
         let desc = DMA_BASE | 0x100;
         assert_eq!(mac.rx_descriptor(), Some(desc));
         mac.rx_filled(desc, DMA_BASE | 0x200);
         assert_eq!(mac.read(RX_LAST_FULL, 0), desc);
         assert_eq!(mac.read(RX_NEXT, 0), 0x200);
         assert!(!mac.irq());
-        mac.write(INT_ENABLE, RX_EVENT | TX_EVENT, 0);
+        mac.write(INT_ENABLE, RX_EVENT | TX_EVENT, 0, no_dma);
         assert!(mac.irq());
 
-        mac.write(TX_QUEUE_0 - 2 * 16, TX_START | 0x320, 0);
+        mac.write(TX_QUEUE_0 - 2 * 16, TX_START | 0x320, 0, no_dma);
         assert_eq!(std::mem::take(&mut mac.tx_pending), [(2, DMA_BASE | 0x320)]);
         mac.tx_complete(2, true);
         assert_eq!(mac.read(TX_DONE, 0), 1 << 2);
         assert_eq!(mac.read(INT_STATUS, 0), RX_EVENT | TX_EVENT);
-        mac.write(INT_CLEAR, RX_EVENT, 0);
+        mac.write(INT_CLEAR, RX_EVENT, 0, no_dma);
         assert_eq!(mac.read(INT_STATUS, 0), TX_EVENT);
-        mac.write(TX_DONE_CLEAR, 1 << 2, 0);
+        mac.write(TX_DONE_CLEAR, 1 << 2, 0, no_dma);
         assert_eq!(mac.read(TX_DONE, 0), 0);
 
         mac.reset();
