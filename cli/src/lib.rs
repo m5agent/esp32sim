@@ -436,8 +436,15 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
                 usage_error("subscribe-hid requires S3 full BLE");
             }
             if matches!(command, esp_soc::ble::peer::Command::EncryptLtk(..)) && !(c6 && o.ble_full) { usage_error("encrypt-ltk requires C6 full BLE"); }
-            if c6 && o.ble_full && !matches!(command, esp_soc::ble::peer::Command::Connect | esp_soc::ble::peer::Command::Disconnect | esp_soc::ble::peer::Command::CentralStop | esp_soc::ble::peer::Command::ReadUuid(..) | esp_soc::ble::peer::Command::EncryptLtk(..)) { usage_error(&format!("script: line {}: unsupported C6 full BLE command", ln + 1)); }
-            if o.ble_full && matches!(command, esp_soc::ble::peer::Command::Discover | esp_soc::ble::peer::Command::Read(_) | esp_soc::ble::peer::Command::Write(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
+            use esp_soc::ble::peer::Command;
+            if c6 && o.ble_full && !matches!(command, Command::Connect | Command::Disconnect
+                | Command::CentralStop | Command::ReadUuid(..) | Command::EncryptLtk(..) | Command::Read(_) | Command::Write(..))
+            {
+                usage_error(&format!("script: line {}: unsupported C6 full BLE command", ln + 1));
+            }
+            if o.ble_full && !c6 && matches!(command, Command::Discover | Command::Read(_) | Command::Write(..)) {
+                usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1));
+            }
             if !o.ble && !o.ble_full { usage_error(&format!("script: line {}: BLE requires --ble and the application ELF", ln + 1)); }
         }
     }

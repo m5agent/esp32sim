@@ -571,6 +571,7 @@ pub struct Peripherals {
     pub cpu_sub: RegRam,
     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
     pub misc: Misc,
+    pub(crate) trace_coex: bool,
     pub spi_exec: bool,
     clock: ClockTree<4>,
     watchdog_due: u64,
@@ -683,7 +684,7 @@ impl Peripherals {
             rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(), ble_aes: crate::ble_aes::BleAes::new(),
             ble_rtc: Default::default(), ble_mac: Default::default(), intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
-            misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
+            misc: Misc::new(), trace_coex: false, spi_exec: false, clock: Self::new_clock(),
             watchdog_due: u64::MAX, watchdogs: Box::new(Watchdogs::new()),
             optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
         }
@@ -716,7 +717,23 @@ impl Peripherals {
         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
     }
 
-    pub fn read32(&mut self, addr: u32) -> u32 { mmio::read32(self, addr) }
+    pub fn read32(&mut self, addr: u32) -> u32 {
+        let value = mmio::read32(self, addr);
+        if self.trace_coex { self.log_coex_access("rd", addr, value); }
+        value
+    }
+
+    #[cold]
+    fn log_coex_access(&self, op: &str, addr: u32, value: u32) {
+        // IDF v5.5.5 modem_lpcon_reg.h and interrupt_matrix_reg.h. The ROM's
+        // coex_hw_timer_* and libpp's Wi-Fi timeslice routines access the other offsets.
+        if matches!(addr, 0x6001_0020 | 0x600a_4ca8 | 0x600a_4dd8 | 0x600a_d000
+            | 0x600a_f008 | 0x600a_f018 | 0x600a_f024 | 0x600a_f400..=0x600a_f4d8)
+        {
+            let now_us = self.clock.cycles() / (CPU_HZ / 1_000_000);
+            eprintln!("[c6-coex] us={now_us} {op} addr={addr:#010x} value={value:#010x} pc={:#010x}", self.misc.cur_pc);
+        }
+    }
 
     fn i2c_pin(&self, signal: usize) -> Option<u8> {
         esp_soc::pins::ChipPins::C6.routes(&self.gpio, &self.io_mux).i2c_pin(signal)
@@ -739,6 +756,7 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }
         if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }
         let fx = mmio::write32(self, addr, v);
+        if self.trace_coex { self.log_coex_access("wr", addr, v); }
         // IDF v5.5.5 components/soc/esp32c6/include/modem/modem_syscon_reg.h:
         // esp_restart_noos pulses MODEM_RST_CONF before asking for a CPU-only reset.
         if addr == 0x600a_9810 {

@@ -233,6 +233,16 @@ impl BleMac {
                 .ok_or("central is not connected")?
                 .disconnect(),
             Command::CentralStop => s.peer.as_mut().ok_or("central is not connected")?.stop(),
+            Command::Read(handle) => s
+                .peer
+                .as_mut()
+                .ok_or("central is not connected")?
+                .read_handle(handle)?,
+            Command::Write(handle, value) => s
+                .peer
+                .as_mut()
+                .ok_or("central is not connected")?
+                .start_write(handle, &value)?,
             Command::ReadUuid(service, characteristic) => {
                 let read = esp_soc::ble::peer::UuidRead::new(service, characteristic);
                 if let Some(peer) = s.peer.as_mut() {
@@ -245,7 +255,7 @@ impl BleMac {
             }
             _ => {
                 return Err(
-                    "C6 full BLE supports connect, disconnect, central-stop, encrypt-ltk, encrypt-test-bond and read-uuid".into(),
+                    "C6 full BLE supports connect, disconnect, central-stop, encrypt-ltk, encrypt-test-bond, read, read-uuid, write and subscribe".into(),
                 );
             }
         }
@@ -274,7 +284,7 @@ impl BleMac {
             usize::from(s.connect)
                 + usize::from(
                     s.pending_read.is_some()
-                        || s.peer.as_ref().is_some_and(ble_air::Central::pending_read),
+                        || s.peer.as_ref().is_some_and(ble_air::Central::pending_att_request),
                 )
         })
     }

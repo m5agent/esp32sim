@@ -19,6 +19,7 @@ function page(rotate = 0) {
     URLSearchParams, location: { search: '?rotate=' + rotate }, ArrayBuffer,
     boardName: null, lcdRotation: rotate, PANEL_ROTATE: {},
     setLcdRotation(value) { context.lcdRotation = +value; }, lineHint() { return ''; },
+    resetTouchInput() {},
   });
   vm.runInContext(html.slice(html.indexOf('const PANEL_TEXT'), html.indexOf('const PANEL_ROTATE')), context);
   vm.runInContext(html.slice(html.indexOf('function syncTitle()'), html.indexOf('function setEmulatorStatus')), context);

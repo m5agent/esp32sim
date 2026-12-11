@@ -257,3 +257,17 @@ Milestones:
 The main technical risk is not the virtual AP; it is recovering the C6 WiFi 6 MAC/PHY firmware
 contract. If M0 cannot produce a stable specimen and trace, stop before adding guessed registers
 and implement the clearly labelled network shim fallback instead.
+
+### Coexistence diagnostics
+
+On C6, `--debug coex,wifi-frames` records selected guest COEX MMIO accesses
+and Wi-Fi MAC descriptor deliveries with a guest microsecond timestamp.
+Combine this with `--ble full --ble-observe` and `--pcap` to align controller
+events and station traffic. The Wi-Fi timestamps mark descriptor handling.
+They do not describe a PHY transmit duration or a COEX grant. Similarly the
+register trace does not imply that an observed timer load can expire.
+
+The full C6 virtual central accepts `ble subscribe CCC_HANDLE` (ATT Write
+Request carrying `01 00`), `ble write HANDLE HEX`, and `ble read HANDLE`.
+These commands are inputs to native CLI test scripts. A new ATT request
+can start after the previous response. `--ble-observe` captures notification PDUs.

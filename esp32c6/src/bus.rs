@@ -444,7 +444,7 @@ impl SocBus {
             let len = packet.get(..4).map_or(0, |w| (u32::from_le_bytes(w.try_into().unwrap()) & 0x3fff) as usize);
             let frame = packet.get(TX_HEADER..TX_HEADER + len).unwrap_or_default().to_vec();
             if frame.is_empty() && !packet.is_empty() { eprintln!("[wifi] TX queue {}: a {}-byte packet whose header says {} bytes of frame; not sent", queue, packet.len(), len); }
-            if self.periph.wifi_mac.log || self.debug.has("wifi-frames") { eprintln!("[wifi] TX queue {} desc {:#010x} {}", queue, desc, esp_soc::wifi::describe(&frame)); }
+            if self.periph.wifi_mac.log || self.debug.has("wifi-frames") { eprintln!("[wifi] TX queue {queue} desc {desc:#010x} us={now_us} bytes={len} {}", esp_soc::wifi::describe(&frame)); }
             let mac = &mut self.periph.wifi_mac;
             mac.tx_done(queue);
             mac.link.station_tx(&frame, now_us);
@@ -494,7 +494,7 @@ impl SocBus {
         let filled = (dw0 & !(0x3fff << 14)) | (total as u32) << 14 | 1 << 30;           // length, has_data; size and owner stay
         self.sram_store(desc, &filled.to_le_bytes());
         self.periph.wifi_mac.rx_filled(desc, next);
-        if log { eprintln!("[wifi] RX -> desc {:#010x} (was {:#010x}, next {:#010x}) buf {:#010x} {}", desc, dw0, next, buf, esp_soc::wifi::describe(frame)); }
+        if log || self.debug.has("wifi-frames") { eprintln!("[wifi] RX -> desc {desc:#010x} (was {dw0:#010x}, next {next:#010x}) buf {buf:#010x} us={now_us} bytes={} {}", frame.len(), esp_soc::wifi::describe(frame)); }
         self.irq_dirty = true;
     }
 

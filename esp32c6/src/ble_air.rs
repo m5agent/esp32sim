@@ -144,11 +144,27 @@ pub(crate) struct Central {
     outgoing: VecDeque<Vec<u8>>,
     sent_data: bool,
     sent_encrypted: bool,
-    read: Option<UuidRead>,
+    request: Option<AttRequest>,
     security: Security,
     version_sent: bool,
     stopping: bool,
     stopped: bool,
+}
+
+enum AttRequest {
+    DiscoverAndRead(UuidRead),
+    Read,
+    Write,
+}
+
+impl AttRequest {
+    fn response_opcode(&self) -> u8 {
+        match self {
+            Self::DiscoverAndRead(read) => read.expected(),
+            Self::Read => 0x0b,
+            Self::Write => 0x13,
+        }
+    }
 }
 
 // Fixed central SKD/IV halves make the scripted exchange reproducible.
@@ -225,7 +241,7 @@ impl Central {
             outgoing,
             sent_data: false,
             sent_encrypted: false,
-            read: None,
+            request: None,
             security: Security::Clear,
             version_sent: false,
             stopping: false,
@@ -277,7 +293,7 @@ impl Central {
         if !matches!(self.security, Security::Clear) {
             return Err("BLE link encryption is already active or pending".into());
         }
-        if self.read.is_some() || self.stopping || self.stopped {
+        if self.request.is_some() || self.stopping || self.stopped {
             return Err("BLE link is busy or disconnected".into());
         }
         // Zero Rand and EDIV select the fixture's pre-provisioned LTK.
@@ -302,19 +318,35 @@ impl Central {
     }
 
     pub(crate) fn start_read(&mut self, read: UuidRead) -> Result<(), String> {
+        self.start_att(&read.request(), AttRequest::DiscoverAndRead(read))
+    }
+
+    pub(crate) fn read_handle(&mut self, handle: u16) -> Result<(), String> {
+        self.start_att(&esp_soc::ble::peer::att_read(handle), AttRequest::Read)
+    }
+
+    pub(crate) fn start_write(&mut self, handle: u16, value: &[u8]) -> Result<(), String> {
+        // ATT Write Request, within the default MTU (Command bounds the value to 20 bytes).
+        let mut request = vec![0x12];
+        request.extend_from_slice(&handle.to_le_bytes());
+        request.extend_from_slice(value);
+        self.start_att(&request, AttRequest::Write)
+    }
+
+    fn start_att(&mut self, pdu: &[u8], request: AttRequest) -> Result<(), String> {
         if self.security.pending() || self.stopping || self.stopped {
             return Err("BLE link is busy or disconnected".into());
         }
-        if self.read.is_some() {
-            return Err("a BLE read is already pending".into());
+        if self.request.is_some() {
+            return Err("a BLE ATT request is already pending".into());
         }
-        self.att(&read.request());
-        self.read = Some(read);
+        self.att(pdu);
+        self.request = Some(request);
         Ok(())
     }
 
-    pub(crate) fn pending_read(&self) -> bool {
-        self.read.is_some()
+    pub(crate) fn pending_att_request(&self) -> bool {
+        self.request.is_some()
     }
 
     fn control(&mut self, body: &[u8]) {
@@ -423,29 +455,38 @@ impl Central {
                 opcode => self.control(&[7, opcode]),
             },
             2 if pdu.get(3..6) == Some(&[0, 4, 0]) && pdu[2] as usize + 6 == pdu.len() => {
-                let mut read = self.read.take()?;
-                // The guest retransmits a page until its buffer is released;
-                // an earlier stage's page must not reset the discovery. An ATT
-                // error (0x01) still reaches the read so it is reported.
-                if pdu.get(6).copied() != Some(read.expected()) && pdu.get(6).copied() != Some(1) {
-                    self.read = Some(read);
+                let body = &pdu[6..];
+                let request = self.request.take()?;
+                // In-flight notifications and earlier discovery pages can arrive
+                // ahead of the response. Keep waiting for the expected opcode.
+                let opcode = body.first().copied();
+                if opcode == Some(1) {
+                    return Some(format!("[ble-att] ATT error {}", esp_soc::ble::peer::hex(body)));
+                }
+                if opcode != Some(request.response_opcode()) {
+                    self.request = Some(request);
                     return None;
                 }
-                match read.receive(&pdu[6..]) {
-                    Ok(ReadStep::Request(request)) => {
-                        self.att(&request);
-                        self.read = Some(read);
-                    }
-                    Ok(ReadStep::Value(value)) => {
-                        return Some(format!(
-                            "[ble-att] value={} text={:?}{}",
-                            esp_soc::ble::peer::hex(&value),
-                            String::from_utf8_lossy(&value),
-                            mic.map_or_else(String::new, |counter| format!(" MIC verified counter={counter}"))
-                        ));
-                    }
-                    Err(error) => return Some(format!("[ble-att] {error}")),
-                }
+                let value = match request {
+                    AttRequest::Read => body[1..].to_vec(),
+                    AttRequest::Write if body == [0x13] => return Some("[ble-att] write complete".into()),
+                    AttRequest::Write => return Some("[ble-att] malformed Write Response".into()),
+                    AttRequest::DiscoverAndRead(mut read) => match read.receive(body) {
+                        Ok(ReadStep::Request(request)) => {
+                            self.att(&request);
+                            self.request = Some(AttRequest::DiscoverAndRead(read));
+                            return mic.map(|counter| format!("[ble-ccm] peer MIC verified counter={counter}"));
+                        }
+                        Ok(ReadStep::Value(value)) => value,
+                        Err(error) => return Some(format!("[ble-att] {error}")),
+                    },
+                };
+                return Some(format!(
+                    "[ble-att] value={} text={:?}{}",
+                    esp_soc::ble::peer::hex(&value),
+                    String::from_utf8_lossy(&value),
+                    mic.map_or_else(String::new, |counter| format!(" MIC verified counter={counter}"))
+                ));
             }
             _ => (),
         }
@@ -495,6 +536,28 @@ mod central_tests {
         assert!(reply(&mut central, &[0x07, 1, 5]).is_none());
         assert_eq!(next(&mut central), response);
         (central, cipher)
+    }
+
+    #[test]
+    fn central_subscribes_over_att_and_serializes_requests() {
+        let mut central = Central::new(0);
+        assert_eq!(next(&mut central)[2], 8);
+        reply(&mut central, &[7, 9, 9, 1, 0, 0, 0, 0, 0, 0, 0]);
+
+        central.start_write(0x1234, &[1, 0]).unwrap();
+        assert!(central.pending_att_request());
+        assert!(central.start_read(UuidRead::new([0; 16], [0; 16])).is_err());
+        assert_eq!(&next(&mut central)[6..], &[0x12, 0x34, 0x12, 1, 0]);
+        let ack = &[0x0a, 5, 1, 0, 4, 0, 0x13];
+        assert_eq!(reply(&mut central, ack).as_deref(), Some("[ble-att] write complete"));
+        assert!(!central.pending_att_request());
+        assert!(reply(&mut central, ack).is_none());
+        central.read_handle(0x1233).unwrap();
+        assert!(central.start_write(0x1234, &[0, 0]).is_err());
+        assert_eq!(&next(&mut central)[6..], &[0x0a, 0x33, 0x12]);
+        assert!(reply(&mut central, &[0x06, 7, 3, 0, 4, 0, 0x1b, 0x33, 0x12]).is_none());
+        let value = &[0x0e, 6, 2, 0, 4, 0, 0x0b, 0x42];
+        assert!(reply(&mut central, value).unwrap().contains("value=42"));
     }
 
     #[test]
