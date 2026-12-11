@@ -132,8 +132,8 @@ impl Csi {
         })
     }
 
-    pub fn complete(&mut self, received: bool, frame: &CsiFrame, bytes: usize) {
-        if received {
+    pub fn complete(&mut self, received: Option<usize>, frame: &CsiFrame, bytes: usize) {
+        if received == Some(bytes) {
             self.frames += 1;
             if self.debug {
                 eprintln!(
@@ -144,7 +144,7 @@ impl Csi {
         } else {
             self.raw |= BUFFER_OVERRUN;
             if self.debug {
-                eprintln!("[csi] FIFO stall: no completed DW-GDMA transfer");
+                eprintln!("[csi] FIFO stall: DW-GDMA drained {}/{bytes} bytes", received.unwrap_or(0));
             }
         }
     }

@@ -10,6 +10,7 @@ pub struct DwDma {
     ram: RegRam,
     enabled: u32,
     raw: [u32; 4],
+    csi_written: [usize; 4],
     pub due: Option<u64>,
     pub bytes: Vec<u8>,
 }
@@ -17,7 +18,7 @@ impl Default for DwDma {
     fn default() -> Self {
         let mut ram = RegRam::new();
         for channel in 0..4 { ram.write(0x180 + 0x100 * channel, u32::MAX); }
-        Self { ram, enabled: 0, raw: [0; 4], due: None, bytes: Vec::new() }
+        Self { ram, enabled: 0, raw: [0; 4], csi_written: [0; 4], due: None, bytes: Vec::new() }
     }
 }
 impl DwDma {
@@ -28,14 +29,15 @@ impl DwDma {
             && self.ram.read(0x124 + i * 0x100) & 7 == 1)
     }
 
-    /// CSI bridge -> memory, peripheral flow control and hardware source
-    /// handshake 1. IDF's CSI driver uses a contiguous transfer (SAR/DAR/
-    /// BLOCK_TS in the channel itself); DSI continues to use the LLI walker.
-    pub fn capture(&mut self, memory: &mut impl SdmmcMemory, fifo: crate::csi::Fifo<'_>) -> bool {
-        if !self.active() { return false; }
+    /// CSI bridge -> memory on hardware source handshake 1, in either flow-control mode.
+    /// IDF's CSI driver uses contiguous transfers; DSI continues to use the LLI walker.
+    /// Return the bytes drained from this frame, even if a DMAC-controlled block is still open.
+    pub(crate) fn capture(&mut self, memory: &mut crate::bus::DmaView<'_>, fifo: crate::csi::Fifo<'_>) -> Option<usize> {
+        if !self.active() { return None; }
         for i in 0..4 {
-            let off = 0x100 + i * 0x100;
-            if self.enabled & (1 << i) == 0 || self.ram.read(off + 0x24) & 0x18f != 0x84 {
+            let off = 0x100 + i as u32 * 0x100;
+            let flow = self.ram.read(off + 0x24) & 0x18f;
+            if self.enabled & (1 << i) == 0 || !matches!(flow, 0x82 | 0x84) {
                 continue;
             }
             let config = self.ram.read(off + 0x20);
@@ -43,24 +45,41 @@ impl DwDma {
             let destination = self.ram.read(off + 8);
             let source_valid = self.ram.read(off) == crate::csi::FIFO_ADDR && self.ram.read(off + 4) == 0;
             let destination_valid = self.ram.read(off + 0x0c) == 0 && destination.is_multiple_of(8);
-            // CTL: fixed source, incrementing destination, 64-bit on both ports.
-            // TT_FC=4 uses the bridge's final request to end the block.
-            // BLOCK_TS does not cap the flow-controlled transfer.
+            // DW_axi_dmac Databook 1.02a §2.9–2.10: TT_FC=2 counts source
+            // transfers; TT_FC=4 ends at dma_last (the end of this CSI frame).
+            // IDF v5.5.5 hal/dw_gdma_ll.h encodes BLOCK_TS as source beats - 1.
+            let beats = (self.ram.read(off + 0x10) & 0x3f_ffff) as usize + 1;
+            let block_bytes = if flow == 0x82 { beats << (ctl >> 8 & 7) } else { fifo.bytes.len() };
+            let written = self.csi_written[i];
+            let remaining = block_bytes.saturating_sub(written);
+            let bytes = remaining.min(fifo.bytes.len());
+            // IDF v5.5.5 soc/dw_gdma_reg.h: CTL1.IOC_BLKTFR gates block-done;
+            // DMA transfer-done is independent of the block interrupt.
+            let done = 2 | (self.ram.read(off + 0x1c) >> 26 & 1);
+            // DAR gives an address, not a guest heap allocation size. In source-flow
+            // mode the guest must allocate one frame; check its entire DMA-visible
+            // range before writing. In DMAC-flow mode also stay within BLOCK_TS.
             let result = if !source_valid { 1 << 5 }
                 else if !destination_valid { 1 << 6 }
-                else if config & 15 != 0 || ctl & 0x3f50 != 0x1b10 { 1 << 13 }
-                else if Self::drain_csi(memory, destination, fifo) { (1 << 1) | 1 }
-                else { 1 << 6 };
+                else if config & 15 != 0 || ctl & 0x3f50 != 0x1b10 || remaining == 0 { 1 << 13 }
+                else if !memory.contains_destination(destination, block_bytes) ||
+                        !Self::drain_csi(memory, destination + written as u32, fifo, bytes) { 1 << 6 }
+                else if bytes == remaining { done }
+                else {
+                    self.csi_written[i] += bytes;
+                    return Some(bytes);
+                };
             self.enabled &= !(1 << i);
-            self.raw[i as usize] |= result;
-            return result & 2 != 0;
+            self.csi_written[i] = 0;
+            self.raw[i] |= result;
+            return (result & 2 != 0).then_some(bytes);
         }
-        false
+        None
     }
 
-    fn drain_csi(memory: &mut impl SdmmcMemory, mut addr: u32, fifo: crate::csi::Fifo<'_>) -> bool {
+    fn drain_csi(memory: &mut impl SdmmcMemory, mut addr: u32, fifo: crate::csi::Fifo<'_>, bytes: usize) -> bool {
         let mut swapped = Vec::new();
-        for burst in fifo.bytes.chunks(fifo.burst) {
+        for burst in fifo.bytes[..bytes].chunks(fifo.burst) {
             let bytes = if fifo.reverse_bytes {
                 swapped.clear();
                 for beat in burst.as_chunks::<8>().0 {
@@ -132,7 +151,11 @@ impl Device for DwDma {
         match off {
             0x18 => {
                 let write_mask = value >> 8 & 15;
-                self.enabled = (self.enabled & !write_mask) | (value & write_mask);
+                let enabled = (self.enabled & !write_mask) | (value & write_mask);
+                for (i, written) in self.csi_written.iter_mut().enumerate() {
+                    if (self.enabled ^ enabled) & (1 << i) != 0 { *written = 0; }
+                }
+                self.enabled = enabled;
             }
             0x58 if value & 1 != 0 => *self = Self::default(),
             0x198..=0x498 if off & 255 == 0x98 => self.raw[((off - 0x198) / 256) as usize] &= !value,
