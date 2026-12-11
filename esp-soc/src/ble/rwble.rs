@@ -586,9 +586,9 @@ impl BleLc {
                             }
                             0x0c => c.version(),
                             9 => {},
-                            0x14 if matches!(self.layout, Layout::S3) =>
-                                c.outgoing.push_back(vec![3, 9, 0x15, 27, 0, 0x48, 1, 27, 0, 0x48, 1]),
                             7 | 0x0d | 0x11 if matches!(self.layout, Layout::S3) => {},
+                            // Core 5.4, Vol 6 Part B §5: the virtual peer does not
+                            // advertise optional procedures such as Data Length Update.
                             opcode if matches!(self.layout, Layout::S3) =>
                                 c.outgoing.push_back(vec![3, 2, 7, opcode]),
                             _ => return Err("unsupported LL control procedure"),
@@ -1433,6 +1433,22 @@ mod tests {
         assert_eq!(half(&ram, base + 0x41c), 0x140e);
         assert!(d.state.as_ref().unwrap().connection.as_ref().unwrap().pending.is_none());
         assert_ne!(d.state.as_ref().unwrap().raw & (1 << 1), 0);
+    }
+
+    #[test]
+    fn s3_central_rejects_unadvertised_data_length_update() {
+        let (mut d, mut ram) = advertising_fixture();
+        d.layout = Layout::S3;
+        d.state.as_mut().unwrap().connection = Some(Connection::default());
+        let base = DRAM_IN_SRAM;
+        put_half(&mut ram, base + 0x1402, 0x0903);
+        ram[base + 0x2c00..base + 0x2c09]
+            .copy_from_slice(&[0x14, 27, 0, 0x48, 1, 27, 0, 0x48, 1]);
+        let mut event = Event { entry: base, due: 0, advertising: None,
+            phase: ScanPhase::Advertising, connection_phase: 3 };
+        d.connection_event(&mut event, base + 0x400, &mut ram).unwrap();
+        let central = d.state.as_ref().unwrap().connection.as_ref().unwrap();
+        assert_eq!(central.outgoing.front().map(Vec::as_slice), Some(&[3, 2, 7, 0x14][..]));
     }
 
     #[test]

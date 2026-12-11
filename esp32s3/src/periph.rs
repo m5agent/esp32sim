@@ -552,8 +552,7 @@ impl Peripherals {
             self.rwip_correct_at = u64::MAX;
             self.event_due = self.watchdog_due;
             self.bt_power &= !BT_POWER_CORRECT_CLOCK;
-            self.raise_rwip_irq(RWIP_IRQ_CLOCK_CORRECTED);
-            irq_changed |= self.rwip_irq_mask & RWIP_IRQ_CLOCK_CORRECTED != 0;
+            irq_changed |= self.raise_rwip_irq(RWIP_IRQ_CLOCK_CORRECTED);
         }
         irq_changed
     }
@@ -910,12 +909,15 @@ impl Peripherals {
         irq_changed
     }
 
-    fn raise_rwip_irq(&mut self, cause: u32) {
+    fn raise_rwip_irq(&mut self, cause: u32) -> bool {
         if self.ble_lc.enabled() {
+            let before = Device::irq_sources(&self.ble_lc);
             self.ble_lc.raise_irq(cause);
             Dispatch::refresh_optional(self, BLE_LC_BLOCK);
+            before != Device::irq_sources(&self.ble_lc)
         } else {
             self.rwip_irq_raw |= cause;
+            self.rwip_irq_mask & cause != 0
         }
     }
 
@@ -1059,6 +1061,23 @@ mod tests {
             periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_CLOCK_CORRECTED);
             assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
         }
+    }
+
+    #[test]
+    fn full_ble_clock_correction_reports_irq_transition_to_cpu() {
+        let mut periph = Peripherals::new([0; 6]);
+        periph.ble_lc.enable();
+        periph.refresh_optional(BLE_LC_BLOCK);
+        periph.intmatrix.map[0][SRC_RWBLE] = 23;
+        periph.write32(RWIP_IRQ_ENABLE, RWIP_IRQ_CLOCK_CORRECTED);
+        periph.write32(BT_POWER, BT_POWER_CORRECT_CLOCK);
+        assert!(!periph.tick(RWIP_HALF_SLOT_CYCLES - 1));
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
+        assert!(periph.tick(1));
+        assert_eq!(periph.read32(RWIP_IRQ_STATUS), RWIP_IRQ_CLOCK_CORRECTED);
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 1 << 23);
+        periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_CLOCK_CORRECTED);
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
     }
 
     #[test]
