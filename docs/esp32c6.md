@@ -455,6 +455,7 @@ inferred from the C6 rev0 ROM and the linked C6 ESP-IDF v5.5.5 controller.
 | Inferred contract | Guest reader or writer |
 | --- | --- |
 | Analog I²C slave `0x62`, register 0 bits 5/6 start calibration; register 7 bit 1 reports completion | ROM `restart_cal`, `wait_rfpll_cal_end` |
+| Analog I²C slave `0x62`, register `0x0f` bit 5 rises with bit 6 clear; register `0x0e` bit 7 reports charge-pump calibration completion | ESP-IDF v5.5.5 C6 PHY `rfpll_chgp_cal` |
 | MAC `0x600A1000 + 0x030` enables; `+0x8FC` points to the descriptor chain; `+0x028` starts it | `r_ble_phy_init`, `r_ble_lll_sched_restart_link`, `r_ble_lll_sched_run` |
 | `+0x924` reads the 1 MHz clock; `+0x92C` presets it; `+0x928[31]` loads the preset | `r_ble_lll_sleep_timer_tick_get`, `r_esp_ble_update_ble_timer` |
 | `+0x900/+0x904` report the active descriptor and the oldest descriptor still protected from recycling. Bits 31 and 29 of `+0x900` report busy and current validity. `+0x90C[31]` locks scheduling. | `r_ble_lll_sched_update_cur_entry`, `r_ble_lll_sched_pop_executed_sch`, `r_ble_lll_sched_execution_lock` |
@@ -462,8 +463,10 @@ inferred from the C6 rev0 ROM and the linked C6 ESP-IDF v5.5.5 controller.
 | Entry `+0/+4/+8` are next, link state and start tick; `+20[14:8]` selects frequency; `+40` receives completion; `+48` bounds the scheduled window | `r_ble_lll_adv_alloc_sch_items`, `r_ble_lll_adv_sched_first_pri_event`, `r_ble_lll_recycle_sch_in_task` |
 | The TX address comes from BLE address registers and the link-state address type. The TX buffer supplies the header at `+16` and AD data at `+18`. | `r_ble_phy_set_dev_address`, `r_ble_lll_adv_reset_link_state`, `r_ble_lll_adv_pri_chan_txbuf_alloc_and_make` |
 
-The RFPLL handshake takes one ROM polling interval (20 modeled µs). The
-receiver observes the 1M PHY packet bytes on primary channels 37–39. Over-air
+In the full BLE model, each RFPLL handshake takes one guest polling interval
+(20 modeled µs). The charge-pump model supplies completion while preserving
+existing trim data.
+The receiver observes the 1M PHY packet bytes on primary channels 37–39. Over-air
 timing, whitening, CRC, RX descriptor delivery and active scanning are modeled;
 the virtual central supports a legacy connection with Link Layer CCM and ATT.
 

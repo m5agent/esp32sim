@@ -237,13 +237,15 @@ impl Device for SpiMemC6 {
 /// reach the PLL, bias, ADC and RF trim registers. Written values read back per (block,
 /// register), like the S3 model. Two things the blobs poll for must come back set:
 /// `ANA_CONF0.BBPLL_CAL_DONE` and the RF block's (0x63) status bits. The separate
-/// RFPLL calibration handshake below is driven by the mask ROM.
+/// RFPLL calibration handshakes below are driven by the mask ROM and the IDF PHY.
 pub struct AnaMst {
     ram: RegRam,
     pub ana: esp_periph::Regi2c,
     pub(crate) model_rfpll: bool,
     rfpll_ready: bool,
     rfpll_ticks: Option<u64>,
+    // None = inactive, Some(0) = complete, Some(n) = cycles until done.
+    chgp_ticks: Option<u64>,
 }
 
 // C6 rev0 ROM restart_cal (0x4000587e) resets and re-enables RFPLL calibration
@@ -256,10 +258,19 @@ const RFPLL_RUN: u32 = 0x60 << 16;
 const RFPLL_DONE: u32 = 0x02 << 16;
 const RFPLL_CAL_CYCLES: u64 = 20 * (CPU_HZ / 1_000_000);
 
+// Slave 0x62 fields inferred from IDF v5.5.5 C6 libphy rfpll_chgp_cal:
+// clear reg 0x0f bits 6 and 5, then raise bit 5 alone and poll reg 0x0e
+// bit 7 every 20 us. Model one polling interval, leaving trim data alone.
+// I2C1 control word: IDF v5.5.5 soc/esp32c6/register/soc/i2c_ana_mst_reg.h.
+const RFPLL_CHGP_CONTROL: u32 = 0x0f62;
+const RFPLL_CHGP_STATUS: u32 = 0x0e62;
+const RFPLL_CHGP_START: u32 = 0x20 << 16;
+const RFPLL_CHGP_DONE: u32 = 0x80 << 16;
+
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
     pub fn new() -> Self {
-        AnaMst { ram: RegRam::new(), ana: Default::default(), model_rfpll: false, rfpll_ready: false, rfpll_ticks: None }
+        AnaMst { ram: RegRam::new(), ana: Default::default(), model_rfpll: false, rfpll_ready: false, rfpll_ticks: None, chgp_ticks: None }
     }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
@@ -268,6 +279,9 @@ impl AnaMst {
         let value = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
         if self.model_rfpll && c & (1 << 24 | 0xffff) == RFPLL_STATUS {
             return (value & !RFPLL_DONE) | if self.rfpll_ready { RFPLL_DONE } else { 0 };
+        }
+        if self.model_rfpll && c & (1 << 24 | 0xffff) == RFPLL_CHGP_STATUS {
+            return (value & !RFPLL_CHGP_DONE) | if self.chgp_ticks == Some(0) { RFPLL_CHGP_DONE } else { 0 };
         }
         value
     }
@@ -282,13 +296,26 @@ impl Device for AnaMst {
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
         if off == 0x00 || off == 0x04 {
-            if self.model_rfpll && v & (1 << 24 | 0xffff) == (1 << 24 | RFPLL_CONTROL) {
-                let before = self.ana.read(0, RFPLL_CONTROL, |_| &0);
-                if v & RFPLL_RUN != RFPLL_RUN {
-                    self.rfpll_ticks = None;
-                    self.rfpll_ready = false;
-                } else if before & RFPLL_RUN != RFPLL_RUN {
-                    self.rfpll_ticks = Some(RFPLL_CAL_CYCLES);
+            if self.model_rfpll && v & (1 << 24) != 0 {
+                match v & 0xffff {
+                    RFPLL_CONTROL => {
+                        let before = self.ana.read(0, RFPLL_CONTROL, |_| &0);
+                        if v & RFPLL_RUN != RFPLL_RUN {
+                            self.rfpll_ticks = None;
+                            self.rfpll_ready = false;
+                        } else if before & RFPLL_RUN != RFPLL_RUN {
+                            self.rfpll_ticks = Some(RFPLL_CAL_CYCLES);
+                        }
+                    }
+                    RFPLL_CHGP_CONTROL => {
+                        let before = self.ana.read(0, RFPLL_CHGP_CONTROL, |_| &0);
+                        if v & RFPLL_RUN != RFPLL_CHGP_START {
+                            self.chgp_ticks = None;
+                        } else if before & RFPLL_RUN != RFPLL_CHGP_START {
+                            self.chgp_ticks = Some(RFPLL_CAL_CYCLES);
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.ana.write(0, v);
@@ -296,14 +323,17 @@ impl Device for AnaMst {
         self.ram.write(off, v);
         WriteEffect::NONE
     }
-    fn clock(&self) -> Option<ClockDomain> { self.rfpll_ticks.map(|_| ClockDomain::Cpu) }
-    fn has_deadline(&self) -> bool { self.rfpll_ticks.is_some() }
-    fn next_deadline(&self) -> Option<u64> { self.rfpll_ticks }
+    fn clock(&self) -> Option<ClockDomain> { self.has_deadline().then_some(ClockDomain::Cpu) }
+    fn has_deadline(&self) -> bool { self.next_deadline().is_some() }
+    fn next_deadline(&self) -> Option<u64> {
+        self.rfpll_ticks.into_iter().chain(self.chgp_ticks.filter(|&n| n != 0)).min()
+    }
     fn tick(&mut self, ticks: u64) {
         if let Some(left) = self.rfpll_ticks {
             self.rfpll_ticks = left.checked_sub(ticks).filter(|&n| n != 0);
             self.rfpll_ready = self.rfpll_ticks.is_none();
         }
+        if let Some(left) = &mut self.chgp_ticks { *left = left.saturating_sub(ticks); }
     }
 }
 
@@ -339,6 +369,41 @@ mod rfpll_tests {
         p.write32(CTRL0, WRITE | RFPLL_CONTROL);
         p.tick(RFPLL_CAL_CYCLES);
         assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+    }
+
+    #[test]
+    fn rfpll_charge_pump_completion_requires_guest_start_and_elapsed_time() {
+        const CTRL1: u32 = 0x600a_f804;
+        const WRITE: u32 = 1 << 24;
+        const PHY_CONTROL_FLAG: u32 = 1 << 26;
+        const TRIM: u32 = 0x0c << 16;
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(CTRL1, WRITE | RFPLL_CHGP_STATUS | TRIM);
+        p.write32(CTRL1, WRITE | RFPLL_CHGP_CONTROL | RFPLL_CHGP_START);
+        p.tick(RFPLL_CAL_CYCLES);
+        p.write32(CTRL1, PHY_CONTROL_FLAG | RFPLL_CHGP_STATUS);
+        let pending = PHY_CONTROL_FLAG | RFPLL_CHGP_STATUS | TRIM;
+        assert_eq!(p.read32(CTRL1), pending);
+
+        p.ana_mst.model_rfpll = true;
+        p.write32(CTRL1, WRITE | RFPLL_CHGP_CONTROL | RFPLL_RUN);
+        p.tick(RFPLL_CAL_CYCLES);
+        p.write32(CTRL1, PHY_CONTROL_FLAG | RFPLL_CHGP_STATUS);
+        assert_eq!(p.read32(CTRL1), pending);
+
+        p.write32(CTRL1, PHY_CONTROL_FLAG | WRITE | RFPLL_CHGP_CONTROL);
+        p.write32(CTRL1, PHY_CONTROL_FLAG | WRITE | RFPLL_CHGP_CONTROL | RFPLL_CHGP_START);
+        p.write32(CTRL1, PHY_CONTROL_FLAG | RFPLL_CHGP_STATUS);
+        p.tick(RFPLL_CAL_CYCLES - 1);
+        assert_eq!(p.read32(CTRL1), pending);
+        p.tick(1);
+        assert_eq!(p.read32(CTRL1), pending | RFPLL_CHGP_DONE);
+        p.write32(CTRL1, RFPLL_STATUS);
+        assert_eq!(p.read32(CTRL1) & RFPLL_DONE, 0);
+
+        p.write32(CTRL1, WRITE | RFPLL_CHGP_CONTROL | RFPLL_RUN);
+        p.write32(CTRL1, PHY_CONTROL_FLAG | RFPLL_CHGP_STATUS);
+        assert_eq!(p.read32(CTRL1), pending);
     }
 }
 
