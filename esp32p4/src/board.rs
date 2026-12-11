@@ -25,11 +25,12 @@ pub fn make_board(name: &str) -> Option<Board> {
     }
 }
 
-/// SDIO co-processor pins on Tab5, from the M5Stack Tab5 Arduino Wi-Fi example.
+/// Slot 1 GPIO-matrix wiring from the M5Stack Tab5 and Core P4X Arduino Wi-Fi examples.
 pub fn hosted_wiring(name: &str) -> (crate::periph::SdPins, u8) {
     use crate::periph::SdPins;
     match name {
         "m5stack-tab5" | "m5stack-tab5-st7123" | "m5stack-tab5-auto" | "m5stack-tab5-dsi-only" => (SdPins { clk: 12, cmd: 13, data: [11, 10, 9, 8] }, 15),
+        "m5stack-corep4x" => (SdPins { clk: 43, cmd: 44, data: [45, 46, 47, 48] }, 42),
         _ => (SdPins::HOSTED, crate::coproc::DEFAULT_EN_PIN),
     }
 }
