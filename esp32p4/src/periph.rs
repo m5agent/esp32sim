@@ -636,6 +636,7 @@ impl Device for ShaP4 {
     }
     fn write(&mut self, off: u32, value: u32) -> WriteEffect {
         match off {
+            0x1c | 0x20 if value & 1 == 0 => {} // DMA_START / DMA_CONTINUE are write-one commands.
             0x24 => { if value & 1 != 0 { self.irq_pending = false; } }
             0x28 => self.irq_ena = value & 1 != 0,
             _ => self.engine.write(off, value),

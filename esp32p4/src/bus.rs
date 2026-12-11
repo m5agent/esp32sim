@@ -1183,6 +1183,10 @@ mod tests {
             }
         }
         bus.write32(SHA + 0x0c, 1).unwrap();
+        bus.write32(SHA + 0x1c, 0).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(0));
+        bus.write32(SHA + 0x20, 1 << 31).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(0));
         bus.write32(SHA + 0x1c, 1).unwrap();
         assert_eq!(bus.read32(SHA + 0x18), Ok(1));
         bus.write32(OUT + 0x44, 5).unwrap();
