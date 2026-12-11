@@ -725,8 +725,8 @@ impl Peripherals {
 
     #[cold]
     fn log_coex_access(&self, op: &str, addr: u32, value: u32) {
-        // IDF v5.5.5 modem_lpcon_reg.h and interrupt_matrix_reg.h, plus
-        // the linked libcoexist.a's hardware timer and Wi-Fi timeslice accesses.
+        // IDF v5.5.5 modem_lpcon_reg.h and interrupt_matrix_reg.h. The ROM's
+        // coex_hw_timer_* and libpp's Wi-Fi timeslice routines access the other offsets.
         if matches!(addr, 0x6001_0020 | 0x600a_4ca8 | 0x600a_4dd8 | 0x600a_d000
             | 0x600a_f008 | 0x600a_f018 | 0x600a_f024 | 0x600a_f400..=0x600a_f4d8)
         {
