@@ -8,7 +8,7 @@
 //! the drivers components/esp_driver_ppa/src/ppa_{blend,fill}.c.
 //!
 //! Modelled: blend / fill / bypass with ARGB8888, RGB888, RGB565, L8/L4 (CLUT), A8/A4 (fg),
-//! GRAY8 inputs and ARGB8888, RGB888, RGB565, GRAY8 outputs; byte and R/B swap; alpha fix /
+//! GRAY8 inputs and ARGB8888, RGB888, RGB565, GRAY8 outputs; UYVY422 fill; byte and R/B swap; alpha fix /
 //! scale / invert; colour keying; and RGB/YUV420 scale/rotate/mirror. P4 register fields
 //! were checked against ESP-IDF v5.4.1/v5.5.4
 //! soc/esp32p4 ppa_reg.h and hal/esp32p4/include/hal/ppa_ll.h.
@@ -28,6 +28,7 @@ pub struct Ppa {
     clut_ptr: [usize; 2],
     blend: Option<PpaOp>,
     srm: bool,
+    extended_fill: bool,
     pub dbg: bool,
 }
 impl Default for Ppa { fn default() -> Self { Self::new() } }
@@ -35,6 +36,10 @@ impl Default for Ppa { fn default() -> Self { Self::new() } }
 /// A pixel as the blender sees it: alpha, red, green, blue (8 bits each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Argb { pub a: u8, pub r: u8, pub g: u8, pub b: u8 }
+
+impl Argb {
+    fn from_word(w: u32) -> Self { let [b, g, r, a] = w.to_le_bytes(); Self { a, r, g, b } }
+}
 
 fn expand5(v: u16) -> u8 { ((v << 3) | (v >> 2)) as u8 }
 fn expand6(v: u16) -> u8 { ((v << 2) | (v >> 4)) as u8 }
@@ -54,7 +59,6 @@ fn bits(cm: u32) -> Option<usize> {
 pub fn decode(cm: u32, data: &[u8], n: usize, clut: &[u32; CLUT_ENTRIES], fix_rgb: u32, byte_swap: bool, rgb_swap: bool) -> Option<Vec<Argb>> {
     let byte = |i: usize| data.get(i).copied().unwrap_or(0);
     let nib = |i: usize| (byte(i / 2) >> (i % 2 * 4)) & 15;
-    let from_word = |w: u32| Argb { a: (w >> 24) as u8, r: (w >> 16) as u8, g: (w >> 8) as u8, b: w as u8 };
     let fixed = |a: u8| Argb { a, r: (fix_rgb >> 16) as u8, g: (fix_rgb >> 8) as u8, b: fix_rgb as u8 };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -70,8 +74,8 @@ pub fn decode(cm: u32, data: &[u8], n: usize, clut: &[u32; CLUT_ENTRIES], fix_rg
                 if byte_swap { v = v.swap_bytes(); }
                 Argb { a: 255, r: expand5(v >> 11), g: expand6(v >> 5 & 63), b: expand5(v & 31) }
             }
-            CM_L8 => from_word(clut[byte(i) as usize]),
-            CM_L4 => from_word(clut[nib(i) as usize]),
+            CM_L8 => Argb::from_word(clut[byte(i) as usize]),
+            CM_L4 => Argb::from_word(clut[nib(i) as usize]),
             CM_A8 => fixed(byte(i)),
             CM_A4 => fixed(nib(i) * 17),
             CM_GRAY8 => { let v = byte(i); Argb { a: 255, r: v, g: v, b: v } }
@@ -101,6 +105,7 @@ pub fn encode(cm: u32, px: &[Argb], gray: (u32, u32, u32)) -> Option<Vec<u8>> {
 
 // ESP32-P4 TRM v1.0, table 40.5-1: a pair of rows stores [U,Y0,Y1] and [V,Y2,Y3].
 const CM_YUV420: u32 = 8;
+const CM_YUV422_UYVY: u32 = 9;
 fn decode_yuv420(data: &[u8], w: usize, h: usize, full: bool, bt709: bool) -> Option<Vec<Argb>> {
     if (w | h) & 1 != 0 || data.len() != w * h * 3 / 2 { return None; }
     let stride = w * 3 / 2;
@@ -174,7 +179,11 @@ impl Ppa {
         regs[0x64 / 4] = 1 | 1 << 12;             // SR_SCAL_X/Y_INT = 1
         regs[0x98 / 4] = 77 << 16 | 150 << 8 | 29; // RGB2GRAY reset (ppa_reg.h defaults)
         regs[0x100 / 4] = 0x2405_0300;              // DATE
-        Ppa { regs, clut: [[0; CLUT_ENTRIES]; 2], clut_ptr: [0; 2], blend: None, srm: false, dbg: false }
+        Ppa { regs, clut: [[0; CLUT_ENTRIES]; 2], clut_ptr: [0; 2], blend: None, srm: false, extended_fill: true, dbg: false }
+    }
+    pub fn for_p4(wafer_major: u32) -> Self {
+        // IDF v5.5.5 hal/esp32p4/include/hal/ppa_ll.h: UYVY and GRAY8 TX start at ECO5 (v3.0).
+        Self { extended_fill: wafer_major >= 3, ..Self::new() }
     }
     fn reg(&self, off: u32) -> u32 { self.regs[(off / 4) as usize] }
     pub fn irq(&self) -> bool { self.reg(0x10) & self.reg(0x18) != 0 }
@@ -251,21 +260,33 @@ impl Ppa {
         self.cancel(op);
         if op == PpaOp::Srm { return Err(0x64); }
         let size = self.reg(0x3c);
-        let n = if op == PpaOp::Fill { (size & 0x3fff) as usize * (size >> 14 & 0x3fff) as usize } else { pixels };
+        let width = (size & 0x3fff) as usize;
+        let n = if op == PpaOp::Fill { width * (size >> 14 & 0x3fff) as usize } else { pixels };
         if n == 0 || n > MAX_PIXELS { return Err(0x3c); }
         let cm = self.reg(0x24);
         let (bg_cm, fg_cm, tx_cm) = (cm & 15, cm >> 4 & 15, cm >> 8 & 15);
         let g = self.reg(0x98);
         let gray = (g >> 16 & 0xff, g >> 8 & 0xff, g & 0xff);
-        if bits(tx_cm).is_none() || tx_cm == CM_L8 || tx_cm == CM_L4 || tx_cm == CM_A8 || tx_cm == CM_A4 { return Err(0x24); }
         let out = if op == PpaOp::Fill {
-            // Fill: BLEND_FIX_PIXEL in the output format, repeated (ppa_ll_blend_configure_filling_block_color).
-            let v = self.reg(0x4c).to_le_bytes();
-            let per = bits(tx_cm).unwrap_or(8) / 8;
-            let mut out = Vec::with_capacity(n * per);
-            for _ in 0..n { out.extend_from_slice(&v[..per]); }
-            out
+            // P4 TRM v1.0, reg 40.13: BLEND_FIX_PIXEL is 0xAARRGGBB for RGB-family fill.
+            // IDF v5.5.5 esp_driver_ppa/test_apps/main/test_ppa.c verifies RGB565 truncation
+            // and driver/LL UYVY packing. GRAY8 takes the literal byte (ppa.h and ppa_ll.h
+            // fill setup); IDF v6.1 ppa_ll_set_rgb2gray_coeff explicitly excludes fill.
+            let fixed = self.reg(0x4c);
+            match tx_cm {
+                CM_ARGB8888 | CM_RGB888 | CM_RGB565 => {
+                    let pixel = encode(tx_cm, &[Argb::from_word(fixed)], gray).ok_or(0x24u32)?;
+                    pixel.repeat(n)
+                }
+                CM_GRAY8 if self.extended_fill => vec![fixed as u8; n],
+                CM_YUV422_UYVY if self.extended_fill => {
+                    if !width.is_multiple_of(2) { return Err(0x3c); }
+                    fixed.to_le_bytes().repeat(n / 2)
+                }
+                _ => return Err(0x24),
+            }
         } else {
+            if !matches!(tx_cm, CM_ARGB8888 | CM_RGB888 | CM_RGB565 | CM_GRAY8) { return Err(0x24); }
             let order = self.reg(0x2c);
             let alpha = self.reg(0x40);
             let bg = decode(bg_cm, inputs.first().map_or(&[][..], |v| v), n, &self.clut[0], 0, order & 1 != 0, order & 4 != 0).ok_or(0x24u32)?;
@@ -376,16 +397,46 @@ mod tests {
         assert!(decode(9, &[], 1, &clut, 0, false, false).is_none(), "YUV422 not modelled");
     }
     #[test]
-    fn fill_argb_and_yuv_refused() {
+    fn fill_converts_argb_to_idf_rgb_formats() {
         let mut p = Ppa::new();
-        p.write(0x24, 0); p.write(0x3c, 3 | 1 << 14); p.write(0x4c, 0x80112233);
-        p.write(0x34, 1 | 4 | 8);
-        assert_eq!(p.pending(), vec![PpaOp::Fill]);
-        assert_eq!(p.run(PpaOp::Fill, &[], 0).unwrap(), [0x33, 0x22, 0x11, 0x80].repeat(3));
-        assert!(p.pending().is_empty());
-        p.write(0x24, 9 << 8); p.write(0x34, 1 | 4 | 8);
-        assert_eq!(p.run(PpaOp::Fill, &[], 0), Err(0x24));
+        p.write(0x3c, 3 | 1 << 14);
+        for (cm, color, bytes) in [
+            (CM_ARGB8888, 0x80112233, &[0x33, 0x22, 0x11, 0x80][..]),
+            (CM_RGB888, 0x80112233, &[0x33, 0x22, 0x11]),
+            (CM_RGB565, 0xffffd000, &[0x80, 0xfe]), // ESP-IDF ppa_transform golden: RGB(255, 211, 0).
+            (CM_RGB565, 0xff080c18, &[0x63, 0x08]), // M5TabOS 0.9.2 PPA self-test.
+            (CM_RGB565, 0x80ff55aa, &[0xb5, 0xfa]), // ESP-IDF fill test; truncate low bits.
+        ] {
+            p.write(0x24, cm << 8); p.write(0x4c, color); p.write(0x34, 1 | 4 | 8);
+            assert_eq!(p.pending(), [PpaOp::Fill]);
+            assert_eq!(p.run(PpaOp::Fill, &[], 0).unwrap(), bytes.repeat(3));
+            assert!(p.pending().is_empty());
+        }
         p.write(0x64, 1 << 27); assert_eq!(p.pending(), vec![PpaOp::Srm]); assert_eq!(p.run(PpaOp::Srm, &[], 0), Err(0x64));
+    }
+    #[test]
+    fn fill_gray_and_uyvy_use_packed_samples_on_p4_eco5() {
+        let mut p = Ppa::for_p4(3);
+        p.write(0x3c, 4 | 2 << 14);
+        p.write(0x24, CM_GRAY8 << 8); p.write(0x4c, 0x0000_00a1);
+        for coefficients in [0x555655, 0x643864] {
+            p.write(0x98, coefficients); p.write(0x34, 1 | 4 | 8);
+            assert_eq!(p.run(PpaOp::Fill, &[], 0).unwrap(), [0xa1; 8]);
+        }
+
+        p.write(0x24, CM_YUV422_UYVY << 8); p.write(0x4c, 0xffaaff55); p.write(0x34, 1 | 4 | 8);
+        assert_eq!(p.run(PpaOp::Fill, &[], 0).unwrap(), [0x55, 0xff, 0xaa, 0xff].repeat(4));
+        p.write(0x3c, 3 | 2 << 14); p.write(0x34, 1 | 4 | 8);
+        assert_eq!(p.run(PpaOp::Fill, &[], 0), Err(0x3c));
+
+        p.write(0x24, CM_YUV420 << 8); p.write(0x34, 1 | 4 | 8);
+        assert_eq!(p.run(PpaOp::Fill, &[], 0), Err(0x24));
+        let mut legacy = Ppa::for_p4(1);
+        legacy.write(0x3c, 4 | 2 << 14);
+        for cm in [CM_GRAY8, CM_YUV422_UYVY] {
+            legacy.write(0x24, cm << 8); legacy.write(0x34, 1 | 4 | 8);
+            assert_eq!(legacy.run(PpaOp::Fill, &[], 0), Err(0x24));
+        }
     }
     #[test]
     fn srm_converts_packed_yuv420_in_both_directions() {
