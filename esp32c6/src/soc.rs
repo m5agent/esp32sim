@@ -201,6 +201,7 @@ impl esp_soc::SocBus for SocBus {
         self.attach_board_devices();
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
+        self.periph.trace_coex = self.debug.has("coex");
         cause
     }
     fn sw_reset(&self) -> bool { self.periph.lpsys.sw_reset }
@@ -247,6 +248,7 @@ impl esp_soc::SocBus for SocBus {
         self.debug = f.clone();
         for area in f.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = f.has("mmio");
+        self.periph.trace_coex = f.has("coex");
     }
     fn observe_gpio(&mut self, on: bool) { self.gpio_events = if on { Some(Vec::new()) } else { None }; }
     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }

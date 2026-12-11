@@ -145,6 +145,7 @@ pub(crate) struct Central {
     sent_data: bool,
     sent_encrypted: bool,
     read: Option<UuidRead>,
+    writing: bool,
     security: Security,
     version_sent: bool,
     stopping: bool,
@@ -226,6 +227,7 @@ impl Central {
             sent_data: false,
             sent_encrypted: false,
             read: None,
+            writing: false,
             security: Security::Clear,
             version_sent: false,
             stopping: false,
@@ -277,7 +279,7 @@ impl Central {
         if !matches!(self.security, Security::Clear) {
             return Err("BLE link encryption is already active or pending".into());
         }
-        if self.read.is_some() || self.stopping || self.stopped {
+        if self.read.is_some() || self.writing || self.stopping || self.stopped {
             return Err("BLE link is busy or disconnected".into());
         }
         // Zero Rand and EDIV select the fixture's pre-provisioned LTK.
@@ -305,11 +307,27 @@ impl Central {
         if self.security.pending() || self.stopping || self.stopped {
             return Err("BLE link is busy or disconnected".into());
         }
-        if self.read.is_some() {
-            return Err("a BLE read is already pending".into());
+        if self.read.is_some() || self.writing {
+            return Err("a BLE ATT request is already pending".into());
         }
         self.att(&read.request());
         self.read = Some(read);
+        Ok(())
+    }
+
+    pub(crate) fn start_write(&mut self, handle: u16, value: &[u8]) -> Result<(), String> {
+        if self.security.pending() || self.stopping || self.stopped {
+            return Err("BLE link is busy or disconnected".into());
+        }
+        if self.read.is_some() || self.writing {
+            return Err("a BLE ATT request is already pending".into());
+        }
+        // ATT Write Request, within the default MTU (Command bounds the value to 20 bytes).
+        let mut request = vec![0x12];
+        request.extend_from_slice(&handle.to_le_bytes());
+        request.extend_from_slice(value);
+        self.att(&request);
+        self.writing = true;
         Ok(())
     }
 
@@ -423,6 +441,17 @@ impl Central {
                 opcode => self.control(&[7, opcode]),
             },
             2 if pdu.get(3..6) == Some(&[0, 4, 0]) && pdu[2] as usize + 6 == pdu.len() => {
+                let att = &pdu[6..];
+                if self.writing {
+                    if att == [0x13] {
+                        self.writing = false;
+                        return Some("[ble-att] write complete".into());
+                    }
+                    if att.len() == 5 && att.starts_with(&[1, 0x12]) {
+                        self.writing = false;
+                        return Some(format!("[ble-att] ATT error {}", esp_soc::ble::peer::hex(att)));
+                    }
+                }
                 let mut read = self.read.take()?;
                 // The guest retransmits a page until its buffer is released;
                 // an earlier stage's page must not reset the discovery. An ATT
@@ -495,6 +524,22 @@ mod central_tests {
         assert!(reply(&mut central, &[0x07, 1, 5]).is_none());
         assert_eq!(next(&mut central), response);
         (central, cipher)
+    }
+
+    #[test]
+    fn central_subscribes_over_att_and_serializes_requests() {
+        let mut central = Central::new(0);
+        assert_eq!(next(&mut central)[2], 8);
+        reply(&mut central, &[7, 9, 9, 1, 0, 0, 0, 0, 0, 0, 0]);
+
+        central.start_write(0x1234, &[1, 0]).unwrap();
+        assert!(central.start_read(UuidRead::new([0; 16], [0; 16])).is_err());
+        assert_eq!(&next(&mut central)[6..], &[0x12, 0x34, 0x12, 1, 0]);
+        let ack = &[0x0a, 5, 1, 0, 4, 0, 0x13];
+        assert_eq!(reply(&mut central, ack).as_deref(), Some("[ble-att] write complete"));
+        assert!(reply(&mut central, ack).is_none());
+        central.start_read(UuidRead::new([0; 16], [0; 16])).unwrap();
+        assert!(central.start_write(0x1234, &[0, 0]).is_err());
     }
 
     #[test]
