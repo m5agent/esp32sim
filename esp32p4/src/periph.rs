@@ -32,6 +32,8 @@ pub mod src {
     pub const DSI_HOST: usize = 88;
     // IDF v5.4.1/v5.5.4 soc/interrupts.h: DMA2D RX0/1 and TX0/1/2 on rev < 3.
     pub const PPA: usize = 96;
+    // IDF v5.5.5 soc/esp32p4/include/soc/interrupts.h: ETS_ISP_INTR_SOURCE.
+    pub const ISP: usize = 100;
     pub const DMA2D_IN_CH0: usize = 104;
     // IDF v6.1 soc/interrupts.h: rev >= 3 DMA2D RX2 uses the map at 0x214.
     pub const DMA2D_IN_CH2: usize = 133;
@@ -76,7 +78,7 @@ pub mod src {
             I2S0 => "I2S0", I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", LP_UART => "LP_UART", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
-            DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", CSI_HOST => "CSI_HOST",
+            DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", CSI_HOST => "CSI_HOST", ISP => "ISP",
             USB_OTG => "USB_OTG", _ => "?",
         }
     }
@@ -741,7 +743,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x3ff10 "CACHE" (cache) => [];
     0x50081 "DW_GDMA" (dw_dma) => [src::DW_GDMA];
     0x5009f "CSI" (csi) => [src::CSI_BRIDGE, src::CSI_HOST];
-    0x500a1 "ISP" (isp) => [];
+    0x500a1 "ISP" optional (isp) => [src::ISP];
     0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
     0x50087 "PPA" (ppa) => [src::PPA];
@@ -907,7 +909,10 @@ impl Peripherals {
         if addr == 0x500e_6018 { self.csi.set_clocks(v); }
         if addr == 0x500e_60c0 {
             self.csi.set_reset(v);
-            if v & (1 << 29) != 0 { self.isp = Default::default(); }
+            if v & (1 << 29) != 0 {
+                self.isp.reset();
+                Dispatch::refresh_optional(self, crate::isp::BLOCK);
+            }
         }
         if addr == 0x500e_609c { self.ledc_clock(v); }
         if addr == 0x500e_6094 { self.mcpwm_clock(v); }

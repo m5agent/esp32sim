@@ -1203,9 +1203,14 @@ completed FIFO transfers and overruns.
 
 The ISP can pass the RAW payload through or perform digital RAW8 to
 RGB565 conversion according to the configured Bayer order. The color
-reconstruction uses each 2×2 Bayer quad. The digital model omits D-PHY
-electrical timing, ISP statistics and image-quality stages, and JPEG
-encoding. See the [ESP32-P4 rev 1.3 TRM, chapters 5, 34 and 38](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
+reconstruction and the AE, AWB, AF and histogram statistics use 2×2 Bayer
+quads. AWB runs once per enable edge. AF samples post-gamma luma through
+the disabled sharpen stage, with horizontal differences as its sharpness
+approximation. Each AF window is at most 1024×1024. For oversize or
+inverted windows the model reports zero for that window. With sharpening
+enabled the AF completion cadence continues and AF counters retain their
+last value. The sharpen filter, D-PHY electrical timing and JPEG encoding
+remain open. See the [ESP32-P4 rev 1.3 TRM, chapters 5, 34 and 38](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 and the [ESP-IDF v5.5.5 CSI driver](https://github.com/espressif/esp-idf/blob/b774170ff46c393eeb5e495ea37936038d3f4f4f/components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c).
 
 ## Not there yet
