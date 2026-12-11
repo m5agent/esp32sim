@@ -107,7 +107,7 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--realtime` | pace to wall time without the UI. Standalone CLI runs without this mode advance as fast as the host can execute. |
 | `--web PORT [--web-dir DIR]` | browser UI (implies real time). With `--wifi` the page gets a Network panel: the station's Ethernet frames live (time, ↑ sent / ↓ received, a dissection summary from [dpkt-js](https://www.npmjs.com/package/dpkt-js) 0.1.0, vendored under web/vendor/dpkt-js and loaded when the panel is first opened or a row clicked; until then, length and hex), a filter, pause, clear, the dissection tree of a clicked frame and a pcap download of the frames the page received. They arrive as binary WebSocket messages `[5][dir: 0 sent, 1 received][emulated µs, u64 LE][frame]`, only while a page is connected; at most 512 frames or 1 MiB wait between pushes, the rest are dropped |
 | `--grove tmp105` | attach the legacy QEMU TMP105 at I2C address 0x48 on Atom Echo or Basic v2.7 |
-| `--port-a-unit UNIT,A,B,PRESSED` | attach one `joystick2`, `ncir2`, or `4relay` peer to Core2 or CoreS3 Port A. A and B are axis positions, temperatures in hundredths of a degree Celsius, or zero for 4Relay. PRESSED is `true` or `false` (use `false` for 4Relay). |
+| `--port-a-unit UNIT,A,B,PRESSED` | attach one `joystick2`, `ncir2`, or `4relay` peer to Core2/CoreS3 Port A or Cardputer-ADV PORT.CUSTOM. A and B are axis positions, temperatures in hundredths of a degree Celsius, or zero for 4Relay. PRESSED is `true` or `false` (use `false` for 4Relay). |
 | `--i2c-unit SDA,SCL,[channel=N,]UNIT,FIELDS` | attach a modeled unit to the given GPIO pins. Repeat for each root or downstream unit. |
 | `--cam-image F`, `--cam-fps N` | camera source for boards with a camera |
 | `--service-fd FD` | Unix Device Service integration. Uses an inherited stream socket and enables real-time execution. Cannot be used with `--web`. |
@@ -686,6 +686,9 @@ The private native Device Service socket is described in the
 ### Pin-routed I2C Unit fixtures
 
 Use decimal GPIO pins and addresses. Boolean fields take `true` or `false`.
+
+For Cardputer-ADV PORT.CUSTOM, use `--i2c-unit 2,1,UNIT,FIELDS`.
+GPIO8/9 on the EXT header share the onboard keyboard, IMU and audio codec bus.
 
 | Unit | Comma-separated fields |
 | --- | --- |

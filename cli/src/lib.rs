@@ -56,7 +56,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --trace-fn PREFIX, --break PC, --watch ADDR, --peek ADDR,N, --profile, --vcd F, --debug AREAS, --no-jit");
     eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
-    eprintln!("  --port-a-unit UNIT,A,B,PRESSED   attach a Joystick2, NCIR2 or 4Relay fixture on Core2 or CoreS3");
+    eprintln!("  --port-a-unit UNIT,A,B,PRESSED   attach a Joystick2, NCIR2 or 4Relay fixture on Core2, CoreS3 or Cardputer-ADV");
     eprintln!("  --i2c-unit SDA,SCL,[channel=N,]UNIT,FIELDS   attach a modeled I2C Unit (repeatable)");
     eprintln!("    PaHub root: SDA,SCL,pahub,ADDRESS,MASK; children use channel=0 through channel=5");
     eprintln!("    Unit fixture fields are listed in docs/cli.md");
@@ -366,8 +366,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     }
     if o.port_a_unit.is_some() && !matches!((o.chip.as_str(), o.board.as_str()),
         ("esp32" | "lx6", "m5stack-core2" | "m5stack-core2-axp192") |
-        ("s3" | "esp32s3", "m5stack-cores3")) {
-        usage_error("--port-a-unit requires Core2 or CoreS3");
+        ("s3" | "esp32s3", "m5stack-cores3" | "cardputer-adv" | "m5stack-cardputer-adv")) {
+        usage_error("--port-a-unit requires Core2, CoreS3 or Cardputer-ADV");
     }
     if o.grove_tmp105 && (!matches!(o.chip.as_str(), "esp32" | "lx6") ||
         !matches!(o.board.as_str(), "m5stack-atom-echo" | "m5stack-basic-v27")) {
@@ -701,7 +701,10 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
     }
     if let Some(spec) = &o.port_a_unit {
         let unit = port_a::Unit::parse(spec).unwrap_or_else(|| usage_error("invalid --port-a-unit fixture"));
-        unit.attach((2, 1), &mut m.bus.periph.i2c);
+        let pins = if m.bus.board.name() == "m5stack-cardputer-adv" {
+            esp32s3::board::CardputerAdv::GROVE_I2C_PINS
+        } else { (2, 1) };
+        unit.attach(pins, &mut m.bus.periph.i2c);
     }
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     if !o.wifi.is_empty() {

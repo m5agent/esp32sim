@@ -94,6 +94,11 @@ pub struct CardputerAdv {
 impl Default for CardputerAdv { fn default() -> Self { Self::new() } }
 
 impl CardputerAdv {
+    /// PORT.CUSTOM HY2.0-4P, ordered as (SDA, SCL). The EXT header exposes
+    /// the separate onboard bus on GPIO8/9.
+    /// See M5Stack Cardputer-Adv PinMap and UIFlow2 2.5.5 mpconfigboard.h.
+    pub const GROVE_I2C_PINS: (u8, u8) = (2, 1);
+
     pub fn new() -> Self {
         let motion = Arc::new(ImuMotion::default());
         let codec = Es8311::new();
