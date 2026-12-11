@@ -165,7 +165,7 @@ impl esp_soc::SocBus for SocBus {
         c6.borrow_mut().m.bus.ble_command(command)
     }
     fn ble_link_observation(&self) -> Option<esp_soc::json::Json> {
-        self.hosted_ble.as_ref()?.borrow().m.bus.ble_link_observation()
+        self.hosted_ble.as_ref()?.borrow().ble_observation()
     }
     fn cycles(&self) -> u64 { self.cycles }
     fn next_deadline(&self) -> Option<u64> {
