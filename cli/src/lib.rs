@@ -497,6 +497,9 @@ pub fn run_cli(default_chip: &str) {
             let mut flags = esp_soc::DebugFlags::from_env();
             for d in &o.debug { flags.parse(d); }
             m.set_debug(&flags);
+            if !o.wifi.is_empty() { attach_wifi(&mut m.bus, &o, flags.has("net")); }
+            if let Some(link) = m.bus.wifi_link_mut() { attach_nearby_networks(link, &o); }
+            attach_wifi_station(&mut m.bus, &o);
             run(m, &o)
         }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }

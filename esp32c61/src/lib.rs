@@ -3,6 +3,7 @@ pub mod board;
 mod bus;
 mod periph;
 mod rf_startup;
+mod wifi;
 
 pub use bus::SocBus;
 use esp_soc::Soc;

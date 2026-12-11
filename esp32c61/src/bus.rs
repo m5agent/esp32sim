@@ -1,5 +1,5 @@
-use crate::{periph::{Peripherals, CLIC, GPSPI2, SPI0, SPI1}, rf_startup::RfStartup};
-use esp_soc::{pins::ChipPins, BoardModel, DebugFlags};
+use crate::{periph::{Peripherals, CLIC, GPSPI2, SPI0, SPI1}, rf_startup::RfStartup, wifi};
+use esp_soc::{pins::ChipPins, wifi::RX_DESC_HAS_DATA, BoardModel, DebugFlags, Soc};
 use emu_core::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
 use std::{ops::Range, sync::atomic::{AtomicU32, Ordering}};
 
@@ -8,6 +8,7 @@ pub(crate) const ROM: Range<u32> = 0x4000_0000..0x4004_0000;
 const SRAM: Range<u32> = 0x4080_0000..0x4085_0000;
 const XIP: Range<u32> = 0x4200_0000..0x4400_0000;
 const MMIO: Range<u32> = 0x6000_0000..0x6010_0000;
+pub(crate) const CYCLES_PER_US: u64 = crate::C61::CPU_HZ / 1_000_000;
 pub(crate) const PINS: ChipPins = ChipPins { valid: (1 << 30) - 1, input_select: 0x100, output_mask: 0x3ff };
 const MMU_ENTRIES: usize = 512;
 const MMU_VALID: u32 = 1 << 10;
@@ -140,6 +141,72 @@ impl SocBus {
     fn bump_xip(&mut self) {
         for v in &mut self.code_ver[FLASH_CODE..=PSRAM_CODE] { *v = v.wrapping_add(1); }
     }
+
+    fn dma_read(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        let off = addr.checked_sub(SRAM.start)? as usize;
+        self.sram.get(off..off.checked_add(len)?)
+    }
+
+    fn dma_word(&self, addr: u32) -> u32 {
+        self.dma_read(addr, 4).map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()))
+    }
+
+    fn dma_write(&mut self, addr: u32, bytes: &[u8]) -> bool {
+        self.dma_read(addr, bytes.len()).is_some() && self.write_memory(addr, bytes).is_ok()
+    }
+
+    fn wifi_tx(&mut self, now_us: u64) {
+        // The TX descriptor contains the length and address of the packet. A ROM
+        // TX packet has an 8-byte control header, whose low 14 bits are the frame length.
+        const TX_HEADER: usize = 8;
+        for (queue, desc) in std::mem::take(&mut self.periph.wifi.tx_pending) {
+            let control = self.dma_word(desc);
+            let pkt = self.dma_word(desc + 4);
+            let size = ((control >> 14) & wifi::DESC_LEN) as usize;
+            let len = (self.dma_word(pkt) & wifi::DESC_LEN) as usize;
+            let frame = self.dma_read(pkt, size)
+                .and_then(|p| p.get(TX_HEADER..TX_HEADER + len)).filter(|f| f.len() >= 10)
+                .map(<[u8]>::to_vec);
+            let mac = &mut self.periph.wifi;
+            mac.tx_complete(queue, frame.is_some());
+            if let Some(frame) = frame {
+                if self.debug.has("wifi-frames") { eprintln!("[c61 wifi] TX DMA queue {queue} {}", esp_soc::wifi::describe(&frame)); }
+                mac.link.station_tx(&frame, now_us);
+            } else if self.debug.has("wifi-frames") {
+                eprintln!("[c61 wifi] TX malformed queue {queue} descriptor {control:#010x}, DMA length {size}, frame length {len}");
+            }
+        }
+    }
+
+    fn wifi_rx(&mut self, now_us: u64) {
+        let link = &self.periph.wifi.link;
+        if link.nothing_due(now_us) { return; }
+        let busy = self.dma_word(link.last_rx_desc()) & RX_DESC_HAS_DATA != 0;
+        let Some(frame) = self.periph.wifi.link.next_rx(now_us, busy) else { return };
+        let Some(desc) = self.periph.wifi.rx_descriptor() else { self.periph.wifi.link.drop_rx_unarmed(); return };
+        let (control, buf, next) = (self.dma_word(desc), self.dma_word(desc + 4), self.dma_word(desc + 8));
+        let total = wifi::RX_HEADER + frame.len() + 4;
+        if control & (wifi::DESC_OWNER | RX_DESC_HAS_DATA) != wifi::DESC_OWNER || total > (control & wifi::DESC_LEN) as usize {
+            self.periph.wifi.link.drop_rx();
+            return;
+        }
+        let link = &self.periph.wifi.link;
+        let mut words = [0u32; wifi::RX_HEADER / 4];
+        words[0] = u32::from(link.rx_meta(&frame).1 as u8) | link.rx_match(&frame);
+        words[3] = now_us as u32;
+        words[14] = (frame.len() + 4) as u32;
+        let mut packet: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        packet.extend_from_slice(&frame);
+        packet.extend_from_slice(&esp_soc::wifi::fcs(&frame).to_le_bytes());
+        let filled = (control & !(wifi::DESC_LEN << 14)) | (total as u32) << 14 | RX_DESC_HAS_DATA;
+        if self.dma_write(buf, &packet) && self.dma_write(desc, &filled.to_le_bytes()) {
+            self.periph.wifi.rx_filled(desc, next);
+            if self.debug.has("wifi-frames") { eprintln!("[c61 wifi] RX DMA {}", esp_soc::wifi::describe(&frame)); }
+        } else {
+            self.periph.wifi.link.drop_rx();
+        }
+    }
+
     fn is_mmio(addr: u32) -> bool { MMIO.contains(&addr) || (CLIC..CLIC + 0x2000).contains(&addr) }
 
     fn note_mmio(&mut self, addr: u32, v: u32, write: bool) {
@@ -155,7 +222,8 @@ impl SocBus {
             0x6000_237c => self.mmu[self.mmu_index as usize],
             0x6000_2380 => self.mmu_index,
             0x6000_2384 => self.mmu_power,
-            0x600a_d800 => (self.cycles / 160) as u32,
+            wifi::TIME => (self.cycles / CYCLES_PER_US) as u32,
+            wifi::BASE..wifi::END => self.periph.wifi.read(addr - wifi::BASE, self.cycles),
             _ if RfStartup::contains(addr) => self.rf.read(addr, self.cycles),
             _ => self.periph.read(addr),
         };
@@ -177,8 +245,24 @@ impl SocBus {
                 let spi = &mut self.periph.spi[usize::from(addr & !0xfff == SPI1)];
                 if spi.write(addr & 0xfff, v) {
                     spi.execute(&mut self.flash, &mut self.psram);
-                    if !spi.dirty.is_empty() { self.bump_xip(); }
+                    let dirty = !spi.dirty.is_empty();
+                    for (mem, off, len) in spi.dirty.drain(..) {
+                        if mem == esp_periph::DirtyMem::Flash { self.periph.wifi.link.flash_written(off, len); }
+                    }
+                    if dirty { self.bump_xip(); }
                 }
+            }
+            wifi::BASE..wifi::END => {
+                let off = addr - wifi::BASE;
+                self.periph.wifi.write(off, v, self.cycles);
+                self.irq_dirty = true;
+            }
+            wifi::MODEM_RESET => {
+                if v & wifi::RESET_MAC != 0 && self.periph.read(addr) & wifi::RESET_MAC == 0 {
+                    self.periph.wifi.reset();
+                    self.irq_dirty = true;
+                }
+                self.periph.write(addr, v, lanes);
             }
             _ if RfStartup::contains(addr) => self.rf.write(addr, v, self.cycles),
             _ => self.periph.write(addr, v, lanes),
@@ -256,6 +340,12 @@ impl Bus for SocBus {
         let before = self.cycles;
         self.cycles += u64::from(cycles);
         self.periph.tick(before, self.cycles);
+        let now_us = self.cycles / CYCLES_PER_US;
+        if !self.periph.wifi.tx_pending.is_empty() { self.wifi_tx(now_us); }
+        if self.periph.wifi.link.on_air() {
+            self.wifi_rx(now_us);
+            self.periph.wifi.link.net_step(now_us);
+        }
         self.board.advance_to(self.cycles);
         self.board_edges();
         self.irq_dirty = true;
@@ -264,6 +354,20 @@ impl Bus for SocBus {
 }
 
 impl esp_soc::SocBus for SocBus {
+    fn wifi_link(&self) -> Option<&esp_soc::wifi::StationLink> { Some(&self.periph.wifi.link) }
+    fn wifi_link_mut(&mut self) -> Option<&mut esp_soc::wifi::StationLink> { Some(&mut self.periph.wifi.link) }
+    fn attach_wifi(&mut self, cfg: esp_soc::wifi::ApConfig, nat: Option<esp_soc::nat::Nat>) -> Result<(), String> {
+        self.periph.wifi.link.attach_new(cfg, nat, &self.debug);
+        Ok(())
+    }
+    fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
+        self.periph.wifi.link.add_ap(cfg, &self.debug)
+    }
+    fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
+        self.periph.wifi.link.set_tap(tap);
+        Ok(())
+    }
+    fn revalidate_flash_egress(&mut self) { self.periph.wifi.link.revalidate_flash_egress(&self.flash); }
     fn audio(&self) -> (&[i16], u32) { self.board.board_audio() }
     fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
         if config.timed_bus || !self.board.has_spi_sd_slot() { return Err("C61 supports the CoreMatrix SPI SD slot without timed SDMMC".into()); }
@@ -305,6 +409,7 @@ impl esp_soc::SocBus for SocBus {
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
         let end = offset.checked_add(data.len()).ok_or("Flash write overflow")?;
         self.flash.get_mut(offset..end).ok_or("write exceeds C61 Flash")?.copy_from_slice(data);
+        self.periph.wifi.link.flash_written(offset, data.len());
         self.bump_xip();
         Ok(())
     }
@@ -335,12 +440,14 @@ impl esp_soc::SocBus for SocBus {
     }
 
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.revalidate_flash_egress();
         let old = std::mem::replace(&mut self.periph, Peripherals::new(mac, self.flash.len(), self.psram.len()));
         self.periph.efuse = old.efuse;
         self.periph.gpio.restore_external(&old.gpio);
         self.periph.gpio.strap = old.gpio.strap;
         self.periph.usb.connected = old.usb.connected;
         self.periph.reset_cause = old.reset.unwrap_or(old.reset_cause);
+        self.periph.wifi.link = old.wifi.link.surviving_reboot();
         self.rf = RfStartup::default();
         self.mmu.fill(0);
         self.mmu_index = 0;
@@ -377,7 +484,11 @@ impl esp_soc::SocBus for SocBus {
         self.board_edges();
         ok
     }
-    fn report(&self) -> String { self.board.report() }
+    fn report(&self) -> String {
+        let mac = &self.periph.wifi;
+        format!("{}; wifi_mac tx_dma={} rx_dma={} irq_acks={}", self.board.report(),
+            mac.tx_dma, mac.link.rx_frames(), mac.irq_acks)
+    }
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
     fn set_debug(&mut self, f: &DebugFlags) {
