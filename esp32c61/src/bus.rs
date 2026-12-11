@@ -508,6 +508,26 @@ mod tests {
     use esp_soc::SocBus as _;
 
     #[test]
+    fn lp_aon_software_reset_uses_the_register_address_and_trigger_bit() {
+        let mac = [0; 6];
+        let mut bus = SocBus::new(mac, 4 * 1024 * 1024, 0);
+
+        bus.write32(0x600b_1034, 1 << 28).unwrap();
+        bus.write32(0x600b_1038, 1 << 31).unwrap();
+        assert!(!bus.sw_reset());
+
+        bus.write32(0x600b_1034, 1 << 31).unwrap();
+        assert!(bus.sw_reset());
+        assert_eq!(bus.reboot(mac), 3);
+        assert!(!bus.sw_reset());
+
+        bus.write32(0x600b_1038, 1 << 28).unwrap();
+        assert!(bus.sw_reset());
+        assert_eq!(bus.reboot(mac), 12);
+        assert!(!bus.sw_reset());
+    }
+
+    #[test]
     fn pm1_can_hold_c61_off_and_restart_it_with_a_power_key() {
         let mac = [0; 6];
         let mut bus = SocBus::new(mac, 4 * 1024 * 1024, 0);

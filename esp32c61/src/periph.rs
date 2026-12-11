@@ -238,8 +238,8 @@ impl Peripherals {
                 if matches!(o, 0 | 4) { self.ana.write(0, v); }
                 self.ana_regs.write(o, v);
             }
-            0x600b_1034 if v >> 31 != 0 => self.reset = Some(3), // LP_AON_HPSYS_SW_RESET
-            0x600b_1038 if v & (1 << 28) != 0 => self.reset = Some(12), // LP_AON_CPU_CORE0_SW_RESET
+            _ if addr == 0x600b_1034 && v >> 31 != 0 => self.reset = Some(3), // LP_AON_HPSYS_SW_RESET
+            _ if addr == 0x600b_1038 && v & (1 << 28) != 0 => self.reset = Some(12), // LP_AON_CPU_CORE0_SW_RESET
             _ if (LP_CLKRST..LP_CLKRST + 0x400).contains(&addr) => self.lp_clkrst.write(addr - LP_CLKRST, v),
             _ => {
                 if let Some(i) = UART.iter().position(|&base| base == block) { self.uart[i].write(off, v); }
