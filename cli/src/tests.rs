@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn cardputer_adv_grove_is_separate_from_the_onboard_i2c_bus() {
+    use emu_core::bus::Bus;
+    use esp_periph::i2c::{INT_NACK, INT_TRANS_COMPLETE};
+
+    // ESP-IDF v5.5.4 ESP32-S3 gpio_reg.h, io_mux_reg.h, gpio_sig_map.h and i2c_reg.h.
+    const GPIO: u32 = 0x6000_4000;
+    const MUX: u32 = 0x6000_9004;
+    const I2C0: u32 = 0x6001_3000;
+    let probe = |bus: &mut esp32s3::bus::SocBus, pins: (u32, u32), addr: u32| {
+        for (pin, signal) in [(pins.0, 90), (pins.1, 89)] {
+            bus.write32(MUX + 4 * pin, (1 << 12) | (1 << 9)).unwrap();
+            bus.write32(GPIO + 0x154 + 4 * signal, 0x80 | pin).unwrap();
+            bus.write32(GPIO + 0x554 + 4 * pin, signal).unwrap();
+        }
+        bus.write32(I2C0 + 0x24, u32::MAX).unwrap();
+        bus.write32(I2C0 + 0x1c, addr << 1).unwrap();
+        bus.write32(I2C0 + 0x58, 6 << 11).unwrap(); // START
+        bus.write32(I2C0 + 0x5c, (1 << 11) | (1 << 8) | 1).unwrap(); // address, check ACK
+        bus.write32(I2C0 + 0x60, 2 << 11).unwrap(); // STOP
+        bus.write32(I2C0 + 0x04, 1 << 5).unwrap();
+        bus.tick(100_000);
+        bus.read32(I2C0 + 0x20).unwrap() & (INT_NACK | INT_TRANS_COMPLETE)
+    };
+
+    let mut args = ["esp32sim", "--board", "m5stack-cardputer-adv", "--port-a-unit", "joystick2,1234,0,false"]
+        .map(str::to_owned).to_vec();
+    let mut machine = setup_s3(&parse(&args, "esp32s3"));
+    assert_eq!(probe(&mut machine.bus, (2, 1), 0x63), INT_TRANS_COMPLETE);
+    // TRM §27.4.9: a checked ACK mismatch raises NACK and the controller's own STOP
+    // then completes, so an absent peer reports both bits.
+    assert_eq!(probe(&mut machine.bus, (8, 9), 0x63), INT_NACK | INT_TRANS_COMPLETE);
+    assert_eq!(probe(&mut machine.bus, (8, 9), 0x34), INT_TRANS_COMPLETE);
+    assert_eq!(probe(&mut machine.bus, (2, 1), 0x34), INT_NACK | INT_TRANS_COMPLETE);
+
+    args.truncate(3);
+    for fixture in ["2,1,joystick2,1234,0,false", "2,1,env-iii,25,60,100000", "2,1,tof4m,850,true", "2,1,cardkb,97"] {
+        args.extend(["--i2c-unit".to_owned(), fixture.to_owned()]);
+    }
+    let mut machine = setup_s3(&parse(&args, "esp32s3"));
+    for address in [0x63, 0x44, 0x70, 0x29, 0x5f] {
+        assert_eq!(probe(&mut machine.bus, (2, 1), address), INT_TRANS_COMPLETE);
+        assert_eq!(probe(&mut machine.bus, (8, 9), address), INT_NACK | INT_TRANS_COMPLETE);
+    }
+}
+
+#[test]
 fn stopwatch_memory_defaults_preserve_other_boards_and_explicit_overrides() {
     for (board, flash, psram) in [("stopwatch", 16, 8), ("waveshare-amoled18-v2", 8, 2)] {
         let options = parse(&["esp32sim".into(), "--board".into(), board.into()], "esp32s3");

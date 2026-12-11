@@ -518,6 +518,11 @@ fn timed_nack_end_continuation_and_reset() {
     assert_eq!(i2c.int_raw, 0);
     i2c.tick(1);
     assert_eq!(i2c.int_raw, INT_NACK);
+    // ESP32-S3 TRM §27.4.9: the checked ACK mismatch also generates a STOP, whose
+    // completion raises TRANS_COMPLETE after STOP_SETUP/STOP_HOLD (199/199 -> 800 ticks).
+    i2c.tick(800);
+    assert_eq!(i2c.int_raw, INT_NACK | INT_TRANS_COMPLETE);
+    i2c.write(0x24, u32::MAX);
     i2c.attach(0x42, Box::new(Reg8Device::new("timed", &[(0, 42)])));
     commands(&mut |o, v| i2c.write(o, v), &[0x85], &[(6, 0), (1, 1), (4, 0)]);
     i2c.tick(8000);

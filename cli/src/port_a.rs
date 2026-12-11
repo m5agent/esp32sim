@@ -1238,7 +1238,7 @@ mod tests {
         }
         let bus = &mut controllers[0];
         bus.set_pins(Some((2, 1)));
-        for (target, expected) in [(0x26, INT_NACK), (0x27, INT_TRANS_COMPLETE)] {
+        for (target, expected) in [(0x26, INT_NACK | INT_TRANS_COMPLETE), (0x27, INT_TRANS_COMPLETE)] {
             bus.write(0x24, u32::MAX);
             for byte in [0x25 << 1, 0xff, target] {
                 bus.write(0x1c, byte);
@@ -1263,7 +1263,7 @@ mod tests {
         }
         let bus = &mut controllers[0];
         bus.set_pins(Some((2, 1)));
-        for (target, expected) in [(0x30, INT_NACK), (0x2e, INT_TRANS_COMPLETE)] {
+        for (target, expected) in [(0x30, INT_NACK | INT_TRANS_COMPLETE), (0x2e, INT_TRANS_COMPLETE)] {
             bus.write(0x24, u32::MAX);
             for byte in [0x2f << 1, 0xff, target] {
                 bus.write(0x1c, byte);
@@ -1288,7 +1288,7 @@ mod tests {
         }
         let bus = &mut controllers[0];
         bus.set_pins(Some((2, 1)));
-        for (target, expected) in [(0x30u8, INT_NACK), (0x67, INT_TRANS_COMPLETE)] {
+        for (target, expected) in [(0x30u8, INT_NACK | INT_TRANS_COMPLETE), (0x67, INT_TRANS_COMPLETE)] {
             bus.write(0x24, u32::MAX);
             for byte in [0x66 << 1, 8, target, !target] {
                 bus.write(0x1c, u32::from(byte));
