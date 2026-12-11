@@ -10,6 +10,7 @@ const STALL: u32 = 1 << 3;
 pub(super) struct Msc {
     data: VecDeque<u8>,
     status: Option<[u8; 13]>,
+    out_remaining: u32,
     sense: (u8, u8),
     image: Option<Arc<[u8]>>,
 }
@@ -20,18 +21,26 @@ impl Msc {
     pub(super) fn reset(&mut self) {
         self.data.clear();
         self.status = None;
+        self.out_remaining = 0;
         self.sense = (0, 0);
     }
 
     fn blocks(&self) -> usize { self.image.as_ref().map_or(BLOCKS, |image| image.len() / SECTOR) }
 
     pub(super) fn input(&mut self, len: usize) -> Result<Vec<u8>, u32> {
+        if self.out_remaining != 0 { return Err(0); } // NAK until the data-out stage finishes
         if !self.data.is_empty() { return Ok(self.data.drain(..len.min(self.data.len())).collect()); }
-        let status = self.status.take().ok_or(0u32)?;
+        let status = self.status.ok_or(0u32)?;
         if len < status.len() { return Err(STALL); }
+        self.status = None;
         Ok(status.to_vec())
     }
     pub(super) fn output(&mut self, cmd: &[u8]) -> Result<(), u32> {
+        if self.out_remaining != 0 {
+            let bytes = u32::try_from(cmd.len()).map_err(|_| STALL)?;
+            self.out_remaining = self.out_remaining.checked_sub(bytes).ok_or(STALL)?;
+            return Ok(());
+        }
         // USB-IF Bulk-Only Transport 1.0 §§5.1–5.2: command/status wrappers.
         if self.status.is_some() || cmd.len() != 31 || &cmd[..4] != b"USBC" || cmd[13] != 0 || !(1..=16).contains(&cmd[14]) {
             return Err(STALL);
@@ -58,6 +67,14 @@ impl Msc {
             }
             0x1a => vec![3, 0, 0x80, 0], // MODE SENSE(6): write protected
             0x25 => [(self.blocks() as u32 - 1).to_be_bytes(), (SECTOR as u32).to_be_bytes()].concat(),
+            0x0a | 0x2a if !input || want == 0 => {
+                // BOT 1.0 §6.7.3: accept the OUT payload and discard it. No
+                // bytes are processed, so the failed CSW retains full residue.
+                self.out_remaining = want;
+                self.sense = (7, 0x27); // DATA PROTECT / WRITE PROTECTED, ASCQ 00
+                fail = true;
+                Vec::new()
+            }
             0x28 => {
                 let lba = u32::from_be_bytes([scsi[2], scsi[3], scsi[4], scsi[5]]) as usize;
                 let count = u16::from_be_bytes([scsi[7], scsi[8]]) as usize;
@@ -73,7 +90,7 @@ impl Msc {
             }
             _ => { self.sense = (5, 0x20); fail = true; Vec::new() }
         };
-        if !input && want != 0 { self.sense = (7, 0x27); return Err(STALL); }
+        if !input && want != 0 && self.out_remaining == 0 { return Err(STALL); }
         payload.truncate(want as usize);
         let mut status = [0; 13];
         status[..4].copy_from_slice(b"USBS");
@@ -131,6 +148,62 @@ mod tests {
         cbw[23] = 1;
         msc.output(&cbw).unwrap();
         assert!(msc.input(512).unwrap().starts_with(b"ESP32-P4 virtual USB mass storage"));
+        assert_eq!(msc.input(13).unwrap(), b"USBStag!\0\0\0\0\0");
+    }
+
+    #[test]
+    fn write_protect_consumes_data_then_reports_csw_and_sense() {
+        let image: Arc<[u8]> = vec![0x55; SECTOR].into();
+        for (opcode, cdb_len) in [(0x0a, 6), (0x2a, 10)] {
+            let mut msc = Msc::new(Some(image.clone()));
+            let mut cbw = [0; 31];
+            cbw[..8].copy_from_slice(b"USBCtag!");
+            cbw[8..12].copy_from_slice(&512u32.to_le_bytes());
+            cbw[14] = cdb_len;
+            cbw[15] = opcode;
+            cbw[if cdb_len == 6 { 19 } else { 23 }] = 1;
+            assert_eq!(msc.output(&cbw), Ok(()));
+            assert_eq!(msc.output(&[0xa5; 64]), Ok(()));
+            assert_eq!(msc.input(13), Err(0)); // CSW remains gated on data-out
+            assert_eq!(msc.output(&[0xa5; 448]), Ok(()));
+            assert_eq!(msc.input(13).unwrap(), b"USBStag!\0\x02\0\0\x01");
+
+            let mut sense = [0; 31];
+            sense[..8].copy_from_slice(b"USBCsns!");
+            sense[8] = 18;
+            sense[12] = 0x80;
+            sense[14] = 6;
+            sense[15] = 0x03;
+            sense[19] = 18;
+            msc.output(&sense).unwrap();
+            let data = msc.input(18).unwrap();
+            assert_eq!((data[2], data[12], data[13]), (7, 0x27, 0));
+            assert_eq!(msc.input(13).unwrap(), b"USBSsns!\0\0\0\0\0");
+
+            cbw[12] = 0x80;
+            cbw[14] = 10;
+            cbw[15..].fill(0);
+            cbw[15] = 0x28;
+            cbw[23] = 1;
+            msc.output(&cbw).unwrap();
+            assert_eq!(msc.input(SECTOR).unwrap(), image.as_ref());
+            assert_eq!(msc.input(13).unwrap(), b"USBStag!\0\0\0\0\0");
+        }
+    }
+
+    #[test]
+    fn reset_aborts_write_data_stage() {
+        let mut cbw = [0; 31];
+        cbw[..8].copy_from_slice(b"USBCtag!");
+        cbw[8..12].copy_from_slice(&512u32.to_le_bytes());
+        cbw[14] = 10;
+        cbw[15] = 0x2a;
+        let mut msc = Msc::default();
+        msc.output(&cbw).unwrap();
+        msc.reset();
+        cbw[8..12].fill(0);
+        cbw[15] = 0; // TEST UNIT READY
+        msc.output(&cbw).unwrap();
         assert_eq!(msc.input(13).unwrap(), b"USBStag!\0\0\0\0\0");
     }
 }

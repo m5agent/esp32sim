@@ -1,9 +1,10 @@
 # Tab5 USB MSC sector readback
 
-Build the sketch with the M5Stack 3.2.5 Arduino board package. It enumerates
+Build the sketch with the M5Stack 3.3.10-a Arduino board package. It enumerates
 a full-speed mass storage device through the ESP-IDF USB host stack. It sends
 a bulk-only SCSI READ(10) for LBA 4 and prints the 512 returned bytes after
-checking the command status wrapper.
+checking the command status wrapper. It attempts WRITE(10) with inverted
+bytes, checks the failed CSW and REQUEST SENSE, then reads LBA 4 again.
 
 ```sh
 arduino-cli compile -b m5stack:esp32:m5stack_tab5 \
@@ -22,6 +23,8 @@ import sys
 image, serial = map(Path, sys.argv[1:])
 log = serial.read_text()
 assert "MSC_ENUMERATED" in log and "MSC_READ_SECTOR_4_OK" in log
+assert "MSC_WRITE_PROTECTED csw=1 residue=512 sense=07/27/00" in log
+assert "MSC_READ_AFTER_WRITE_UNCHANGED" in log
 match = re.search(r"MSC_SECTOR_4 ([0-9a-f]{1024})", log)
 assert match, "missing complete guest sector"
 guest = sha256(bytes.fromhex(match[1])).hexdigest()

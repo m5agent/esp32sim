@@ -42,6 +42,29 @@ static bool bulk(uint8_t ep, unsigned char *bytes, size_t len) {
     return ok;
 }
 
+static bool read_sector(uint8_t *sector) {
+    uint8_t cbw[31] = {'U','S','B','C',1,2,3,4,0,2,0,0,0x80,0,10,0x28,0,0,0,0,4,0,0,1};
+    uint8_t csw[13];
+    return bulk(2, cbw, sizeof(cbw)) && bulk(0x81, sector, 512) && bulk(0x81, csw, sizeof(csw)) &&
+           memcmp(csw, "USBS\1\2\3\4\0\0\0\0\0", sizeof(csw)) == 0;
+}
+
+static bool check_write_protect(const uint8_t *original) {
+    uint8_t write[31] = {'U','S','B','C',1,2,3,5,0,2,0,0,0,0,10,0x2a,0,0,0,0,4,0,0,1};
+    uint8_t sense[31] = {'U','S','B','C',1,2,3,6,18,0,0,0,0x80,0,6,0x03,0,0,0,18};
+    uint8_t sector[512], csw[13], sense_data[18];
+    for (size_t i = 0; i < sizeof(sector); ++i) sector[i] = original[i] ^ 0xff;
+    if (!bulk(2, write, sizeof(write)) || !bulk(2, sector, sizeof(sector)) ||
+        !bulk(0x81, csw, sizeof(csw)) || memcmp(csw, "USBS\1\2\3\5\0\2\0\0\1", sizeof(csw)) != 0 ||
+        !bulk(2, sense, sizeof(sense)) || !bulk(0x81, sense_data, sizeof(sense_data)) ||
+        !bulk(0x81, csw, sizeof(csw)) || memcmp(csw, "USBS\1\2\3\6\0\0\0\0\0", sizeof(csw)) != 0 ||
+        (sense_data[2] & 15) != 7 || sense_data[12] != 0x27 || sense_data[13] != 0) return false;
+    Serial0.println("MSC_WRITE_PROTECTED csw=1 residue=512 sense=07/27/00");
+    if (!read_sector(sector) || memcmp(sector, original, sizeof(sector)) != 0) return false;
+    Serial0.println("MSC_READ_AFTER_WRITE_UNCHANGED");
+    return true;
+}
+
 void setup() {
     Serial0.begin(115200);
     Serial0.println("MSC_PROBE_BEFORE_HOST");
@@ -68,15 +91,14 @@ void loop() {
     }
     ESP_ERROR_CHECK(usb_host_interface_claim(client, device, 0, 0));
     Serial0.println("MSC_ENUMERATED");
-    uint8_t cbw[31] = {'U','S','B','C',1,2,3,4,0,2,0,0,0x80,0,10,0x28,0,0,0,0,4,0,0,1};
-    uint8_t sector[512], csw[13];
-    if (bulk(2, cbw, sizeof(cbw)) && bulk(0x81, sector, sizeof(sector)) && bulk(0x81, csw, sizeof(csw)) &&
-        memcmp(csw, "USBS\1\2\3\4\0\0\0\0\0", 13) == 0) {
+    uint8_t sector[512];
+    if (read_sector(sector)) {
         Serial0.println("MSC_READ_SECTOR_4_OK");
         // Dump the bytes returned by the USB host transfer so the test can hash them.
         Serial0.print("MSC_SECTOR_4 ");
         for (uint8_t byte : sector) Serial0.printf("%02x", byte);
         Serial0.println();
+        if (!check_write_protect(sector)) Serial0.println("MSC_WRITE_PROTECT_FAILED");
     } else {
         Serial0.println("MSC_READ_FAILED");
     }

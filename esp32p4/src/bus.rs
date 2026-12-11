@@ -409,7 +409,12 @@ impl SocBus {
             // IDF v5.4.1/v5.5.4 soc/reg_base.h, DR_REG_PPA_BASE / DR_REG_DMA2D_BASE.
             0x50087 | 0x50088 => self.run_dma2d(),
             // AES can be triggered before or after the two AXI-GDMA links start.
-            0x5008a | 0x50090 if self.periph.aes.dma_pending => self.run_aes_dma(),
+            0x5008a => {
+                if self.periph.aes.dma_pending { self.run_aes_dma(); }
+                if self.periph.sha.dma_pending { self.run_sha_dma(); }
+            }
+            0x50090 if self.periph.aes.dma_pending => self.run_aes_dma(),
+            0x50091 if self.periph.sha.dma_pending => self.run_sha_dma(),
             _ => {}
         }
         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
@@ -655,6 +660,32 @@ impl SocBus {
         } else {
             aes.state = 0;
         }
+    }
+
+    /// SHA0 consumes AXI-GDMA OUT trigger 5 (ESP-IDF v5.5.5 ESP32-P4 soc/gdma_channel.h).
+    fn run_sha_dma(&mut self) {
+        const SHA0: u32 = 5;
+        let dma = &mut self.periph.axi_dma.gdma;
+        let Some(tx) = dma.out_channel_for(SHA0) else { return; };
+        let sha = &mut self.periph.sha;
+        let length = sha.block_num as usize * sha.block_bytes();
+        let view = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        let mut memory = AxiOut { mem: view, channel: &mut dma.out[tx] };
+        let mut input = Vec::with_capacity(length);
+        let next = esp_periph::gdma::gather_out(&mut memory, length, &mut input);
+        let tx = &mut memory.channel;
+        tx.running = false;
+        tx.buf_pos = 0;
+        match next {
+            Ok(next) if input.len() == length => {
+                tx.desc = next;
+                tx.int_raw |= 1 << 3; // OUT_TOTAL_EOF
+                sha.hash_dma_input(&input);
+            }
+            _ => tx.int_raw |= 1 << 2, // OUT_DSCR_ERR
+        }
+        sha.dma_pending = false;
+        sha.busy = false;
     }
 
     /// GPIO edges, then a finished GP-SPI transaction, to the board.
@@ -1110,6 +1141,60 @@ mod tests {
     }
 
     #[test]
+    fn p4_sha_dma_gathers_psram_descriptors_and_continues_the_digest() {
+        const SHA: u32 = 0x5009_1000;
+        const OUT: u32 = 0x5008_a138;
+        const DESC: u32 = 0x4ff0_1000;
+        let mut bus = SocBus::new(0x1000, [0; 6], (1, 0));
+        bus.psram = vec![0; 0x10000];
+        bus.write32(PSRAM_MSPI0 + SPI_MMU_ITEM_INDEX, 0).unwrap();
+        bus.write32(PSRAM_MSPI0 + SPI_MMU_ITEM_CONTENT, MMU_PSRAM_VALID | 1 << 10).unwrap();
+
+        let input = [0x5au8; 64];
+        let mut padded = [0; 128];
+        padded[..64].copy_from_slice(&input);
+        padded[64] = 0x80;
+        padded[126..].copy_from_slice(&512u16.to_be_bytes());
+        for (offset, word) in padded.as_chunks::<4>().0.iter().enumerate() {
+            bus.write32(PSRAM_LOW + offset as u32 * 4, u32::from_le_bytes(*word)).unwrap();
+        }
+        for (offset, words) in [
+            (0, [0x8002_0020, PSRAM_LOW, DESC + 16]),
+            (16, [0xc002_0020, PSRAM_LOW + 32, 0]),
+            (32, [0xc004_0040, PSRAM_LOW + 64, 0]),
+        ] {
+            for (i, word) in words.into_iter().enumerate() {
+                bus.write32(DESC + offset + 4 * i as u32, word).unwrap();
+            }
+        }
+        bus.write32(SHA + 0x0c, 1).unwrap();
+        bus.write32(SHA + 0x1c, 1).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(1));
+        bus.write32(OUT + 0x44, 5).unwrap();
+        bus.write32(OUT + 0x24, DESC).unwrap();
+        bus.write32(OUT + 0x20, 2).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(0));
+        assert_eq!(bus.read32(OUT), Ok(0xb)); // OUT_DONE, OUT_EOF, OUT_TOTAL_EOF
+
+        bus.write32(OUT + 0x0c, 0xb).unwrap();
+        bus.write32(OUT + 0x24, DESC + 32).unwrap();
+        bus.write32(OUT + 0x20, 2).unwrap();
+        bus.write32(SHA + 0x20, 1).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(0));
+        assert_eq!(bus.read32(OUT), Ok(0xb));
+        let digest = std::array::from_fn::<_, 8, _>(|i| bus.read32(SHA + 0x40 + 4 * i as u32).unwrap().to_le_bytes());
+        assert_eq!(digest.as_flattened(), &esp_periph::sha::sha256(&input));
+
+        bus.write32(OUT + 0x0c, 0xb).unwrap();
+        bus.write32(OUT + 0x20, 2).unwrap();
+        bus.write32(SHA + 0x0c, 2).unwrap(); // descriptor has only one block
+        bus.write32(SHA + 0x1c, 1).unwrap();
+        assert_eq!(bus.read32(SHA + 0x18), Ok(0));
+        assert_eq!(bus.read32(OUT), Ok(7)); // OUT_DONE, OUT_EOF, OUT_DSCR_ERR
+        assert_eq!(bus.periph.sha.blocks, 2);
+    }
+
+    #[test]
     fn i2s0_consumes_its_own_dma_chain_for_tab5_playback() {
         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
         let (desc, buffer) = (0x4ff0_1000, 0x4ff0_2000);
@@ -1326,8 +1411,8 @@ mod tests {
             fn name(&self) -> &'static str { "csi-test" }
             fn csi_frame(&mut self) -> Option<esp_soc::camera::CsiFrame> {
                 Some(esp_soc::camera::CsiFrame {
-                    width: 4, height: 2, data_type: 0x2a,
-                    bytes: (0u8..8).collect::<Vec<_>>().into(),
+                    width: 4, height: 4, data_type: 0x2a,
+                    bytes: (0u8..16).collect::<Vec<_>>().into(),
                 })
             }
         }
@@ -1347,6 +1432,7 @@ mod tests {
             (dma + 0x10, 3),
             (dma + 0x100, crate::csi::FIFO_ADDR),
             (dma + 0x108, dst),
+            (dma + 0x110, 1), // two 64-bit beats
             (dma + 0x118, 0x1b10),
             (dma + 0x124, 0x84),
             (dma + 0x190, 2),
@@ -1363,7 +1449,9 @@ mod tests {
         bus.devices(1);
         assert_eq!(bus.read32(dst).unwrap(), 0x0302_0100);
         assert_eq!(bus.read32(dst + 4).unwrap(), 0x0706_0504);
+        assert_eq!(bus.read32(dst + 8).unwrap(), 0x0b0a_0908);
         assert_eq!(bus.read32(dma + 0x18).unwrap(), 0);
+        assert_eq!(bus.read32(dma + 0x188).unwrap(), 2);
         assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 1);
         bus.write32(dma + 0x198, 3).unwrap();
         assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 0);
@@ -1378,6 +1466,23 @@ mod tests {
         assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 0);
         bus.write32(0x5009_f820, 1 << 3).unwrap();
         assert_eq!(srcs(&bus, crate::periph::src::CSI_BRIDGE), 0);
+
+        // BLOCK_TS=0 permits exactly one beat. DMA completes the block and
+        // the bridge signals overrun for the unconsumed part of the frame.
+        bus.write32(dst + 8, 0xa5a5_a5a5).unwrap();
+        bus.write32(dma + 0x110, 0).unwrap();
+        bus.write32(dma + 0x11c, 1 << 26).unwrap(); // IOC_BLKTFR
+        bus.write32(dma + 0x18, 0x101).unwrap();
+        bus.cycles = bus.periph.csi.due.unwrap();
+        bus.devices(0);
+        assert_eq!(bus.read32(dst).unwrap(), 0x0302_0100);
+        assert_eq!(bus.read32(dst + 4).unwrap(), 0x0706_0504);
+        assert_eq!(bus.read32(dst + 8).unwrap(), 0xa5a5_a5a5);
+        assert_eq!(bus.read32(dma + 0x18).unwrap(), 0);
+        assert_eq!(bus.read32(dma + 0x188).unwrap(), 3);
+        assert_eq!(srcs(&bus, crate::periph::src::DW_GDMA), 1);
+        assert_eq!(srcs(&bus, crate::periph::src::CSI_BRIDGE), 1);
+        assert_eq!(bus.periph.csi.frames, 1);
     }
 
     #[test]
