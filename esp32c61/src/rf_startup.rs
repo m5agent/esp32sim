@@ -1,7 +1,7 @@
 //! Digital completion of the C61 RF calibration operations that run at power-up.
-//! The default medium is quiet, with no RF or packet transport. Register offsets and
-//! completion semantics checked against the CoreMatrix QEMU feasibility oracle.
+//! Register offsets and completion semantics checked with the CoreMatrix startup probe.
 use esp_periph::RegRam;
+use crate::bus::CYCLES_PER_US;
 
 const BASE: u32 = 0x600a_0000;
 const IQ_CONTROL: u32 = 0x450;
@@ -14,17 +14,11 @@ const POWER_STATUS: u32 = 0x80c;
 const FREQ_CONTROL: u32 = 0x01c;
 const FREQ_STATUS: u32 = 0x028;
 const FREQ_DATA: u32 = 0x02c;
-const MAC_RESET: u32 = 0x4ddc;
-const CYCLES_PER_US: u64 = super::C61::CPU_HZ / 1_000_000;
-use esp_soc::Soc;
-
 #[derive(Default)]
 pub(crate) struct RfStartup {
     rf: RegRam,
     dc: [[u16; 16]; 4],
     channel_table: Vec<u32>,
-    mac_config: u32,
-    mac_done_at: Option<u64>,
     iq_done_at: Option<u64>,
     detector_done_at: Option<u64>,
     dac_done_at: Option<u64>,
@@ -34,7 +28,7 @@ pub(crate) struct RfStartup {
 
 impl RfStartup {
     pub fn contains(addr: u32) -> bool {
-        matches!(addr.wrapping_sub(BASE), 0x1c..=0x2c | 0x418..=0x41c | 0x44c..=0x47c | 0x808..=0x828 | 0x884..=0x890 | MAC_RESET)
+        matches!(addr.wrapping_sub(BASE), 0x1c..=0x2c | 0x418..=0x41c | 0x44c..=0x47c | 0x808..=0x828 | 0x884..=0x890)
     }
 
     pub fn read(&self, addr: u32, cycles: u64) -> u32 {
@@ -49,7 +43,6 @@ impl RfStartup {
             DAC_STATUS => u32::from(self.dac_done_at.is_some_and(|at| cycles < at)) << 31,
             POWER_STATUS if self.power_done_at.is_none_or(|at| cycles >= at) => value | 7 << 14,
             FREQ_STATUS => u32::from(finished(self.frequency_done_at)) << 8,
-            MAC_RESET => self.mac_config | u32::from(finished(self.mac_done_at)),
             _ => value,
         }
     }
@@ -96,11 +89,6 @@ impl RfStartup {
                 }
                 if rising & (1 << 17) != 0 { self.frequency_done_at = Some(at(10)); }
                 value
-            }
-            MAC_RESET => {
-                self.mac_config = value & !3;
-                if value & 2 != 0 { self.mac_done_at = Some(at(1)); }
-                return;
             }
             IQ_RESULT | DAC_STATUS | FREQ_STATUS => return,
             _ => value,

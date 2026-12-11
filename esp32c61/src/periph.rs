@@ -1,6 +1,6 @@
 //! Register map and interrupt wiring from ESP-IDF v5.5.5 components/soc/esp32c61.
 use esp_periph::{clic::ClicCore, i2c::I2c, uart::{Uart, UartLayout}, Device, Efuse, Gpio, GpSpi, Misc, RegRam, Regi2c, Rng, Sha, SpiMem, Systimer, TimerGroup, UsbSerialJtag};
-use crate::{Soc, C61};
+use crate::{wifi, Soc, C61};
 
 pub(crate) const CLIC: u32 = 0x2080_0000;
 pub(crate) const SPI0: u32 = 0x6000_2000;
@@ -54,6 +54,7 @@ pub(crate) struct Peripherals {
     pub misc: Misc,
     pub reset: Option<u32>,
     pub reset_cause: u32,
+    pub wifi: wifi::WifiMac,
     systimer: Systimer,
     timg: [TimerGroup; 2],
     pub mux: RegRam,
@@ -93,7 +94,7 @@ impl Peripherals {
             }),
             spi2: GpSpi::new(), gpio, hp_i2c: I2c::new(), usb: UsbSerialJtag::new(C61::CPU_HZ),
             uart: std::array::from_fn(|_| Uart::new(UartLayout::C6)),
-            efuse, misc: Misc::new(), reset: None, reset_cause: 1,
+            efuse, misc: Misc::new(), reset: None, reset_cause: 1, wifi: wifi::WifiMac::default(),
             systimer: Systimer::new(), timg: std::array::from_fn(|_| TimerGroup::new()),
             mux: RegRam::new(), pcr, lp_clkrst: RegRam::new(), cache: RegRam::new(),
             from_cpu: [false; 4], rng: Rng::default(), sha: Sha::new(),
@@ -113,6 +114,7 @@ impl Peripherals {
     pub fn refresh(&mut self) {
         // interrupts.h, periph_interrupt_t.
         let mut bits = u128::from(self.gpio.irq()) << 27 | u128::from(self.usb.irq()) << 44 | u128::from(self.hp_i2c.irq()) << 45;
+        bits |= u128::from(self.wifi.irq()) << wifi::SOURCE;
         for (i, &active) in self.from_cpu.iter().enumerate() { bits |= u128::from(active) << (19 + i); }
         for i in 0..3 {
             bits |= u128::from(self.uart[i].irq()) << (40 + i);
@@ -236,8 +238,8 @@ impl Peripherals {
                 if matches!(o, 0 | 4) { self.ana.write(0, v); }
                 self.ana_regs.write(o, v);
             }
-            0x600b_1034 if v >> 31 != 0 => self.reset = Some(3), // LP_AON_HPSYS_SW_RESET
-            0x600b_1038 if v & (1 << 28) != 0 => self.reset = Some(12), // LP_AON_CPU_CORE0_SW_RESET
+            _ if addr == 0x600b_1034 && v >> 31 != 0 => self.reset = Some(3), // LP_AON_HPSYS_SW_RESET
+            _ if addr == 0x600b_1038 && v & (1 << 28) != 0 => self.reset = Some(12), // LP_AON_CPU_CORE0_SW_RESET
             _ if (LP_CLKRST..LP_CLKRST + 0x400).contains(&addr) => self.lp_clkrst.write(addr - LP_CLKRST, v),
             _ => {
                 if let Some(i) = UART.iter().position(|&base| base == block) { self.uart[i].write(off, v); }
