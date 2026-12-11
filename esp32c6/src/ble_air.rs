@@ -345,8 +345,8 @@ impl Central {
         Ok(())
     }
 
-    pub(crate) fn pending_read(&self) -> bool {
-        matches!(self.request, Some(AttRequest::DiscoverAndRead(_) | AttRequest::Read))
+    pub(crate) fn pending_att_request(&self) -> bool {
+        self.request.is_some()
     }
 
     fn control(&mut self, body: &[u8]) {
@@ -545,10 +545,12 @@ mod central_tests {
         reply(&mut central, &[7, 9, 9, 1, 0, 0, 0, 0, 0, 0, 0]);
 
         central.start_write(0x1234, &[1, 0]).unwrap();
+        assert!(central.pending_att_request());
         assert!(central.start_read(UuidRead::new([0; 16], [0; 16])).is_err());
         assert_eq!(&next(&mut central)[6..], &[0x12, 0x34, 0x12, 1, 0]);
         let ack = &[0x0a, 5, 1, 0, 4, 0, 0x13];
         assert_eq!(reply(&mut central, ack).as_deref(), Some("[ble-att] write complete"));
+        assert!(!central.pending_att_request());
         assert!(reply(&mut central, ack).is_none());
         central.read_handle(0x1233).unwrap();
         assert!(central.start_write(0x1234, &[0, 0]).is_err());

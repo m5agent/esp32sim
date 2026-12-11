@@ -268,6 +268,6 @@ They do not describe a PHY transmit duration or a COEX grant. Similarly the
 register trace does not imply that an observed timer load can expire.
 
 The full C6 virtual central accepts `ble subscribe CCC_HANDLE` (ATT Write
-Request carrying `01 00`) `ble write HANDLE HEX`, and `ble read HANDLE`. A new ATT request can
-start after the previous response. Notifications are visible as observed
-PDUs with `--ble-observe`.
+Request carrying `01 00`), `ble write HANDLE HEX`, and `ble read HANDLE`.
+These commands are inputs to native CLI test scripts. A new ATT request
+can start after the previous response. `--ble-observe` captures notification PDUs.

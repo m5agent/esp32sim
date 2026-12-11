@@ -284,7 +284,7 @@ impl BleMac {
             usize::from(s.connect)
                 + usize::from(
                     s.pending_read.is_some()
-                        || s.peer.as_ref().is_some_and(ble_air::Central::pending_read),
+                        || s.peer.as_ref().is_some_and(ble_air::Central::pending_att_request),
                 )
         })
     }
