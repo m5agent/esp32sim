@@ -53,6 +53,8 @@ pub mod src {
     pub const AXI_DMA_IN_CH0: usize = 62;
     pub const AXI_DMA_OUT_CH0: usize = 65;
     pub const AES: usize = 69;
+    /// ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/interrupts.h: ETS_SHA_INTR_SOURCE.
+    pub const SHA: usize = 70;
     /// ETS_SDIO_HOST_INTR_SOURCE: the SDMMC host
     pub const SDIO_HOST: usize = 23;
     pub const UART0: usize = 31; pub const UART1: usize = 32;
@@ -610,6 +612,40 @@ impl Device for Adc {
         WriteEffect::NONE
     }
 }
+/// P4's SHA DMA interrupt registers around the shared compression engine.
+#[derive(Default)]
+pub struct ShaP4 { pub engine: Sha, irq_pending: bool, irq_ena: bool }
+impl ShaP4 {
+    pub fn finish_dma(&mut self, input: Option<&[u8]>) {
+        if let Some(input) = input {
+            self.engine.hash_dma_input(input);
+            self.irq_pending = true;
+        }
+        self.engine.dma_pending = false;
+        self.engine.busy = false;
+    }
+}
+impl Device for ShaP4 {
+    // ESP-IDF v5.5.5 ESP32-P4 register/hw_ver1/soc/sha_reg.h (same offsets on rev >= 3).
+    fn read(&mut self, off: u32) -> u32 {
+        match off {
+            0x24 => 0, // SHA_CLEAR_IRQ is write-only.
+            0x28 => self.irq_ena as u32, // SHA_IRQ_ENA
+            _ => self.engine.read(off),
+        }
+    }
+    fn write(&mut self, off: u32, value: u32) -> WriteEffect {
+        match off {
+            0x24 => { if value & 1 != 0 { self.irq_pending = false; } }
+            0x28 => self.irq_ena = value & 1 != 0,
+            _ => self.engine.write(off, value),
+        }
+        WriteEffect::NONE
+    }
+    fn irq_sources(&self) -> u64 { u64::from(self.irq_pending && self.irq_ena) }
+    fn debug(&mut self, on: bool) { self.engine.dbg = on; }
+}
+
 pub struct Peripherals {
     pub dsi: crate::dsi::Dsi,
     pub adc: Adc,
@@ -642,7 +678,7 @@ pub struct Peripherals {
     pub spi1: SpiMem,
     pub aes: Aes,
     /// SHA accelerator: the ROM checks the bootloader's appended SHA-256 with it
-    pub sha: Sha,
+    pub sha: ShaP4,
     pub intmtx: IntMatrix,
     pub clic: Clic,
     pub cache: Cache,
@@ -719,7 +755,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x5008e "PSRAM_MSPI0" (psram0) => [];
     0x5008f "PSRAM_MSPI1" (psram1) => [];
     0x50090 "AES" (aes) => [src::AES];
-    0x50091 "SHA" (sha) => [];
+    0x50091 "SHA" (sha) => [src::SHA];
     0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1];
     0x500c4 "I2C0" (i2c0) => [src::I2C0];
     0x500c5 "I2C1" (i2c1) => [src::I2C1];
@@ -812,7 +848,7 @@ impl Peripherals {
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
-            aes: Aes::new(), sha: Sha::new(), intmtx: IntMatrix { dma2d_rx2_map: (wafer.0 >= 3).then_some([0; 2]), ..IntMatrix::new() }, clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+            aes: Aes::new(), sha: ShaP4::default(), intmtx: IntMatrix { dma2d_rx2_map: (wafer.0 >= 3).then_some([0; 2]), ..IntMatrix::new() }, clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
             csi: crate::csi::Csi::new(), isp: Default::default(), dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: esp_periph::ppa::Ppa::for_p4(wafer.0), adc: Default::default(),
             spi2: GpSpi::new(), i2c0: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
