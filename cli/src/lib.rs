@@ -438,7 +438,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             if matches!(command, esp_soc::ble::peer::Command::EncryptLtk(..)) && !(c6 && o.ble_full) { usage_error("encrypt-ltk requires C6 full BLE"); }
             use esp_soc::ble::peer::Command;
             if c6 && o.ble_full && !matches!(command, Command::Connect | Command::Disconnect
-                | Command::CentralStop | Command::ReadUuid(..) | Command::EncryptLtk(..) | Command::Write(..))
+                | Command::CentralStop | Command::ReadUuid(..) | Command::EncryptLtk(..) | Command::Read(_) | Command::Write(..))
             {
                 usage_error(&format!("script: line {}: unsupported C6 full BLE command", ln + 1));
             }
