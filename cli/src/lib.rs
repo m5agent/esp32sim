@@ -423,7 +423,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     }
     let c6 = matches!(o.chip.as_str(), "c6" | "esp32c6")
         || (matches!(o.chip.as_str(), "p4" | "esp32p4") && o.coproc.is_some());
-    if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3") { usage_error("--ble full requires C3, C6 or a P4 with a C6 co-processor"); }
+    if o.ble_full && !c6 && !matches!(o.chip.as_str(), "c3" | "esp32c3" | "s3" | "esp32s3") { usage_error("--ble full requires C3, S3, C6 or a P4 with a C6 co-processor"); }
     if let Some(path) = &o.script {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
         for (ln, line) in text.lines().enumerate() {
@@ -431,6 +431,10 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             if words.next().is_none_or(|s| s.starts_with('#')) || words.next() != Some("ble") { continue }
             let command = words.collect::<Vec<_>>().join(" ").parse::<esp_soc::ble::peer::Command>()
                 .unwrap_or_else(|e| usage_error(&format!("script: line {}: {e}", ln + 1)));
+            if matches!(command, esp_soc::ble::peer::Command::SubscribeHid)
+                && !(o.ble_full && matches!(o.chip.as_str(), "s3" | "esp32s3")) {
+                usage_error("subscribe-hid requires S3 full BLE");
+            }
             if matches!(command, esp_soc::ble::peer::Command::EncryptLtk(..)) && !(c6 && o.ble_full) { usage_error("encrypt-ltk requires C6 full BLE"); }
             if c6 && o.ble_full && !matches!(command, esp_soc::ble::peer::Command::Connect | esp_soc::ble::peer::Command::Disconnect | esp_soc::ble::peer::Command::CentralStop | esp_soc::ble::peer::Command::ReadUuid(..) | esp_soc::ble::peer::Command::EncryptLtk(..)) { usage_error(&format!("script: line {}: unsupported C6 full BLE command", ln + 1)); }
             if o.ble_full && matches!(command, esp_soc::ble::peer::Command::Discover | esp_soc::ble::peer::Command::Read(_) | esp_soc::ble::peer::Command::Write(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
@@ -672,6 +676,10 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
         if invalid { usage_error(message); }
     }
     let mut m = esp32s3::machine(o.mac.unwrap_or([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]));
+    if o.ble_full {
+        m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
+        m.bus.periph.ble_lc.scan(o.ble_scan);
+    }
     m.bus.board = if let Some(cap) = &o.cap {
         Box::new(esp32s3::board::CardputerAdv::new().with_cap(cap, o.cap_peer).unwrap_or_else(|e| usage_error(&e)))
     } else if let Some(peer) = o.lora_peer {

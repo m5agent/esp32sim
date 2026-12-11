@@ -70,8 +70,8 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--no-reboot` | stop at the first chip reset instead of rebooting from ROM |
 | `--flash-at OFFSET=FILE` (repeatable) | write a file into flash at a hex offset — a data partition's contents (the panel's `demo` partition takes `energydata.json`) |
 | `--stub SYMBOL[=value]` (repeatable) | return `value` (default 0) immediately when execution reaches the function's entry; numeric function addresses require a `0x` prefix; accepts decimal, `0x` hex, `true` (1) or `false` (0); rejects invalid values |
-| `--ble full` | experimental register-level BLE controller for C3 and C6. C6 covers legacy advertising receive descriptors, active scanning and a virtual central (the C6 central and encryption paths are not yet verified). C3 covers advertising, active scanning and one virtual central |
-| `--ble-scan` | enable a virtual active scanner in C3 or C6 full mode; sends SCAN_REQ and observes guest-configured SCAN_RSP |
+| `--ble full` | experimental register-level BLE controller for C3, S3 and C6. C3 and S3 use RWBLE exchange memory and interrupt source 8. C6 uses its own BLE MAC and radio registers |
+| `--ble-scan` | enable a virtual active scanner in C3, S3 or C6 full mode; sends SCAN_REQ and observes guest-configured SCAN_RSP |
 | `--ble-observe` | passive full-mode PDU log. C6 reports modeled microseconds, channel, access address and raw PDU. C3 reports half-microseconds, type, AdvA, decoded AD and raw PDU |
 | `--ble` | opt-in virtual BLE controller on S3/C3/C6; requires the matching application `--elf` |
 | `--ble-nearby SPEC` (repeatable) | a Bluetooth LE device around the station, heard but not connectable: the guest's scans report it (ADV_SCAN_IND, plus SCAN_RSP for an active scan) next to the virtual peer — `name=Thermo,rssi=-60` (`name` 1 to 26 bytes, a Complete Local Name after the Flags; `adv` / `rsp` the advertising data / scan response as hex, at most 31 bytes each, `adv` instead of `name`; `addr` aa:bb:cc:dd:ee:ff, default a random static address derived from the data, a random one not with the reserved top bits 10; `type` random (default) or public; `rssi` -127 to 20 dBm or 127 for not available, default -60; a `name` cannot hold `,`, use `adv` for one that does); reported as scannable and not connectable (ADV_SCAN_IND); up to 32, each on an address of its own, needs `--ble` |
@@ -481,6 +481,12 @@ On C6, `[ble-central]` lines report the virtual scanner's SCAN_REQ, and
 descriptors on channels 37–39. The C6 virtual central supports
 `ble connect`, `ble read-uuid`, `ble disconnect` and `ble central-stop`, plus
 Link Layer Encryption Start and encrypted ATT on the NanoC6 test bond.
+
+On S3 the virtual central also accepts `ble subscribe-hid` after connection.
+It discovers the HID service, selects a notifying Report characteristic and
+writes the discovered CCCD. `[ble-hid]` events include the handle and bytes
+from guest notifications. This path uses a single legacy LE 1M link with
+default ATT MTU and reports any ATT permission error from the guest.
 
 With a P4 and `--coproc`, `--ble full` enables this same radio on the C6.
 Use ESP-Hosted firmware with HCI over SDIO on both chips. The virtual central

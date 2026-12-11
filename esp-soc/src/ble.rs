@@ -1,7 +1,9 @@
 //! A packet-level BLE controller and one virtual peer, independent of the guest CPU.
+mod hid;
 mod opcodes;
 pub mod log;
 pub mod peer;
+pub mod rwble;
 pub mod vhci;
 use opcodes::*;
 use std::collections::VecDeque;

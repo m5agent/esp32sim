@@ -62,10 +62,26 @@ impl Soc for S3 {
 }
 
 impl esp_soc::SocBus for SocBus {
-    fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> { self.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), &<Self as esp_soc::ble::vhci::VhciBus>::abi()) }
-    fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
-    fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
-    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles, periph::CPU_HZ) }
+    fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> {
+        if self.periph.ble_lc.enabled() { return Err("HCI BLE and full BLE are mutually exclusive".into()); }
+        self.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), &<Self as esp_soc::ble::vhci::VhciBus>::abi())
+    }
+    fn enable_ble_full(&mut self, observe: bool) -> Result<(), String> {
+        if !self.ble.hooks.is_empty() { return Err("HCI BLE and full BLE are mutually exclusive".into()); }
+        self.flush_ticks();
+        if !self.periph.ble_lc.enabled() { self.periph.ble_lc.enable(); }
+        self.periph.ble_lc.observe(observe);
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, periph::BLE_LC_BLOCK);
+        self.refresh_tick_budget();
+        Ok(())
+    }
+    fn ble_enabled(&self) -> bool { self.periph.ble_lc.enabled() || !self.ble.hooks.is_empty() }
+    fn ble_pending_commands(&self) -> usize { self.periph.ble_lc.pending_commands() + self.ble.session.pending_commands() }
+    fn ble_command(&mut self, command: &str) -> Result<(), String> {
+        if self.periph.ble_lc.enabled() { return self.periph.ble_lc.command(command); }
+        self.ble.command(command, self.cycles, periph::CPU_HZ)
+    }
+    fn ble_link_observation(&self) -> Option<esp_soc::json::Json> { self.periph.ble_lc.status() }
     fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
     fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
@@ -255,6 +271,12 @@ impl esp_soc::SocBus for SocBus {
         }
         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
         p.wifi.link = old.wifi.link.surviving_reboot();
+        if old.ble_lc.enabled() {
+            p.ble_lc.enable();
+            p.ble_lc.observe(old.ble_lc.observing());
+            p.ble_lc.keep_host(&mut old.ble_lc);
+            esp_periph::Dispatch::refresh_optional(p, periph::BLE_LC_BLOCK);
+        }
         // Host camera cadence and logging survive; guest capture state resets.
         p.lcd_cam.frame_cycles = old.lcd_cam.frame_cycles;
         p.efuse = old.efuse;
