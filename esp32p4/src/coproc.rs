@@ -393,6 +393,8 @@ impl FaultState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CoprocSpec {
     pub bootloader: Option<String>, pub ptable: Option<String>, pub app: Option<String>,
+    /// A vendor merged Flash image loaded at offset zero.
+    pub flash: Option<String>,
     /// the OTA data partition's image and its flash offset (0xD000 in ESP-Hosted's
     /// partitions.esp32c6.csv)
     pub otadata: Option<(String, usize)>,
@@ -415,6 +417,7 @@ impl CoprocSpec {
                 "bootloader" => s.bootloader = Some(v.into()),
                 "ptable" => s.ptable = Some(v.into()),
                 "app" => s.app = Some(v.into()),
+                "flash" => s.flash = Some(v.into()),
                 "otadata" => {
                     let (path, off) = match v.rsplit_once('@') {
                         Some((p, o)) => (p, usize::from_str_radix(o.trim_start_matches("0x"), 16).map_err(|_| format!("otadata: bad offset {o}"))?),
@@ -438,10 +441,13 @@ impl CoprocSpec {
                 "slice-us" => s.slice_ns = Some(v.parse::<u64>().ok().filter(|&u| u > 0).ok_or_else(|| format!("slice-us: {v}"))?.saturating_mul(1000)),
                 "console" => s.console = Some(v.into()),
                 "fault" => s.faults.push(Fault::parse(v)?),
-                _ => return Err(format!("unknown key {k:?} (bootloader, ptable, app, otadata, elf, stub, rom, flash-mb, mac, en, slice-us, console, fault)")),
+                _ => return Err(format!("unknown key {k:?} (bootloader, ptable, app, flash, otadata, elf, stub, rom, flash-mb, mac, en, slice-us, console, fault)")),
             }
         }
-        if s.app.is_none() { return Err("app=FILE is needed".into()); }
+        if s.flash.is_some() && (s.bootloader.is_some() || s.ptable.is_some() || s.app.is_some() || s.otadata.is_some()) {
+            return Err("flash=FILE cannot be combined with bootloader, ptable, app or otadata".into());
+        }
+        if s.flash.is_none() && s.app.is_none() { return Err("app=FILE or flash=FILE is needed".into()); }
         Ok(s)
     }
 }
@@ -473,6 +479,7 @@ impl<R: crate::Revision> CoSim<R> {
         let mut coproc = Coproc::new(c6);
         (coproc.reboot, coproc.console_mask) = (cfg.reboot_c6, cfg.c6_console);
         let c6 = Rc::new(RefCell::new(coproc));
+        if c6.borrow().m.bus.ble_enabled() { p4.bus.hosted_ble = Some(c6.clone()); }
         let (pins, _) = crate::board::hosted_wiring(p4.bus.board.name());
         p4.bus.attach_sdio(pins, Box::new(SdioLink(c6.clone())));
         let mut s = CoSim { p4, c6, cfg, now_ns: 0, en: true, p4_console: Vec::new(), lines: Vec::new(), summary: Summary::default() };

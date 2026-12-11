@@ -316,9 +316,29 @@ fn the_coproc_spec_parses_its_keys() {
     assert_eq!(s.stubs, ["bb_init=0", "0x4200=1"]);
     assert_eq!((s.en_pin, s.en_inverted, s.slice_ns, s.flash_mb, s.mac), (Some(53), true, Some(5000), Some(8), Some([2, 0, 0, 0, 0, 1])));
     assert_eq!(CoprocSpec::parse("c6:app=a.bin,otadata=o.bin").unwrap().otadata, Some(("o.bin".into(), 0xd000)));
-    for bad in ["s3:app=a", "c6:bootloader=b", "c6:app=a,colour=red", "c6:app=a,en=64", "c6:app=a,slice-us=0", "c6:app"] {
+    assert_eq!(CoprocSpec::parse("c6:flash=m.bin").unwrap().flash.as_deref(), Some("m.bin"));
+    for bad in ["s3:app=a", "c6:bootloader=b", "c6:app=a,colour=red", "c6:app=a,en=64", "c6:app=a,slice-us=0", "c6:app", "c6:flash=m,app=a", "c6:flash=m,otadata=o"] {
         assert!(CoprocSpec::parse(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn the_p4_routes_ble_commands_and_observations_to_its_own_c6() {
+    let without_ble = spinning(Config::default());
+    assert!(!without_ble.p4.bus.ble_enabled());
+    let p4 = esp32p4::machine([0; 6], 1 << 20);
+    let mut c6 = esp32c6::machine([0; 6], 1 << 20);
+    c6.bus.enable_ble_full(true).unwrap();
+    c6.bus.scan_ble_full(true);
+    c6.bus.capture_ble_full();
+    let mut cs = CoSim::new(p4, c6, Config::default());
+    assert!(cs.p4.bus.ble_enabled());
+    cs.p4.load_script("0.1 ble connect\n").unwrap();
+    cs.p4.bus.ble_command("connect").unwrap();
+    assert_eq!(cs.c6.borrow().m.bus.ble_pending_commands(), 1);
+    let observation = cs.p4.bus.ble_link_observation().unwrap();
+    assert!(matches!(observation.get("active-scan"), Some(esp_soc::json::Json::Bool(true))));
+    assert!(without_ble.p4.bus.ble_link_observation().is_none());
 }
 
 // ------------------------------------------------------------------ with firmware

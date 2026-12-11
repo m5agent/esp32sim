@@ -156,6 +156,17 @@ impl<R: Revision> Soc for Esp32p4<R> {
 }
 
 impl esp_soc::SocBus for SocBus {
+    fn ble_enabled(&self) -> bool { self.hosted_ble.is_some() }
+    fn ble_pending_commands(&self) -> usize {
+        self.hosted_ble.as_ref().map_or(0, |c6| c6.borrow().m.bus.ble_pending_commands())
+    }
+    fn ble_command(&mut self, command: &str) -> Result<(), String> {
+        let c6 = self.hosted_ble.as_ref().ok_or("BLE is not enabled")?;
+        c6.borrow_mut().m.bus.ble_command(command)
+    }
+    fn ble_link_observation(&self) -> Option<esp_soc::json::Json> {
+        self.hosted_ble.as_ref()?.borrow().m.bus.ble_link_observation()
+    }
     fn cycles(&self) -> u64 { self.cycles }
     fn next_deadline(&self) -> Option<u64> {
         if self.board_power == Some(false) { return self.board.next_deadline().map(|due| due.saturating_sub(self.cycles)); }
