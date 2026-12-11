@@ -494,6 +494,7 @@ impl SocBus {
             let received = self.periph.dw_dma.capture(&mut memory, fifo);
             csi.complete(received, &frame, bytes);
         }
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::isp::BLOCK);
         self.irq_dirty = true;
     }
 
@@ -1549,6 +1550,25 @@ mod tests {
         bus.devices(0);
         assert_eq!(bus.read32(last_beat).unwrap(), 0xa5a5_a5a5);
         assert_eq!(bus.read32(dma + 0x188).unwrap(), 1 << 6);
+
+        // The ISP front end uses the same bridge, but its frame IRQ is a
+        // separate source. DMA output remains in guest-addressable memory.
+        bus.write32(0x500a_1010, (3 << 12) | 3).unwrap();
+        bus.write32(0x500a_1008, (4 << 29) | (1 << 6) | 3).unwrap();
+        bus.write32(0x500a_106c, 1 << 14).unwrap();
+        bus.write32(dma + 0x198, 0x47).unwrap();
+        bus.write32(dma + 0x100, crate::csi::FIFO_ADDR).unwrap();
+        bus.write32(dma + 0x108, dst).unwrap();
+        bus.write32(dma + 0x124, 0x84).unwrap();
+        bus.write32(dma + 0x18, 0x101).unwrap();
+        bus.cycles = bus.periph.csi.due.unwrap();
+        bus.devices(1);
+        assert_eq!(srcs(&bus, crate::periph::src::ISP), 1);
+        assert_eq!(bus.read32(dma + 0x188).unwrap(), 3);
+        assert_eq!(bus.read32(dst + 4).unwrap(), 0x0020_0020);
+        assert_eq!(bus.read32(dst + 16).unwrap(), 0x0841_0841);
+        bus.write32(0x500a_1070, 1 << 14).unwrap();
+        assert_eq!(srcs(&bus, crate::periph::src::ISP), 0);
     }
 
     #[test]
