@@ -584,7 +584,7 @@ impl DeviceSet for Peripherals {
     fn block_name(block: u32) -> &'static str { Peripherals::block_name(block) }
     fn misc(&self) -> &Misc { &self.misc }
     fn misc_mut(&mut self) -> &mut Misc { &mut self.misc }
-    fn pre_access(&mut self, block: u32, _off: u32, _write: bool) {
+    fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         // IDF v5.5.4 components/soc/esp32c6/register/soc/pcr_reg.h:240-278.
         // Repack PCR's A/B/NUM/SEL fields into the shared S3/C3 layout.
         if block == 0x04 {
@@ -594,7 +594,13 @@ impl DeviceSet for Peripherals {
         if block == 0x0e { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0xb2 { self.rng.now = self.clock.cycles() as u32; }
         if block == 0xa3 { self.radio.log_unknown = self.misc.log_unknown; }
-        if block == 0xa1 && self.ble_mac.enabled() { self.ble_mac.set_now(self.clock.cycles()); }
+        if block == 0xa1 && self.ble_mac.enabled() {
+            let now = self.clock.cycles();
+            self.ble_mac.set_now(now);
+            if write && off == crate::ble_mac::CLOCK_LOAD {
+                self.ble_mac.set_rtc_sync(self.ble_rtc.sync_delay().map(|delay| now + delay));
+            }
+        }
     }
 }
 

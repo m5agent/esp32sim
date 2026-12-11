@@ -33,6 +33,11 @@ pub(crate) struct BleRtc {
 }
 
 impl BleRtc {
+    pub(crate) fn sync_delay(&self) -> Option<u64> {
+        (self.running && self.event_enable & !self.events & SYNC_COMPARE != 0)
+            .then(|| self.distance(self.sync_compare) * DIVIDER - self.phase)
+    }
+
     fn distance(&self, value: u32) -> u64 {
         u64::from((value.wrapping_sub(self.counter).wrapping_sub(1) & MASK) + 1)
     }
@@ -95,7 +100,7 @@ impl Device for BleRtc {
         if ticks == 0 {
             return;
         }
-        self.events |= self.event_enable & TICK;
+        self.events |= (self.event_enable | self.irq_enable) & TICK;
         for (bit, value) in [
             (OVERFLOW, 0),
             (SYNC_COMPARE, self.sync_compare),
