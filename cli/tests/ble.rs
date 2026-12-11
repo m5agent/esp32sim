@@ -54,8 +54,8 @@ fn c6_ble_without_elf_names_the_missing_symbol() {
 #[test]
 fn full_ble_mode_restricts_chips_and_excludes_hci() {
     let cases: &[(&[&str], &str)] = &[
-        (&["--chip", "s3", "--ble", "full"], "requires C3, C6 or a P4 with a C6 co-processor"),
-        (&["--chip", "p4", "--ble", "full"], "requires C3, C6 or a P4 with a C6 co-processor"),
+        (&["--chip", "esp32", "--ble", "full"], "requires C3, S3, C6 or a P4 with a C6 co-processor"),
+        (&["--chip", "p4", "--ble", "full"], "requires C3, S3, C6 or a P4 with a C6 co-processor"),
         (&["--chip", "c3", "--ble", "--ble", "full"], "mutually exclusive"),
         (&["--chip", "c6", "--ble", "full", "--ble"], "mutually exclusive"),
     ];
@@ -72,6 +72,16 @@ fn full_ble_accepts_c6_active_scan_and_observer() {
     let rom = esp_soc::rom::require("esp32c6_rev0_rom.elf");
     let result = Command::new(env!("CARGO_BIN_EXE_esp32sim"))
         .args(["--chip", "esp32c6", "--boot", "rom", "--rom"]).arg(rom)
+        .args(["--ble", "full", "--ble-observe", "--ble-scan", "--max-insns", "1", "--no-dump"])
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn full_ble_accepts_s3_without_an_application_elf() {
+    let rom = esp_soc::rom::require("esp32s3_rev0_rom.elf");
+    let result = Command::new(env!("CARGO_BIN_EXE_esp32sim"))
+        .args(["--chip", "esp32s3", "--boot", "rom", "--rom"]).arg(rom)
         .args(["--ble", "full", "--ble-observe", "--ble-scan", "--max-insns", "1", "--no-dump"])
         .output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));

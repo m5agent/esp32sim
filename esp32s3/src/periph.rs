@@ -58,6 +58,7 @@ pub const SRC_SDIO_HOST: usize = 30;
 pub const SRC_USB_OTG: usize = 38;
 pub const NUM_SOURCES: usize = 99;
 
+pub(crate) const BLE_LC_BLOCK: u32 = 0x31;
 pub const CPU_HZ: u64 = 240_000_000;
 const APB_DIVIDER: u64 = CPU_HZ / APB_HZ;
 const RTC_DIVIDER: u64 = CPU_HZ / RTC_SLOW_HZ;
@@ -367,6 +368,7 @@ pub struct Peripherals {
     pub sd_cycle_base: u64,
     rwip_time: u64,
     bt_power: u32,
+    pub ble_lc: esp_soc::ble::rwble::BleLc,
     bt_sleep_start: u64,
     rwip_irq_mask: u32,
     rwip_irq_raw: u32,
@@ -422,6 +424,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x24 "SPI2" (spi2) => [SRC_SPI2];
     0x25 "SPI3" (spi3) => [SRC_SPI3];
     0x17 "PCNT" (pcnt) => [SRC_PCNT];
+    0x31 "BLE_LC" optional (ble_lc) => [SRC_RWBLE];
     0x33 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x34 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
     // block 0x35 is the MAC's third block for a few registers (TSF, interrupts) and WDEV otherwise
@@ -549,8 +552,7 @@ impl Peripherals {
             self.rwip_correct_at = u64::MAX;
             self.event_due = self.watchdog_due;
             self.bt_power &= !BT_POWER_CORRECT_CLOCK;
-            self.rwip_irq_raw |= RWIP_IRQ_CLOCK_CORRECTED;
-            irq_changed |= self.rwip_irq_mask & RWIP_IRQ_CLOCK_CORRECTED != 0;
+            irq_changed |= self.raise_rwip_irq(RWIP_IRQ_CLOCK_CORRECTED);
         }
         irq_changed
     }
@@ -576,6 +578,8 @@ impl Peripherals {
             usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
             rwip_time: 0,
             bt_power: 0,
+            ble_lc: esp_soc::ble::rwble::BleLc::new(
+                esp_soc::ble::rwble::Layout::S3, CPU_HZ, crate::bus::DRAM_LOW, crate::bus::DRAM_IN_SRAM),
             bt_sleep_start: 0,
             rwip_irq_mask: 0,
             rwip_irq_raw: 0,
@@ -685,6 +689,9 @@ impl Peripherals {
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
+        if addr >> 12 == 0x60031 && self.ble_lc.enabled() {
+            return mmio::read32(self, addr);
+        }
         let mut v = match self.usb_fifo_offset(addr) {
             Some(off) => self.usb_otg.read(off),
             None => match addr {
@@ -725,6 +732,10 @@ impl Peripherals {
     }
 
     pub fn write32(&mut self, addr: u32, v: u32) {
+        if addr >> 12 == 0x60031 && self.ble_lc.enabled() {
+            mmio::write32(self, addr, v);
+            return;
+        }
         if matches!(
             addr,
             0x6000_8098..=0x6000_80b0 | 0x6001_f048..=0x6001_f064 | 0x6002_0048..=0x6002_0064
@@ -765,7 +776,7 @@ impl Peripherals {
                 self.bt_sleep_start = self.clock.cycles();
             }
             if rising & BT_POWER_SW_WAKE != 0 && self.bt_power & BT_POWER_READY != 0 {
-                self.rwip_irq_raw |= RWIP_IRQ_WAKE;
+                self.raise_rwip_irq(RWIP_IRQ_WAKE);
             }
             if rising & BT_POWER_CORRECT_CLOCK != 0 && v & BT_POWER_REQUEST == 0 {
                 // r_rwip_wakeup requests correction before clearing old
@@ -896,6 +907,18 @@ impl Peripherals {
             irq_changed |= before != self.pcnt.irq();
         }
         irq_changed
+    }
+
+    fn raise_rwip_irq(&mut self, cause: u32) -> bool {
+        if self.ble_lc.enabled() {
+            let before = Device::irq_sources(&self.ble_lc);
+            self.ble_lc.raise_irq(cause);
+            Dispatch::refresh_optional(self, BLE_LC_BLOCK);
+            before != Device::irq_sources(&self.ble_lc)
+        } else {
+            self.rwip_irq_raw |= cause;
+            self.rwip_irq_mask & cause != 0
+        }
     }
 
     /// Raw per-source interrupt status (4 × 32 bits).
@@ -1038,6 +1061,23 @@ mod tests {
             periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_CLOCK_CORRECTED);
             assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
         }
+    }
+
+    #[test]
+    fn full_ble_clock_correction_reports_irq_transition_to_cpu() {
+        let mut periph = Peripherals::new([0; 6]);
+        periph.ble_lc.enable();
+        periph.refresh_optional(BLE_LC_BLOCK);
+        periph.intmatrix.map[0][SRC_RWBLE] = 23;
+        periph.write32(RWIP_IRQ_ENABLE, RWIP_IRQ_CLOCK_CORRECTED);
+        periph.write32(BT_POWER, BT_POWER_CORRECT_CLOCK);
+        assert!(!periph.tick(RWIP_HALF_SLOT_CYCLES - 1));
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
+        assert!(periph.tick(1));
+        assert_eq!(periph.read32(RWIP_IRQ_STATUS), RWIP_IRQ_CLOCK_CORRECTED);
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 1 << 23);
+        periph.write32(RWIP_IRQ_ACK, RWIP_IRQ_CLOCK_CORRECTED);
+        assert_eq!(periph.cpu_lines(0) & (1 << 23), 0);
     }
 
     #[test]

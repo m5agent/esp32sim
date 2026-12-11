@@ -143,6 +143,7 @@ pub enum Command {
     Read(u16),
     Write(u16, Vec<u8>),
     ReadUuid([u8; 16], [u8; 16]),
+    SubscribeHid,
 }
 impl std::str::FromStr for Command {
     type Err = String;
@@ -164,10 +165,11 @@ impl std::str::FromStr for Command {
                 return Ok(Self::EncryptLtk(key));
             }
             ["disconnect"] => return Ok(Self::Disconnect),
+            ["subscribe-hid"] => return Ok(Self::SubscribeHid),
             ["discover"] => return Ok(Self::Discover),
             ["read-uuid", service, characteristic] => return Ok(Self::ReadUuid(parse_uuid(service)?, parse_uuid(characteristic)?)),
             ["read" | "subscribe", _] | ["write", _, _] => {}
-            _ => return Err("expected connect, central-stop, disconnect, discover, read HANDLE, read-uuid SERVICE CHARACTERISTIC, write HANDLE HEX, subscribe CCC_HANDLE".into()),
+            _ => return Err("expected connect, central-stop, disconnect, discover, read HANDLE, read-uuid SERVICE CHARACTERISTIC, write HANDLE HEX, subscribe CCC_HANDLE, subscribe-hid".into()),
         }
         let handle =
             if let Some(h) = parts[1].strip_prefix("0x") { u16::from_str_radix(h, 16) } else { parts[1].parse() }
@@ -193,7 +195,7 @@ fn parse_uuid(text: &str) -> Result<[u8; 16], String> {
     bytes.reverse();
     Ok(bytes)
 }
-fn read_by_type(start: u16, end: u16) -> Vec<u8> {
+pub(super) fn read_by_type(start: u16, end: u16) -> Vec<u8> {
     vec![8, start as u8, (start >> 8) as u8, end as u8, (end >> 8) as u8, 3, 0x28]
 }
 
@@ -306,7 +308,7 @@ impl Peer {
     }
     pub fn command(&mut self, command: &str) -> Result<(), String> {
         let command = command.parse()?;
-        if matches!(command, Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..)) { return Err("command requires full BLE".into()) }
+        if matches!(command, Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..) | Command::SubscribeHid) { return Err("command requires full BLE".into()) }
         self.commands.push_back(command);
         self.run_commands();
         Ok(())
@@ -324,7 +326,7 @@ impl Peer {
             }
             if !self.connected || self.guest_central { break; }
             match self.commands.pop_front().unwrap() {
-                Command::Connect | Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..) => unreachable!(),
+                Command::Connect | Command::CentralStop | Command::Disconnect | Command::ReadUuid(..) | Command::EncryptLtk(..) | Command::SubscribeHid => unreachable!(),
                 Command::Discover => self.discover(Request::Services, 1),
                 Command::Read(handle) => {
                     self.pending = Some(Request::Read(handle));

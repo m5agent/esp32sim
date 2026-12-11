@@ -2,6 +2,7 @@
 //! memories, external flash + PSRAM through the 512-entry cache MMU, peripherals.
 use crate::periph::{CPU_HZ, Peripherals, PERIPH_BASE, PERIPH_END};
 use crate::board::Board;
+use esp_periph::Device;
 mod dma;
 pub use dma::{DmaDescriptorFault, DmaDescriptorWord};
 use dma::Spi2DmaCompletion;
@@ -12,6 +13,7 @@ use xtensa_lx7::bus::{Bus, Fault};
 pub const SRAM_SIZE: usize = 512 * 1024;
 pub const IRAM_LOW: u32 = 0x4037_0000;
 pub const IRAM_HIGH: u32 = 0x403E_0000;
+pub(crate) const DRAM_IN_SRAM: usize = 0x8000;
 pub const DRAM_LOW: u32 = 0x3FC8_8000;
 pub const DRAM_HIGH: u32 = 0x3FD0_0000;
 pub const IROM_MASK_LOW: u32 = 0x4000_0000;
@@ -646,6 +648,9 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
+        if a >> 12 == 0x60031 && self.periph.ble_lc.enabled() {
+            self.service_ble();
+        }
         if a == DCACHE_OCCUPY_CTRL && v & 1 != 0 && !self.cache_heap_mapped {
             self.map_cache_heap();
         }
@@ -1126,6 +1131,7 @@ impl SocBus {
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
         self.irq_dirty |= self.periph.tick(cycles as u64);
+        if self.periph.ble_lc.enabled() { self.service_ble(); }
         if self.board_ledc {
             let p = &self.periph;
             self.board.ledc_output_at(self.cycles, &|pin| p.ledc.output(&p.gpio, pin));
@@ -1183,6 +1189,16 @@ impl SocBus {
         if !self.periph.rmt.done.is_empty() { self.deliver_rmt_frames(); }
         if self.usb_host && self.periph.usb_otg.pending() { self.run_dma_hosts(); }
         0
+    }
+
+    fn service_ble(&mut self) {
+        let old_irq = self.periph.ble_lc.irq_sources();
+        self.periph.ble_lc.service(&mut self.sram);
+        if let Some((lo, hi)) = self.periph.ble_lc.take_written() {
+            self.note_written(SRC_SRAM, lo, hi + 1 - lo);
+        }
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::BLE_LC_BLOCK);
+        self.irq_dirty |= old_irq != self.periph.ble_lc.irq_sources();
     }
 
     /// A STATUS read can raise the SDMMC host's busy-clear interrupt (`Sdmmc::take_read_irq`).
