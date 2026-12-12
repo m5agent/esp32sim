@@ -165,6 +165,9 @@ pub trait SocBus: Bus {
     fn receive_ethernet_frame(&mut self, _frame: &[u8]) -> Result<(), String> { Err("this chip has no Ethernet transport".into()) }
     fn wifi_link(&self) -> Option<&crate::wifi::StationLink> { None }
     fn wifi_link_mut(&mut self) -> Option<&mut crate::wifi::StationLink> { None }
+    fn send_egress_audit(&mut self, service: &crate::web::WebServer, flush: bool) {
+        if let Some(link) = self.wifi_link_mut() { link.send_egress_audit(service, flush); }
+    }
     fn cloud_egress(&self) -> Option<bool> { self.wifi_link().and_then(|link| link.cloud_egress()) }
     fn revalidate_flash_egress(&mut self) {}
     fn cycles(&self) -> u64;

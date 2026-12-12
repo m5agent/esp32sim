@@ -845,8 +845,8 @@ impl StationLink {
         if let Some(net) = &mut self.net { net.enable_egress_audit(); }
     }
 
-    pub fn send_egress_audit(&mut self, service: &crate::web::WebServer) {
-        if let Some(report) = self.net.as_mut().and_then(|net| net.take_egress_audit()) {
+    pub fn send_egress_audit(&mut self, service: &crate::web::WebServer, flush: bool) {
+        if let Some(report) = self.net.as_mut().and_then(|net| net.take_egress_audit(flush)) {
             service.send_text(&report.encode());
         }
     }

@@ -64,8 +64,8 @@ impl VirtualNet {
 
     pub(crate) fn enable_egress_audit(&mut self) { self.egress_audit.get_or_insert_with(Box::default); }
 
-    pub(crate) fn take_egress_audit(&mut self) -> Option<crate::json::Json> {
-        self.egress_audit.as_mut()?.take_report()
+    pub(crate) fn take_egress_audit(&mut self, flush: bool) -> Option<crate::json::Json> {
+        self.egress_audit.as_mut()?.take_report(flush)
     }
 
     pub(crate) fn revoke_egress_audit(&mut self) {
@@ -342,13 +342,13 @@ mod tests {
             let rst = net.ipv4(&ip_packet(6, &client, &ip, &syn), &[2; 6]).remove(0);
             assert_eq!(rst[14 + 20 + 13], 0x14);
         }
-        let report = net.take_egress_audit().unwrap();
+        let report = net.take_egress_audit(false).unwrap();
         let attempts = report.get("attempts").unwrap().as_arr().unwrap();
         assert_eq!(report.i64_or("denied", 0), 2);
         assert_eq!(attempts[0].get("dns_names").unwrap().as_arr().unwrap(), &[Json::Str("download.example".into())]);
         assert!(attempts[1].get("dns_names").unwrap().as_arr().unwrap().is_empty());
         assert_eq!(attempts[1].str_or("reason", ""), "tuple_not_allowlisted");
-        assert!(net.take_egress_audit().is_none());
+        assert!(net.take_egress_audit(false).is_none());
     }
 
     /// SNTP hands out the network's clock plus emulated time: with a fixed epoch the answer is the

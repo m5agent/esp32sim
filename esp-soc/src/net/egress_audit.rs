@@ -69,11 +69,11 @@ impl EgressAudit {
         ]));
     }
 
-    pub(super) fn take_report(&mut self) -> Option<Json> {
+    pub(super) fn take_report(&mut self, flush: bool) -> Option<Json> {
         if self.counts == self.reported { return None; }
         let now = Instant::now();
         // The detail budget is finite. Once exhausted, coalesce count-only updates.
-        if self.pending.is_empty() && self.last_report.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+        if !flush && self.pending.is_empty() && self.last_report.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
             return None;
         }
         self.reported = self.counts;
@@ -101,7 +101,7 @@ mod tests {
             audit.record(60_000_002, address, 443, Decision::Restricted);
         }
         audit.record(60_000_003, [93, 184, 216, 34], 1883, Decision::Allowed);
-        let report = audit.take_report().unwrap();
+        let report = audit.take_report(false).unwrap();
         let samples = report.get("attempts").unwrap().as_arr().unwrap();
         assert_eq!(report.i64_or("denied", 0), 100);
         assert_eq!(report.i64_or("allowed", 0), 1);
@@ -109,10 +109,28 @@ mod tests {
         assert_eq!(samples[0].get("dns_names").unwrap().as_arr().unwrap(), &[Json::Str("recent.example".into())]);
         assert_eq!(samples[32].str_or("reason", ""), "allowlisted_tuple");
         audit.record(60_000_004, address, 443, Decision::FlashRevoked);
-        assert!(audit.take_report().is_none());
+        assert!(audit.take_report(false).is_none());
         audit.last_report = Some(Instant::now() - Duration::from_secs(2));
-        let report = audit.take_report().unwrap();
+        let report = audit.take_report(false).unwrap();
         assert_eq!(report.i64_or("denied", 0), 101);
         assert!(report.get("attempts").unwrap().as_arr().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ordered_flush_drains_coalesced_denials_before_the_window_expires() {
+        let mut audit = EgressAudit::default();
+        let address = [192, 0, 2, 3];
+        for _ in 0..32 {
+            audit.record(10, address, 443, Decision::Restricted);
+        }
+        assert_eq!(audit.take_report(false).unwrap().i64_or("denied", 0), 32);
+        for _ in 0..4 {
+            audit.record(20, address, 443, Decision::Restricted);
+        }
+        assert!(audit.take_report(false).is_none());
+        let report = audit.take_report(true).unwrap();
+        assert_eq!(report.i64_or("denied", 0), 36);
+        assert!(report.get("attempts").unwrap().as_arr().unwrap().is_empty());
+        assert!(audit.take_report(true).is_none());
     }
 }
