@@ -156,6 +156,11 @@ impl<R: Revision> Soc for Esp32p4<R> {
 }
 
 impl esp_soc::SocBus for SocBus {
+    fn send_egress_audit(&mut self, service: &esp_soc::web::WebServer, flush: bool) {
+        if let Some(radio) = self.hosted_radio.as_ref().and_then(std::rc::Weak::upgrade) {
+            radio.borrow_mut().m.bus.send_egress_audit(service, flush);
+        }
+    }
     fn ble_enabled(&self) -> bool { self.hosted_ble.is_some() }
     fn ble_pending_commands(&self) -> usize {
         self.hosted_ble.as_ref().map_or(0, |c6| c6.borrow().m.bus.ble_pending_commands())

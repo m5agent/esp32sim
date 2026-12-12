@@ -389,6 +389,7 @@ impl<S: Soc> Machine<S> {
                 self.host.cloud_egress_sent = cloud_egress;
                 w.send_text(&format!(r#"{{"t":"cloud-egress","active":{active}}}"#));
             }
+            self.bus.send_egress_audit(w, false);
         }
         let streams = self.bus.console_take();
         let mut o = std::io::stdout();

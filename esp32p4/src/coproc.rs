@@ -552,6 +552,9 @@ impl<R: crate::Revision> CoSim<R> {
         coproc.hci = hosted_ble.then(HostedHci::default);
         let c6 = Rc::new(RefCell::new(coproc));
         if hosted_ble { p4.bus.hosted_ble = Some(c6.clone()); }
+        if p4.web.as_ref().is_some_and(|web| web.is_service()) {
+            p4.bus.hosted_radio = Some(Rc::downgrade(&c6));
+        }
         let (pins, _) = crate::board::hosted_wiring(p4.bus.board.name());
         p4.bus.attach_sdio(pins, Box::new(SdioLink(c6.clone())));
         let mut s = CoSim { p4, c6, cfg, now_ns: 0, en: true, p4_console: Vec::new(), lines: Vec::new(), summary: Summary::default() };
@@ -630,7 +633,7 @@ impl<R: crate::Revision> CoSim<R> {
     fn collect_p4_console(&mut self) {
         // Forward each physical console through the service before draining
         // its buffers for the CLI's combined output.
-        if self.p4.web.as_ref().is_some_and(esp_soc::web::WebServer::is_service) {
+        if self.p4.web.as_ref().is_some_and(|web| web.is_service()) {
             self.p4.drain_console();
         }
         for (bit, backlog) in [(1, std::mem::take(&mut self.p4.console.usb)), (2, std::mem::take(&mut self.p4.console.uart0))] {

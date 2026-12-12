@@ -655,6 +655,7 @@ fn setup_coproc(o: &Opts, spec: &cosim::CoprocSpec) -> esp32c6::Machine {
         attach_wifi(&mut m.bus, o, net_log);
     }
     attach_wifi_station(&mut m.bus, o);
+    attach_egress_audit(&mut m.bus, o);
     attach_net_tap(&mut m, o);
     let rom = spec.rom.as_ref().map(PathBuf::from).or_else(|| find_rom(<esp32c6::C6 as Soc>::ROM_ELF))
         .unwrap_or_else(|| usage_error("--coproc: no esp32c6_rev0_rom.elf found (rom=FILE)"));
@@ -1325,6 +1326,11 @@ fn attach_net_tap<S: Soc>(m: &mut Machine<S>, o: &Opts) {
     m.net_tap = Some(tap);
 }
 
+fn attach_egress_audit(bus: &mut impl SocBus, o: &Opts) {
+    if o.service_fd.is_none() || !matches!(o.net.split(',').next(), Some("allowlist" | "restricted")) { return; }
+    if let Some(link) = bus.wifi_link_mut() { link.enable_egress_audit(); }
+}
+
 fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let rom_boot = S::ROM_BOOT_DEFAULT;
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
@@ -1458,7 +1464,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         eprintln!("[emu] board UI: http://127.0.0.1:{}/  (serving {})", port, dir);
         m.web = Some(w); m.rt.enabled = true;
     }
-    if o.coproc.is_none() { attach_net_tap(m, o); attach_fixture_link(m, o); }
+    if o.coproc.is_none() { attach_net_tap(m, o); attach_fixture_link(m, o); attach_egress_audit(&mut m.bus, o); }
     if let Some(path) = &o.cam_stream {
         let (width, height) = camera::size(o.cam_size.as_deref().unwrap()).unwrap();
         let input = std::sync::Arc::new(std::sync::Mutex::new(None));

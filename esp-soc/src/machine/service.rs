@@ -28,7 +28,7 @@ impl<S: Soc> Machine<S> {
 
     pub(super) fn service_state_command(&mut self, w: &WebServer, field: &impl Fn(&str) -> Option<String>) -> bool {
         let Some(op) = field("op") else { return false };
-        if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "state-snapshot" |
+        if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "tcp-egress-flush" | "state-snapshot" |
                      "state-get" | "state-set" | "checkpoint" | "guest-progress" | "controller-report" | "sd-media" | "network-fault" | "ble-command") { return false; }
         let Some(id) = field("id").and_then(|value| value.parse::<u32>().ok()) else { return true };
         let args = field("args").unwrap_or_default();
@@ -40,6 +40,11 @@ impl<S: Soc> Machine<S> {
         // it must not materialize deferred peripheral ticks or change an interrupt boundary.
         if op != "guest-progress" { self.bus.flush_ticks(); }
         let value = match (op.as_str(), args.as_slice()) {
+            ("tcp-egress-flush", []) => {
+                // Publish any aggregate on this ordered socket before sending the reply.
+                self.bus.send_egress_audit(w, true);
+                Some(Json::Null)
+            }
             ("flash-snapshot" | "flash-stop", []) => self.service_flash_snapshot().ok().map(|bytes| {
                 Json::object([("bytes", Json::counter(bytes as u64)), ("cycle", Json::counter(self.bus.cycles()))])
             }),

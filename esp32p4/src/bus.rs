@@ -233,6 +233,7 @@ pub struct SocBus {
     pub flash_egress: Option<esp_soc::net::flash_watch::FlashWatch>,
     /// Route host-side BLE commands to the C6 radio over the existing co-simulation.
     pub(crate) hosted_ble: Option<std::rc::Rc<std::cell::RefCell<crate::coproc::Coproc>>>,
+    pub(crate) hosted_radio: Option<std::rc::Weak<std::cell::RefCell<crate::coproc::Coproc>>>,
 }
 
 impl SocBus {
@@ -246,6 +247,7 @@ impl SocBus {
             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard), board_deadlines: false, board_power: None, cold_reboot: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], flash_egress: None,
             hosted_ble: None,
+            hosted_radio: None,
         }
     }
 

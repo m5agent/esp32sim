@@ -674,6 +674,7 @@ impl StationLink {
         if let Some(mut nat) = net.nat.take() {
             let active = nat.tcp_flow_counts().active;
             self.eth_rx = nat.revoke();
+            net.revoke_egress_audit();
             eprintln!("[emu] cloud egress revoked: executable_flash_modified (active TCP flows reset: {active})");
         }
     }
@@ -683,7 +684,10 @@ impl StationLink {
     /// guest's sockets, so they are aborted.
     pub fn surviving_reboot(self) -> Self {
         let mut net = self.net;
-        if let Some(nat) = net.as_mut().and_then(|net| net.nat.as_mut()) { nat.abort_all(); }
+        if let Some(net) = &mut net {
+            if let Some(nat) = &mut net.nat { nat.abort_all(); }
+            net.reset_egress_dns();
+        }
         let sta = self.sta.map(|mut s| { s.restart(); s });
         StationLink { flash_watch: self.flash_watch, espnow: self.espnow.map(|_| Box::default()), aps: self.aps.into_iter().map(VirtualAp::surviving_reboot).collect(), net, relay: self.relay, tap: self.tap, sta, air: self.air, diagnostic: self.diagnostic, radio_disabled: self.radio_disabled, link_disabled: self.link_disabled, ..Default::default() }
     }
@@ -836,6 +840,16 @@ impl StationLink {
         self.aps.first().map_or((0, -40), |a| a.rx_meta(frame))
     }
     pub fn net(&self) -> Option<&crate::net::VirtualNet> { self.net.as_ref() }
+
+    pub fn enable_egress_audit(&mut self) {
+        if let Some(net) = &mut self.net { net.enable_egress_audit(); }
+    }
+
+    pub fn send_egress_audit(&mut self, service: &crate::web::WebServer, flush: bool) {
+        if let Some(report) = self.net.as_mut().and_then(|net| net.take_egress_audit(flush)) {
+            service.send_text(&report.encode());
+        }
+    }
     pub fn net_mut(&mut self) -> Option<&mut crate::net::VirtualNet> { self.net.as_mut() }
     pub fn relay(&self) -> bool { self.relay }
     /// The descriptor the last received frame went into, 0 before the first one.
