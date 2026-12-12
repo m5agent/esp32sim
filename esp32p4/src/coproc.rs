@@ -630,7 +630,8 @@ impl<R: crate::Revision> CoSim<R> {
     fn collect_p4_console(&mut self) {
         // Forward each physical console through the service before draining
         // its buffers for the CLI's combined output.
-        if self.p4.web.as_ref().is_some_and(esp_soc::web::WebServer::is_service) {
+        if let Some(service) = self.p4.web.as_ref().filter(|web| web.is_service()) {
+            self.c6.borrow_mut().m.bus.periph.wifi_mac.link.send_egress_audit(service);
             self.p4.drain_console();
         }
         for (bit, backlog) in [(1, std::mem::take(&mut self.p4.console.usb)), (2, std::mem::take(&mut self.p4.console.uart0))] {

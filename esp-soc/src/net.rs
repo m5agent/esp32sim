@@ -10,7 +10,9 @@
 
 pub(crate) mod packet;
 pub mod allowlist;
+mod egress_audit;
 pub mod flash_watch;
+use egress_audit::{Decision, EgressAudit, DNS_TTL_SECONDS};
 use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
 
 /// `epoch=S` as `--wifi` and `--net` take it: seconds since 1970, at most 32 bits of them
@@ -45,6 +47,7 @@ pub struct VirtualNet {
     /// clock at the first answer fixes it (read then, not at attach: the browser build gets the
     /// host's time from its page only once a run is going).
     pub epoch_us: Option<u64>,
+    egress_audit: Option<Box<EgressAudit>>,
 }
 
 fn be16(b: &[u8]) -> u16 { u16::from_be_bytes([b[0], b[1]]) }
@@ -56,7 +59,21 @@ impl VirtualNet {
     pub fn new(log: bool) -> Self {
         VirtualNet { gw_mac: GATEWAY_MAC, gw_ip: [10, 0, 2, 2], dns_ip: [10, 0, 2, 3],
                      sta_ip: [10, 0, 2, 15], mask: [255, 255, 255, 0],
-                     log, nat: None, local_ntp: false, dhcp_acks: 0, dns_answers: 0, ntp_answers: 0, tcp_rejects: 0, arp_replies: 0, pings: 0, unhandled: 0, sta_mac: [0; 6], now_us: 0, epoch_us: None }
+                     log, nat: None, local_ntp: false, dhcp_acks: 0, dns_answers: 0, ntp_answers: 0, tcp_rejects: 0, arp_replies: 0, pings: 0, unhandled: 0, sta_mac: [0; 6], now_us: 0, epoch_us: None, egress_audit: None }
+    }
+
+    pub(crate) fn enable_egress_audit(&mut self) { self.egress_audit.get_or_insert_with(Box::default); }
+
+    pub(crate) fn take_egress_audit(&mut self) -> Option<crate::json::Json> {
+        self.egress_audit.as_mut()?.take_report()
+    }
+
+    pub(crate) fn revoke_egress_audit(&mut self) {
+        if let Some(audit) = &mut self.egress_audit { audit.revoked = true; }
+    }
+
+    pub(crate) fn reset_egress_dns(&mut self) {
+        if let Some(audit) = &mut self.egress_audit { audit.reset_dns(); }
     }
 
     /// Handle one Ethernet frame from the station; returns frames to send back to it.
@@ -111,14 +128,22 @@ impl VirtualNet {
         }
         let mut sip = [0u8; 4]; sip.copy_from_slice(&p[12..16]);
         let mut dip = [0u8; 4]; dip.copy_from_slice(&p[16..20]);
+        let tcp_syn = proto == 6 && body.len() >= 20 && body[13] & 0x12 == 0x02;
         // Scoped guest DNS and SNTP never enter the host transport.
         if let Some(policy) = self.nat.as_ref().and_then(|nat| nat.allowlist.as_ref()) {
             match proto {
                 17 if be16(&body[2..4]) == 53 => return self.dns(&body[8..], src, &sip, &dip, be16(&body[0..2])),
                 17 if be16(&body[2..4]) == 123 && dip == self.dns_ip =>
                     return self.ntp(&body[8..], src, &sip, &dip, be16(&body[0..2])),
-                6 if body.len() >= 20 && body[13] & 0x12 == 0x02
-                    && !policy.allows(6, dip, be16(&body[2..4])) => return self.tcp_reject(body, src, &sip, &dip),
+                6 if tcp_syn => {
+                    let port = be16(&body[2..4]);
+                    let allowed = policy.allows(6, dip, port);
+                    if let Some(audit) = &mut self.egress_audit {
+                        let decision = if allowed { Decision::Allowed } else { Decision::TupleNotAllowlisted };
+                        audit.record(self.now_us, dip, port, decision);
+                    }
+                    if !allowed { return self.tcp_reject(body, src, &sip, &dip); }
+                }
                 _ => {}
             }
         }
@@ -142,7 +167,13 @@ impl VirtualNet {
             }
             17 if body.len() >= 8 && be16(&body[2..4]) == 53 => self.dns(&body[8..], src, &sip, &dip, be16(&body[0..2])),
             17 if body.len() >= 8 && be16(&body[2..4]) == 123 => self.ntp(&body[8..], src, &sip, &dip, be16(&body[0..2])),
-            6 if body.len() >= 20 && body[13] & 0x02 != 0 && body[13] & 0x10 == 0 => self.tcp_reject(body, src, &sip, &dip),
+            6 if tcp_syn => {
+                if let Some(audit) = &mut self.egress_audit {
+                    let decision = if audit.revoked { Decision::FlashRevoked } else { Decision::Restricted };
+                    audit.record(self.now_us, dip, be16(&body[2..4]), decision);
+                }
+                self.tcp_reject(body, src, &sip, &dip)
+            }
             1 if body.len() >= 8 && body[0] == 8 => {                              // ICMP echo request
                 let mut icmp = body.to_vec(); icmp[0] = 0; icmp[2] = 0; icmp[3] = 0;
                 let c = checksum(&icmp, 0).to_be_bytes(); icmp[2] = c[0]; icmp[3] = c[1];
@@ -225,7 +256,12 @@ impl VirtualNet {
         let pinned = self.nat.as_ref().and_then(|nat| nat.allowlist.as_ref())
             .filter(|_| question.internet_hostname).and_then(|policy| policy.answers(&question.name));
         let answers = pinned.as_deref().unwrap_or(&static_answer);
-        let r = dns_reply(&q[..question.end], qtype, answers, 60, if answers.is_empty() { 3 } else { 0 });
+        let r = dns_reply(&q[..question.end], qtype, answers, DNS_TTL_SECONDS, if answers.is_empty() { 3 } else { 0 });
+        if qtype == 1 && question.internet_hostname {
+            if let Some(audit) = &mut self.egress_audit {
+                audit.remember_dns(&question.name, answers, self.now_us);
+            }
+        }
         self.dns_answers += 1;
         if self.log { eprintln!("[net] DNS {} {} -> {}", question.name, if qtype == 1 { "A" } else { "AAAA" },
                                 answers.first().filter(|_| qtype == 1).map_or_else(|| "(none)".into(), |address| std::net::Ipv4Addr::from(*address).to_string())); }
@@ -278,6 +314,42 @@ impl VirtualNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_audit_tracks_fallback_dns_and_denies_unlisted_ipv4_tuples() {
+        use crate::json::Json;
+        let public = [93, 184, 216, 34];
+        let client = [10, 0, 2, 15];
+        let mut net = VirtualNet::new(false);
+        net.nat = Some(crate::nat::Nat::new_allowlisted(false, allowlist::Allowlist::parse(&[
+            "broker.example,93.184.216.34,tcp,1883".into(), "unresolved.example".into(),
+        ]).unwrap()));
+        net.enable_egress_audit();
+        let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["download", "example"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let dns = net.dns_ip;
+        let response = net.dns(&query, &[2; 6], &client, &dns, 5353).remove(0);
+        assert_eq!(&response[response.len() - 4..], &dns);
+
+        let mut syn = [0u8; 20];
+        syn[2..4].copy_from_slice(&443u16.to_be_bytes());
+        syn[12..14].copy_from_slice(&[0x50, 0x02]);
+        for ip in [dns, public] {
+            let rst = net.ipv4(&ip_packet(6, &client, &ip, &syn), &[2; 6]).remove(0);
+            assert_eq!(rst[14 + 20 + 13], 0x14);
+        }
+        let report = net.take_egress_audit().unwrap();
+        let attempts = report.get("attempts").unwrap().as_arr().unwrap();
+        assert_eq!(report.i64_or("denied", 0), 2);
+        assert_eq!(attempts[0].get("dns_names").unwrap().as_arr().unwrap(), &[Json::Str("download.example".into())]);
+        assert!(attempts[1].get("dns_names").unwrap().as_arr().unwrap().is_empty());
+        assert_eq!(attempts[1].str_or("reason", ""), "tuple_not_allowlisted");
+        assert!(net.take_egress_audit().is_none());
+    }
 
     /// SNTP hands out the network's clock plus emulated time: with a fixed epoch the answer is the
     /// same every run; without one the host's clock is read once, at the first answer.
