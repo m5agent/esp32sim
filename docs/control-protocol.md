@@ -103,6 +103,13 @@ output whenever the Flash grant changes, so the owner demultiplexes it beside
 serial, display, audio and stats messages. `false` is final for the lease and
 the runtime has already reset the admitted TCP flows; `true` means every
 measured region still matches.
+For a `NAME,IP,tcp,PORT,tls-sni` grant, the guest must first receive the
+pinned A answer for NAME. The runtime inspects the first TLS ClientHello
+within five seconds and one TCP receive window before opening the host
+socket. The sampled `tcp-egress` decision reports `allowlisted_sni` and
+`"sni":"matched"` on admission, or an `sni_*` denial reason. The runtime
+forwards the original stream after admission. It cannot inspect the
+encrypted HTTP authority or establish isolation between tenants of a server.
 Use `--wifi-sta SPEC` for the guest SoftAP and its virtual station. The
 control socket cannot change an isolated session into a NAT session.
 `/soc/wifi` reports the mode, fault state, frame counters and available
