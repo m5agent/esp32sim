@@ -702,6 +702,51 @@ fn sni_gate_waits_for_dns_and_client_hello_before_connecting() {
 }
 
 #[test]
+fn live_push_download_applies_to_dns_and_closes_only_its_own_flows() {
+    use crate::net::{allowlist::UIFLOW_PUSH_HOST, tls_sni::tests::{hello, record}};
+    let mock = Mock::default();
+    let mut net = mock_net(&mock);
+    net.nat.as_mut().unwrap().allowlist = Some(Allowlist::parse(&[
+        "broker.example,93.184.215.14,tcp,1883".into(),
+    ]).unwrap());
+    net.enable_egress_audit();
+    let dns_ip = net.dns_ip;
+    let dns = |net: &mut crate::net::VirtualNet, name, now| {
+        net.handle(&guest_udp(dns_ip, 53, &dns_query_msg(1, name, 1)), now).remove(0)
+    };
+    let tcp = |net: &mut crate::net::VirtualNet, dst, segment: Vec<u8>, now| {
+        net.handle(&ethernet(&GATEWAY_MAC, &[2; 6], 0x0800, &ip_packet(6, &GUEST, &dst, &segment)), now)
+    };
+    let syn = |sport, dport| segment_ports(sport, dport, 199, 0, SYN, &[]);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 1).ends_with(&dns_ip));
+    assert_eq!(flags(&tcp(&mut net, dns_ip, syn(1024, 443), 2)[0]), RST | ACK);
+    tcp(&mut net, REMOTE, syn(1025, 1883), 3);
+    assert!(net.nat.as_mut().unwrap().set_uiflow_push_download(true, &["93.184.215.14"]).is_some());
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1026, 443), 4)[0]), RST | ACK);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 5).ends_with(&REMOTE));
+    assert!(dns(&mut net, "sibling.oss-cn-shenzhen.aliyuncs.com", 6).ends_with(&dns_ip));
+    for (sport, sni) in [(1026, "sibling.oss-cn-shenzhen.aliyuncs.com"), (1027, UIFLOW_PUSH_HOST)] {
+        let frame = tcp(&mut net, REMOTE, syn(sport, 443), 7).remove(0);
+        let ack = seq_of(&frame).wrapping_add(1);
+        let tls = record(&hello(Some(sni)));
+        tcp(&mut net, REMOTE, segment_ports(sport, 443, 200, ack, ACK, &tls), 8);
+        net.poll(9);
+    }
+    assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 1883), SocketAddrV4::new(ip(&REMOTE), 443)]);
+    let closed = net.nat.as_mut().unwrap().set_uiflow_push_download(false, &[]).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(flags(&closed[0]), RST | ACK);
+    assert_eq!(mock.s().closes, [(2, true)]);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 10).ends_with(&dns_ip));
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1028, 443), 11)[0]), RST | ACK);
+    let report = net.take_egress_audit(false).unwrap();
+    let reasons = report.get("attempts").unwrap().as_arr().unwrap().iter()
+        .map(|row| row.str_or("reason", "")).collect::<Vec<_>>();
+    assert_eq!(reasons, ["tuple_not_allowlisted", "allowlisted_tuple", "tuple_not_allowlisted",
+        "sni_mismatch", "allowlisted_sni", "tuple_not_allowlisted"]);
+}
+
+#[test]
 fn sni_capacity_preserves_both_direct_grant_slots() {
     use crate::net::tls_sni::tests::{hello, record};
     let mock = Mock::default();

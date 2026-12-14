@@ -652,6 +652,14 @@ impl StationLink {
         self.flash_watch.as_ref().map(|watch| watch.active())
     }
 
+    pub fn set_uiflow_push_download(&mut self, enabled: bool, addresses: &[&str]) -> bool {
+        if self.cloud_egress() != Some(true) { return false; }
+        let Some(frames) = self.net.as_mut().and_then(|net| net.nat.as_mut())
+            .and_then(|nat| nat.set_uiflow_push_download(enabled, addresses)) else { return false };
+        self.eth_rx.extend(frames);
+        true
+    }
+
     pub fn flash_written(&mut self, offset: usize, size: usize) {
         if let Some(watch) = &self.flash_watch {
             watch.written(offset, size);

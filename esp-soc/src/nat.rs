@@ -343,6 +343,20 @@ impl Nat {
 
     pub fn is_allowlisted(&self) -> bool { self.allowlist.is_some() }
 
+    pub(crate) fn set_uiflow_push_download(&mut self, enabled: bool, addresses: &[&str]) -> Option<Vec<Vec<u8>>> {
+        let policy = self.allowlist.as_mut()?;
+        if enabled { return policy.enable_push_download(addresses).then(Vec::new); }
+        let removed = policy.disable_push_download();
+        let mut frames = Vec::new();
+        self.tcp.retain_mut(|flow| {
+            if !flow.sni_scoped || flow.dst_port != 443 || !removed.contains(&flow.dst_ip) { return true; }
+            if !flow.closed() { frames.push(flow.segment(RST | ACK, &[], flow.our_seq)); }
+            flow.release(&mut *self.transport, FlowState::Closed, true);
+            false
+        });
+        Some(frames)
+    }
+
     fn flow_limit(&self) -> usize {
         if self.is_allowlisted() { ALLOWLIST_FLOW_LIMIT } else { MAX_FLOWS }
     }

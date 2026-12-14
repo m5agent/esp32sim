@@ -3,6 +3,7 @@
 use std::net::Ipv4Addr;
 
 const MAX_GRANTS: usize = 32;
+pub(crate) const UIFLOW_PUSH_HOST: &str = "m5stack-cloud-project.oss-cn-shenzhen.aliyuncs.com";
 
 #[derive(Debug)]
 struct Grant {
@@ -20,6 +21,7 @@ pub(crate) enum TcpGrant { Direct, TlsSni }
 pub struct Allowlist {
     grants: Vec<Grant>,
     unresolved: Vec<String>,
+    push_download_start: Option<usize>,
 }
 
 impl Allowlist {
@@ -60,7 +62,26 @@ impl Allowlist {
             !other.require_tls_sni && other.protocol == 6 && other.address == sni.address && other.port == sni.port)) {
             return Err("direct and TLS SNI grants overlap on the same TCP tuple");
         }
-        Ok(Self { grants, unresolved })
+        Ok(Self { grants, unresolved, push_download_start: None })
+    }
+
+    pub(crate) fn enable_push_download(&mut self, addresses: &[&str]) -> bool {
+        if addresses.is_empty() || addresses.len() > MAX_GRANTS - self.grants.len() - self.unresolved.len()
+            || self.answers(UIFLOW_PUSH_HOST).is_some() { return false; }
+        // This control takes only IPv4 addresses. The DNS name, port and SNI
+        // requirement are fixed here, independently of the trusted launcher.
+        let specs = addresses.iter().map(|address| format!("{UIFLOW_PUSH_HOST},{address},tcp,443,tls-sni")).collect::<Vec<_>>();
+        let Ok(mut download) = Self::parse(&specs) else { return false };
+        if download.grants.len() != addresses.len() || download.grants.iter().any(|grant| self.grants.iter().any(|base|
+            base.protocol == 6 && base.address == grant.address && base.port == grant.port)) { return false; }
+        self.push_download_start = Some(self.grants.len());
+        self.grants.append(&mut download.grants);
+        true
+    }
+
+    pub(crate) fn disable_push_download(&mut self) -> Vec<[u8; 4]> {
+        let Some(start) = self.push_download_start.take() else { return Vec::new() };
+        self.grants.drain(start..).map(|grant| grant.address.octets()).collect()
     }
 
     pub(crate) fn answers(&self, name: &str) -> Option<Vec<[u8; 4]>> {
@@ -121,6 +142,27 @@ fn public_address(addr: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_download_never_displaces_existing_rules() {
+        let mut specs = vec!["broker.example,93.184.215.14,tcp,1883".into(); 30];
+        specs.push("unresolved.example".into());
+        let mut policy = Allowlist::parse(&specs).unwrap();
+        assert!(!policy.enable_push_download(&["93.184.215.14", "93.184.215.15"]));
+        assert!(!policy.enable_push_download(&["127.0.0.1"]));
+        assert!(!policy.enable_push_download(&["93.184.215.14,tcp,443,tls-sni"]));
+        assert!(policy.answers(UIFLOW_PUSH_HOST).is_none());
+        assert!(policy.enable_push_download(&["93.184.215.14"]));
+        assert!(!policy.enable_push_download(&["93.184.215.15"]));
+        assert_eq!(policy.disable_push_download(), [[93, 184, 215, 14]]);
+        assert!(policy.answers(UIFLOW_PUSH_HOST).is_none());
+        assert!(policy.allows(6, [93, 184, 215, 14], 1883));
+        assert_eq!(policy.answers("unresolved.example"), Some(vec![]));
+
+        let mut conflicting = Allowlist::parse(&["other.example,93.184.215.14,tcp,443".into()]).unwrap();
+        assert!(!conflicting.enable_push_download(&["93.184.215.14"]));
+        assert!(conflicting.allows(6, [93, 184, 215, 14], 443));
+    }
 
     #[test]
     fn matches_exact_names_and_protocol_address_port_tuples() {
