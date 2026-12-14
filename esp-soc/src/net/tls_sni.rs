@@ -92,8 +92,8 @@ fn server_name(mut hello: &[u8]) -> Result<&[u8], Denial> {
                 if hostname.is_empty() || !names.is_empty() { return Err(Denial::Malformed); }
                 name = Some(hostname);
             }
-            // An encrypted inner ClientHello can select a different name.
-            [0xfe, 0x0d] => return Err(Denial::Encrypted),
+            // ECH and legacy ESNI can conceal the name selected by the server.
+            [0xfe, 0x0d] | [0xff, 0xce] => return Err(Denial::Encrypted),
             _ => {}
         }
     }
@@ -178,10 +178,13 @@ pub(crate) mod tests {
         let mut invalid = hello(Some(NAME));
         invalid[55] += 1; // SNI hostname length does not fit.
         assert_eq!(check(&record(&invalid), 5840), Err(Denial::Malformed));
-        let mut encrypted = hello(Some(NAME));
-        encrypted[3] += 4;
-        encrypted[46] += 4;
-        encrypted.extend_from_slice(&[0xfe, 0x0d, 0, 0]);
-        assert_eq!(check(&record(&encrypted), 5840), Err(Denial::Encrypted));
+        for extension in [[0xfe, 0x0d], [0xff, 0xce]] {
+            let mut encrypted = hello(Some(NAME));
+            encrypted[3] += 4;
+            encrypted[46] += 4;
+            encrypted.extend_from_slice(&extension);
+            encrypted.extend_from_slice(&[0, 0]);
+            assert_eq!(check(&record(&encrypted), 5840), Err(Denial::Encrypted));
+        }
     }
 }

@@ -14,6 +14,7 @@ pub(super) const DNS_TTL_SECONDS: u32 = 60;
 pub(crate) enum Decision {
     Allowed,
     SniMatched,
+    SniCapacity,
     SniDenied(tls_sni::Denial),
     TupleNotAllowlisted,
     Restricted,
@@ -25,6 +26,7 @@ impl Decision {
         match self {
             Self::Allowed => "allowlisted_tuple",
             Self::SniMatched => "allowlisted_sni",
+            Self::SniCapacity => "sni_capacity",
             Self::SniDenied(reason) => reason.reason(),
             Self::TupleNotAllowlisted => "tuple_not_allowlisted",
             Self::Restricted => "restricted_network",

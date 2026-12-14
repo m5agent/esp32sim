@@ -15,7 +15,7 @@ pub mod flash_watch;
 pub(crate) mod tls_sni;
 use allowlist::TcpGrant;
 use egress_audit::{Decision, EgressAudit, DNS_TTL_SECONDS};
-use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
+use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, tcp_syn_reset, udp_packet, GATEWAY_MAC};
 
 /// `epoch=S` as `--wifi` and `--net` take it: seconds since 1970, at most 32 bits of them
 /// (2106-02-07), so the network's clock in microseconds never overflows.
@@ -302,20 +302,11 @@ impl VirtualNet {
         vec![self.frame(src, 0x0800, &ip_packet(17, dip, sip, &udp))]
     }
 
-    /// Nothing here speaks TCP yet, so refuse connections immediately instead of letting firmware
-    /// sit in a 30-second connect timeout. A NAT backend is what will make these work.
+    /// Refuse a SYN that has no permitted TCP route.
     fn tcp_reject(&mut self, t: &[u8], src: &[u8; 6], sip: &[u8; 4], dip: &[u8; 4]) -> Vec<Vec<u8>> {
-        let (sport, dport) = (be16(&t[0..2]), be16(&t[2..4]));
-        let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
-        let mut r = Vec::with_capacity(20);
-        r.extend_from_slice(&dport.to_be_bytes()); r.extend_from_slice(&sport.to_be_bytes());
-        r.extend_from_slice(&[0, 0, 0, 0]);                              // seq 0
-        r.extend_from_slice(&seq.wrapping_add(1).to_be_bytes());          // ack the SYN
-        r.extend_from_slice(&[0x50, 0x14, 0, 0, 0, 0, 0, 0]);            // RST|ACK
-        let c = transport_checksum(dip, sip, 6, &r).to_be_bytes(); r[16] = c[0]; r[17] = c[1];
         self.tcp_rejects += 1;
-        if self.log { eprintln!("[net] TCP {}.{}.{}.{}:{} -> refused (no permitted TCP route)", dip[0], dip[1], dip[2], dip[3], dport); }
-        vec![self.frame(src, 0x0800, &ip_packet(6, dip, sip, &r))]
+        if self.log { eprintln!("[net] TCP {}.{}.{}.{}:{} -> refused (no permitted TCP route)", dip[0], dip[1], dip[2], dip[3], be16(&t[2..4])); }
+        vec![self.frame(src, 0x0800, &tcp_syn_reset(t, sip, dip))]
     }
 }
 

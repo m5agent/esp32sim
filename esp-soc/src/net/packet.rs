@@ -20,6 +20,19 @@ pub(crate) fn transport_checksum(src: &[u8; 4], dst: &[u8; 4], proto: u8, data: 
     checksum(data, sum)
 }
 
+/// IPv4 RST-ACK for a refused SYN with a validated TCP header.
+pub(crate) fn tcp_syn_reset(syn: &[u8], guest: &[u8; 4], remote: &[u8; 4]) -> Vec<u8> {
+    let seq = u32::from_be_bytes(syn[4..8].try_into().unwrap());
+    let mut reset = [0; 20];
+    reset[..2].copy_from_slice(&syn[2..4]);
+    reset[2..4].copy_from_slice(&syn[..2]);
+    reset[8..12].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+    reset[12..14].copy_from_slice(&[0x50, 0x14]);
+    let check = transport_checksum(remote, guest, 6, &reset).to_be_bytes();
+    reset[16..18].copy_from_slice(&check);
+    ip_packet(6, remote, guest, &reset)
+}
+
 pub(crate) fn ethernet(dst: &[u8; 6], src: &[u8; 6], ethertype: u16, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(14 + payload.len());
     frame.extend_from_slice(dst);

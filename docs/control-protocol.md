@@ -108,7 +108,9 @@ pinned A answer for NAME. The runtime inspects the first TLS ClientHello
 within five seconds and one TCP receive window before opening the host
 socket. The sampled `tcp-egress` decision reports `allowlisted_sni` and
 `"sni":"matched"` on admission, or an `sni_*` denial reason. The runtime
-forwards the original stream after admission. It cannot inspect the
+caps SNI-scoped flows at six of the eight allowlist slots and reports
+`sni_capacity` when it refuses a TLS SYN for capacity.
+It forwards the original stream after admission. It cannot inspect the
 encrypted HTTP authority or establish isolation between tenants of a server.
 Use `--wifi-sta SPEC` for the guest SoftAP and its virtual station. The
 control socket cannot change an isolated session into a NAT session.
