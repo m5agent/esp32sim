@@ -9,7 +9,11 @@
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use crate::net::packet::{dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
+use std::time::{Duration, Instant};
+use crate::net::allowlist::{Allowlist, TcpGrant};
+use crate::net::egress_audit::{Decision, EgressAudit};
+use crate::net::packet::{dns_question, dns_reply, ethernet, ip_packet, tcp_syn_reset, transport_checksum, udp_packet, GATEWAY_MAC};
+use crate::net::tls_sni::{self, Denial};
 
 // The host side is a trait; `Nat::new` keeps the std::net sockets. The browser build has neither
 // sockets nor threads, so it picks its own transport.
@@ -25,10 +29,14 @@ pub use queue::{HostEvent, QueueHandle, QueueTransport};
 
 const MSS: usize = 1400;
 const WINDOW: u16 = 5840;
+const SNI_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRANSMIT_US: u64 = 300_000;
 const IDLE_CLOSE_US: u64 = 120_000_000;
 const TIME_WAIT_US: u64 = 30_000_000;
 const MAX_FLOWS: usize = 64;
+const ALLOWLIST_FLOW_LIMIT: usize = 8;
+/// Keep two slots available to direct grants, including MQTT and WebREPL.
+const ALLOWLIST_SNI_LIMIT: usize = ALLOWLIST_FLOW_LIMIT - 2;
 const UDP_BATCH: usize = 16;
 /// Accepted inbound connections waiting for the station MAC; a new one drops the oldest.
 const MAX_PENDING: usize = 16;
@@ -54,10 +62,17 @@ fn ip(a: &[u8; 4]) -> Ipv4Addr { Ipv4Addr::from(*a) }
 
 /// A guest TCP flow and its transport flow, while there is one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FlowState { Connecting(FlowId), Connected(FlowId), TimeWait, Closed }
+enum FlowState {
+    InspectingSni { deadline: Instant, inspected: usize },
+    Connecting(FlowId),
+    ConnectingAfterSni(FlowId),
+    Connected(FlowId),
+    TimeWait,
+    Closed,
+}
 impl FlowState {
     fn id(self) -> Option<FlowId> {
-        match self { FlowState::Connecting(id) | FlowState::Connected(id) => Some(id), _ => None }
+        match self { Self::Connecting(id) | Self::ConnectingAfterSni(id) | Self::Connected(id) => Some(id), _ => None }
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,6 +139,7 @@ struct Pending {
 struct Tcp {
     guest_mac: [u8; 6], guest_ip: [u8; 4], guest_port: u16, dst_ip: [u8; 4], dst_port: u16,
     inbound: bool,
+    sni_scoped: bool,
     state: FlowState,
     guest_write: GuestWrite,
     host_closed: bool,
@@ -202,6 +218,21 @@ impl Tcp {
         self.state == FlowState::Closed
     }
 
+    fn inspect_sni(&mut self, policy: &Allowlist, deadline: Instant, inspected: usize) -> Result<Option<()>, Denial> {
+        if Instant::now() >= deadline { return Err(Denial::Timeout); }
+        let len = self.to_host.len();
+        if len != inspected {
+            self.state = FlowState::InspectingSni { deadline, inspected: len };
+            let answer = tls_sni::inspect(self.to_host.make_contiguous(), WINDOW.into(),
+                |name| policy.matches_sni(self.dst_ip, self.dst_port, name))?;
+            if answer.is_some() { return Ok(answer); }
+        }
+        if self.guest_write != GuestWrite::Open {
+            return Err(if len == 0 { Denial::Missing } else { Denial::Malformed });
+        }
+        Ok(None)
+    }
+
     /// Forget the transport flow, if there is one, and move to `next` (TimeWait or Closed).
     fn release(&mut self, transport: &mut dyn NatTransport, next: FlowState, abort: bool) {
         if let Some(id) = self.state.id() { transport.tcp_close(id, abort); }
@@ -270,7 +301,7 @@ struct DnsQuery {
 fn qtype_name(qtype: u16) -> &'static str { if qtype == 1 { "A" } else { "AAAA" } }
 
 pub struct Nat {
-    pub(crate) allowlist: Option<crate::net::allowlist::Allowlist>,
+    pub(crate) allowlist: Option<Allowlist>,
     tcp: Vec<Tcp>,
     udp: Vec<Udp>,
     dns: VecDeque<DnsQuery>,
@@ -304,7 +335,7 @@ impl Nat {
 
     /// NAT with fixed, per-session grants and no listeners or upstream guest DNS.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn new_allowlisted(log: bool, policy: crate::net::allowlist::Allowlist) -> Self {
+    pub fn new_allowlisted(log: bool, policy: Allowlist) -> Self {
         let mut nat = Self::with_transport(log, Box::new(StdTransport::allowlisted()));
         nat.allowlist = Some(policy);
         nat
@@ -312,8 +343,22 @@ impl Nat {
 
     pub fn is_allowlisted(&self) -> bool { self.allowlist.is_some() }
 
+    pub(crate) fn set_uiflow_push_download(&mut self, enabled: bool, addresses: &[&str]) -> Option<Vec<Vec<u8>>> {
+        let policy = self.allowlist.as_mut()?;
+        if enabled { return policy.enable_push_download(addresses).then(Vec::new); }
+        let removed = policy.disable_push_download();
+        let mut frames = Vec::new();
+        self.tcp.retain_mut(|flow| {
+            if !flow.sni_scoped || flow.dst_port != 443 || !removed.contains(&flow.dst_ip) { return true; }
+            if !flow.closed() { frames.push(flow.segment(RST | ACK, &[], flow.our_seq)); }
+            flow.release(&mut *self.transport, FlowState::Closed, true);
+            false
+        });
+        Some(frames)
+    }
+
     fn flow_limit(&self) -> usize {
-        if self.is_allowlisted() { 8 } else { MAX_FLOWS }
+        if self.is_allowlisted() { ALLOWLIST_FLOW_LIMIT } else { MAX_FLOWS }
     }
 
     /// The NAT over another host transport.
@@ -337,7 +382,8 @@ impl Nat {
         let mut counts = TcpFlowCounts::default();
         for flow in &self.tcp {
             match flow.state {
-                FlowState::Connecting(_) | FlowState::Connected(_) => counts.active += 1,
+                FlowState::InspectingSni { .. } | FlowState::Connecting(_) | FlowState::ConnectingAfterSni(_)
+                    | FlowState::Connected(_) => counts.active += 1,
                 FlowState::TimeWait => counts.time_wait += 1,
                 FlowState::Closed => {}
             }
@@ -357,7 +403,7 @@ impl Nat {
 
     /// Reset the guest half as well as aborting each host transport.
     pub(crate) fn revoke(&mut self) -> Vec<Vec<u8>> {
-        let frames = self.tcp.iter().filter(|c| matches!(c.state, FlowState::Connecting(_) | FlowState::Connected(_)))
+        let frames = self.tcp.iter().filter(|c| !matches!(c.state, FlowState::TimeWait | FlowState::Closed))
             .map(|c| c.segment(RST | ACK, &[], c.our_seq)).collect();
         self.abort_all();
         frames
@@ -430,12 +476,16 @@ impl Nat {
     }
 
     pub fn tcp_in(&mut self, gmac: &[u8; 6], gip: &[u8; 4], dip: &[u8; 4], seg: &[u8], now_us: u64) -> Vec<Vec<u8>> {
+        self.tcp_in_with_audit(gmac, gip, dip, seg, now_us, None)
+    }
+
+    pub(crate) fn tcp_in_with_audit(&mut self, gmac: &[u8; 6], gip: &[u8; 4], dip: &[u8; 4], seg: &[u8], now_us: u64,
+                                    audit: Option<&mut EgressAudit>) -> Vec<Vec<u8>> {
         if seg.len() < 20 { return Vec::new(); }
         let off = ((seg[12] >> 4) as usize) * 4;
         if off < 20 || off > seg.len() { return Vec::new(); }
         let sport = u16::from_be_bytes([seg[0], seg[1]]);
         let dport = u16::from_be_bytes([seg[2], seg[3]]);
-        if self.allowlist.as_ref().is_some_and(|policy| !policy.allows(6, *dip, dport)) { return Vec::new(); }
         let seq = u32::from_be_bytes(seg[4..8].try_into().unwrap());
         let ack = u32::from_be_bytes(seg[8..12].try_into().unwrap());
         let flags = seg[13];
@@ -443,20 +493,48 @@ impl Nat {
         let window = u16::from_be_bytes([seg[14], seg[15]]);
         let idx = self.tcp.iter().position(|c| c.guest_ip == *gip && c.guest_port == sport && c.dst_port == dport && c.dst_ip == *dip);
         if flags & (SYN | ACK | RST) == SYN && idx.is_none() {
-            let evict = if self.tcp.len() >= self.flow_limit() {
+            let grant = match &self.allowlist {
+                Some(policy) => match policy.tcp_grant(*dip, dport) {
+                    Some(grant) => grant,
+                    None => return Vec::new(),
+                },
+                None => TcpGrant::Direct,
+            };
+            let sni_scoped = matches!(grant, TcpGrant::TlsSni);
+            let table_full = self.tcp.len() >= self.flow_limit();
+            let evict = if table_full {
                 // Finished flows remember final ACKs only while their bounded slots are spare.
-                let Some(i) = self.tcp.iter().position(|c| matches!(c.state, FlowState::TimeWait | FlowState::Closed)) else { return Vec::new() };
-                Some(i)
+                self.tcp.iter().position(|c| matches!(c.state, FlowState::TimeWait | FlowState::Closed))
             } else { None };
-            let Some(id) = self.transport.tcp_connect(SocketAddrV4::new(ip(dip), dport)) else { return Vec::new() };
+            let no_slot = table_full && evict.is_none();
+            if sni_scoped && (no_slot || self.tcp.iter().filter(|c| c.sni_scoped
+                && !matches!(c.state, FlowState::TimeWait | FlowState::Closed)).count() >= ALLOWLIST_SNI_LIMIT) {
+                if let Some(audit) = audit { audit.record(now_us, *dip, dport, Decision::SniCapacity); }
+                self.tcp_refused += 1;
+                return vec![ethernet(gmac, &GATEWAY_MAC, 0x0800, &tcp_syn_reset(seg, gip, dip))];
+            }
+            if no_slot { return Vec::new(); }
+            let state = match grant {
+                TcpGrant::Direct => {
+                    let Some(id) = self.transport.tcp_connect(SocketAddrV4::new(ip(dip), dport)) else { return Vec::new() };
+                    FlowState::Connecting(id)
+                }
+                TcpGrant::TlsSni => FlowState::InspectingSni { deadline: Instant::now() + SNI_TIMEOUT, inspected: 0 },
+            };
             if let Some(i) = evict { self.tcp.remove(i); }
             self.isn = self.isn.wrapping_add(0x10000);
-            self.tcp.push(Tcp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
-                inbound: false, state: FlowState::Connecting(id), guest_write: GuestWrite::Open, host_closed: false,
+            let mut flow = Tcp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
+                inbound: false, sni_scoped, state, guest_write: GuestWrite::Open, host_closed: false,
                 our_seq: self.isn, guest_seq: seq.wrapping_add(1), guest_window: window,
-                to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: now_us });
-            if self.log { eprintln!("[nat] TCP {}:{} -> {}:{} connecting", ip(gip), sport, ip(dip), dport); }
-            return Vec::new();
+                to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: now_us };
+            let reply = if sni_scoped {
+                vec![flow.send(SYN | ACK, Vec::new(), now_us)]
+            } else {
+                if self.log { eprintln!("[nat] TCP {}:{} -> {}:{} connecting", ip(gip), sport, ip(dip), dport); }
+                Vec::new()
+            };
+            self.tcp.push(flow);
+            return reply;
         }
         let Some(i) = idx else { return Vec::new() };
         let inbound_accept = {
@@ -481,6 +559,12 @@ impl Nat {
         if flags & RST != 0 {
             // the guest refused a forwarded connection (nothing listening on the port yet)
             if c.inbound && c.handshake_pending() { self.tcp_refused += 1; }
+            if matches!(c.state, FlowState::InspectingSni { .. }) {
+                if let Some(audit) = audit {
+                    let denial = if c.to_host.is_empty() { Denial::Missing } else { Denial::Malformed };
+                    audit.record(now_us, *dip, dport, Decision::SniDenied(denial));
+                }
+            }
             c.release(&mut *self.transport, FlowState::Closed, true);
             return Vec::new();
         }
@@ -494,7 +578,9 @@ impl Nat {
             if c.inbound { return vec![c.segment(ACK, &[], c.our_seq)]; }
             return if c.handshake_pending() { vec![c.segment(SYN | ACK, &[], c.unacked[0].seq)] } else { Vec::new() };
         }
-        if !matches!(c.state, FlowState::Connected(_)) { return Vec::new(); }
+        if !matches!(c.state, FlowState::Connected(_) | FlowState::InspectingSni { .. } | FlowState::ConnectingAfterSni(_)) {
+            return Vec::new();
+        }
         if flags & ACK != 0 { c.acknowledge(ack); c.guest_window = window; }
         if c.handshake_pending() { return Vec::new(); }
         if !data.is_empty() || flags & FIN != 0 {
@@ -536,7 +622,7 @@ impl Nat {
             let Some(eph) = self.alloc_eph() else { self.pending.push(p); continue; };
             self.isn = self.isn.wrapping_add(0x10000);
             let mut c = Tcp { guest_mac: self.sta_mac, guest_ip: p.guest_ip, guest_port: p.guest_port,
-                dst_ip: GATEWAY_IP, dst_port: eph, inbound: true, state: FlowState::Connected(p.id),
+                dst_ip: GATEWAY_IP, dst_port: eph, inbound: true, sni_scoped: false, state: FlowState::Connected(p.id),
                 guest_write: GuestWrite::Open, host_closed: false, our_seq: self.isn, guest_seq: 0,
                 guest_window: WINDOW, to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: now_us };
             if self.log { eprintln!("[nat] TCP hostfwd SYN {}:{} -> {}:{}", ip(&GATEWAY_IP), eph, ip(&c.guest_ip), c.guest_port); }
@@ -581,6 +667,10 @@ impl Nat {
 
     /// Pump a bounded amount of host traffic, then retransmit and expire flows.
     pub fn poll(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+        self.poll_with_audit(now_us, None)
+    }
+
+    pub(crate) fn poll_with_audit(&mut self, now_us: u64, mut audit: Option<&mut EgressAudit>) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         self.accept_inbound();
         self.start_pending(now_us, &mut out);
@@ -594,13 +684,38 @@ impl Nat {
                 c.release(transport, FlowState::TimeWait, false);
                 c.last_activity_us = now_us;
             }
-            if let FlowState::Connecting(id) = c.state {
+            if let FlowState::InspectingSni { deadline, inspected } = c.state {
+                let decision = match self.allowlist.as_ref()
+                    .map_or(Err(Denial::Mismatch), |policy| c.inspect_sni(policy, deadline, inspected)) {
+                    Ok(None) => {
+                        if let Some(frame) = c.retransmit(now_us) { out.push(frame); }
+                        continue;
+                    }
+                    Ok(Some(())) => Decision::SniMatched,
+                    Err(denial) => Decision::SniDenied(denial),
+                };
+                if let Some(audit) = audit.as_deref_mut() {
+                    audit.record(now_us, c.dst_ip, c.dst_port, decision);
+                }
+                if matches!(decision, Decision::SniMatched) {
+                    if let Some(id) = transport.tcp_connect(SocketAddrV4::new(ip(&c.dst_ip), c.dst_port)) {
+                        c.state = FlowState::ConnectingAfterSni(id);
+                    }
+                }
+                if matches!(c.state, FlowState::InspectingSni { .. }) {
+                    self.tcp_refused += 1;
+                    out.push(c.segment(RST | ACK, &[], c.our_seq));
+                    c.release(transport, FlowState::Closed, true);
+                    continue;
+                }
+            }
+            if let FlowState::Connecting(id) | FlowState::ConnectingAfterSni(id) = c.state {
                 match transport.tcp_state(id) {
                     Connect::Open => {
+                        if matches!(c.state, FlowState::Connecting(_)) { out.push(c.send(SYN | ACK, Vec::new(), now_us)); }
                         c.state = FlowState::Connected(id);
                         self.tcp_opened += 1;
                         if self.log { eprintln!("[nat] TCP {}:{} connected", ip(&c.dst_ip), c.dst_port); }
-                        out.push(c.send(SYN | ACK, Vec::new(), now_us));
                     }
                     Connect::Failed(kind) => {
                         if self.log { eprintln!("[nat] TCP {}:{} failed: {}", ip(&c.dst_ip), c.dst_port, io::Error::from(kind)); }

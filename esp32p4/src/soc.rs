@@ -156,6 +156,21 @@ impl<R: Revision> Soc for Esp32p4<R> {
 }
 
 impl esp_soc::SocBus for SocBus {
+    fn set_uiflow_push_download(&mut self, enabled: bool, addresses: &[&str]) -> bool {
+        self.cloud_egress() == Some(true)
+            && self.hosted_radio.as_ref().and_then(std::rc::Weak::upgrade)
+                .is_some_and(|radio| radio.borrow_mut().m.bus.set_uiflow_push_download(enabled, addresses))
+    }
+    fn uiflow_push_download(&self) -> bool {
+        self.cloud_egress() == Some(true)
+            && self.hosted_radio.as_ref().and_then(std::rc::Weak::upgrade)
+                .is_some_and(|radio| radio.borrow().m.bus.uiflow_push_download())
+    }
+    fn reset_cloud_dns(&mut self) {
+        if let Some(radio) = self.hosted_radio.as_ref().and_then(std::rc::Weak::upgrade) {
+            radio.borrow_mut().m.bus.reset_cloud_dns();
+        }
+    }
     fn send_egress_audit(&mut self, service: &esp_soc::web::WebServer, flush: bool) {
         if let Some(radio) = self.hosted_radio.as_ref().and_then(std::rc::Weak::upgrade) {
             radio.borrow_mut().m.bus.send_egress_audit(service, flush);

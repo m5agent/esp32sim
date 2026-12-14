@@ -428,6 +428,35 @@ fn set_nat_needs_the_network_and_keeps_the_access_point() {
     assert_eq!(link.ap().unwrap().cfg.ssid, "esp32sim");
 }
 
+#[test]
+fn push_download_survives_guest_reboot_until_disabled_or_executable_flash_changes() {
+    use crate::net::{allowlist::Allowlist, flash_watch::{FlashWatch, Measurement}};
+    let flash = [0xff; 64];
+    let digest = esp_periph::sha::sha256(&flash[..32]).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let measurement = Measurement::parse(&format!("0,32,{digest}")).unwrap();
+    let mut link = StationLink::default();
+    let (transport, _) = crate::nat::QueueTransport::new();
+    let mut nat = crate::nat::Nat::with_transport(false, Box::new(transport));
+    nat.allowlist = Some(Allowlist::parse(&[]).unwrap());
+    link.attach_new(ApConfig::parse("ssid=esp32sim").unwrap(), Some(nat), &crate::DebugFlags::default());
+    link.bind_flash_egress(FlashWatch::new(vec![measurement], &flash, None));
+    assert!(!link.uiflow_push_download());
+    assert!(link.set_uiflow_push_download(true, &["93.184.215.14"]));
+    let mut link = link.surviving_reboot();
+    link.revalidate_flash_egress(&flash);
+    assert!(link.uiflow_push_download());
+    assert!(link.set_uiflow_push_download(false, &[]));
+    assert!(!link.uiflow_push_download());
+    assert!(link.set_uiflow_push_download(true, &["93.184.215.14"]));
+    link.flash_written(0, 1);
+    assert!(!link.uiflow_push_download());
+    let mut link = link.surviving_reboot();
+    link.revalidate_flash_egress(&flash);
+    assert_eq!(link.cloud_egress(), Some(false));
+    assert!(!link.uiflow_push_download());
+    assert!(!link.set_uiflow_push_download(true, &["93.184.215.14"]));
+}
+
 /// A new NAT (or none) aborts the old one's flows, so a queue's page hears of each.
 #[test]
 fn set_nat_aborts_the_old_nats_flows() {

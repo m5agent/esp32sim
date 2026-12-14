@@ -64,7 +64,7 @@ pub struct HostIo {
     /// Only a native CLI using the service socket can run a live USB host transaction.
     pub service_usb_cdc: bool,
     pub service_usb_cdc_request: Option<(u32, u64, crate::usb_host::cdc::ServiceRequest)>,
-    cloud_egress_sent: Option<bool>,
+    cloud_egress_sent: Option<(bool, u64, bool)>,
     #[cfg(unix)]
     pub fixture_link: Option<crate::fixture_link::FixtureLink>,
 }
@@ -361,6 +361,10 @@ impl<S: Soc> Machine<S> {
         }
         self.reboots += 1;
         self.last_reset_reason = Some(cause);
+        if self.bus.cloud_egress().is_some() {
+            self.bus.reset_cloud_dns();
+            self.send_cloud_egress();
+        }
         if let Some(model) = &mut self.cost {
             let facts = LifecycleFacts { kind: LifecycleKind::ChipReset, chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
             if let Err(reason) = model.lifecycle(&facts) {
@@ -381,14 +385,22 @@ impl<S: Soc> Machine<S> {
     }
 
     // ------------------------------------------------------------------ console
+    fn send_cloud_egress(&mut self) {
+        let Some(w) = self.web.as_ref().filter(|w| w.is_service()) else { return };
+        let Some(active) = self.bus.cloud_egress() else { return };
+        let reset_count = self.reboots;
+        let enabled = active && self.bus.uiflow_push_download();
+        let state = (active, reset_count, enabled);
+        if self.host.cloud_egress_sent != Some(state) {
+            self.host.cloud_egress_sent = Some(state);
+            w.send_text(&format!(r#"{{"t":"cloud-egress","active":{active},"reset_count":{reset_count},"push_download":{enabled}}}"#));
+        }
+    }
+
     pub fn drain_console(&mut self) {
         use std::io::Write;
+        self.send_cloud_egress();
         if let Some(w) = self.web.as_ref().filter(|w| w.is_service()) {
-            let cloud_egress = self.bus.cloud_egress();
-            if let Some(active) = cloud_egress.filter(|_| cloud_egress != self.host.cloud_egress_sent) {
-                self.host.cloud_egress_sent = cloud_egress;
-                w.send_text(&format!(r#"{{"t":"cloud-egress","active":{active}}}"#));
-            }
             self.bus.send_egress_audit(w, false);
         }
         let streams = self.bus.console_take();

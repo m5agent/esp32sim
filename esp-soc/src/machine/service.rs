@@ -28,7 +28,7 @@ impl<S: Soc> Machine<S> {
 
     pub(super) fn service_state_command(&mut self, w: &WebServer, field: &impl Fn(&str) -> Option<String>) -> bool {
         let Some(op) = field("op") else { return false };
-        if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "tcp-egress-flush" | "state-snapshot" |
+        if !matches!(op.as_str(), "flash-snapshot" | "flash-stop" | "tcp-egress-flush" | "uiflow-push-download" | "state-snapshot" |
                      "state-get" | "state-set" | "checkpoint" | "guest-progress" | "controller-report" | "sd-media" | "network-fault" | "ble-command") { return false; }
         let Some(id) = field("id").and_then(|value| value.parse::<u32>().ok()) else { return true };
         let args = field("args").unwrap_or_default();
@@ -44,6 +44,12 @@ impl<S: Soc> Machine<S> {
                 // Publish any aggregate on this ordered socket before sending the reply.
                 self.bus.send_egress_audit(w, true);
                 Some(Json::Null)
+            }
+            ("uiflow-push-download", [generation, action, addresses @ ..])
+                if matches!((*action, addresses.is_empty()), ("on", false) | ("off", true)) => {
+                generation.parse::<u64>().ok().and_then(|generation| {
+                    self.service_uiflow_push_download(w, generation, *action == "on", addresses)
+                })
             }
             ("flash-snapshot" | "flash-stop", []) => self.service_flash_snapshot().ok().map(|bytes| {
                 Json::object([("bytes", Json::counter(bytes as u64)), ("cycle", Json::counter(self.bus.cycles()))])
@@ -110,6 +116,24 @@ impl<S: Soc> Machine<S> {
             w.send_text(&format!(r#"{{"t":"service","id":{id},"ok":false}}"#));
         }
         true
+    }
+
+    fn service_uiflow_push_download(&mut self, w: &WebServer, generation: u64, enabled: bool, addresses: &[&str]) -> Option<Json> {
+        let applied = generation == self.reboots;
+        if applied {
+            self.bus.send_egress_audit(w, true);
+            if !self.bus.set_uiflow_push_download(enabled, addresses) {
+                self.send_cloud_egress();
+                return None;
+            }
+        }
+        // The ordered control stream publishes authoritative state before the ack.
+        self.send_cloud_egress();
+        Some(Json::object([
+            ("reset_count", Json::counter(self.reboots)),
+            ("applied", Json::Bool(applied)),
+            ("enabled", Json::Bool(self.bus.uiflow_push_download())),
+        ]))
     }
 
     /// Read scheduler-accounted CPU progress without changing the machine.

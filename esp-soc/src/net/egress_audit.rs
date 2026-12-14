@@ -1,4 +1,5 @@
-//! Bounded DNS associations and TCP SYN decisions for the private service channel.
+//! Bounded DNS associations and TCP admission decisions for the private service channel.
+use super::tls_sni;
 use crate::json::Json;
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -10,8 +11,11 @@ const DNS_NAMES_PER_DECISION: usize = 4;
 pub(super) const DNS_TTL_SECONDS: u32 = 60;
 
 #[derive(Clone, Copy)]
-pub(super) enum Decision {
+pub(crate) enum Decision {
     Allowed,
+    SniMatched,
+    SniCapacity,
+    SniDenied(tls_sni::Denial),
     TupleNotAllowlisted,
     Restricted,
     FlashRevoked,
@@ -21,6 +25,9 @@ impl Decision {
     fn reason(self) -> &'static str {
         match self {
             Self::Allowed => "allowlisted_tuple",
+            Self::SniMatched => "allowlisted_sni",
+            Self::SniCapacity => "sni_capacity",
+            Self::SniDenied(reason) => reason.reason(),
             Self::TupleNotAllowlisted => "tuple_not_allowlisted",
             Self::Restricted => "restricted_network",
             Self::FlashRevoked => "executable_flash_modified",
@@ -29,7 +36,7 @@ impl Decision {
 }
 
 #[derive(Default)]
-pub(super) struct EgressAudit {
+pub(crate) struct EgressAudit {
     dns: VecDeque<([u8; 4], String, u64)>,
     pending: Vec<Json>,
     counts: [u64; 2],
@@ -52,21 +59,25 @@ impl EgressAudit {
 
     pub(super) fn reset_dns(&mut self) { self.dns.clear(); }
 
-    pub(super) fn record(&mut self, now_us: u64, address: [u8; 4], port: u16, decision: Decision) {
-        let denied = !matches!(decision, Decision::Allowed);
+    pub(crate) fn record(&mut self, now_us: u64, address: [u8; 4], port: u16, decision: Decision) {
+        let denied = !matches!(decision, Decision::Allowed | Decision::SniMatched);
         let count = &mut self.counts[usize::from(denied)];
         *count = count.saturating_add(1);
         if *count > SAMPLES_PER_DECISION { return; }
         let names = self.dns.iter().rev().filter(|(ip, _, until)| *ip == address && now_us < *until)
             .take(DNS_NAMES_PER_DECISION).map(|(_, name, _)| Json::Str(name.clone())).collect();
-        self.pending.push(Json::object([
+        let mut fields = [
             ("guest_us", Json::counter(now_us)),
             ("dest_ip", Json::Str(Ipv4Addr::from(address).to_string())),
             ("dest_port", Json::Int(port.into())),
             ("dns_names", Json::Arr(names)),
             ("decision", Json::Str(if denied { "denied" } else { "allowed" }.into())),
             ("reason", Json::Str(decision.reason().into())),
-        ]));
+        ].into_iter().map(|(key, value)| (key.into(), value)).collect::<Vec<_>>();
+        if matches!(decision, Decision::SniMatched) {
+            fields.push(("sni".into(), Json::Str("matched".into())));
+        }
+        self.pending.push(Json::Obj(fields));
     }
 
     pub(super) fn take_report(&mut self, flush: bool) -> Option<Json> {

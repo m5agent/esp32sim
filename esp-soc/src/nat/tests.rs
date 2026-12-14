@@ -11,7 +11,7 @@ mod counts;
 
 fn flow() -> Tcp {
     Tcp { guest_mac: [2; 6], guest_ip: [10, 0, 2, 15], guest_port: 1234,
-        dst_ip: [127, 0, 0, 1], dst_port: 80, inbound: false, state: FlowState::Closed,
+        dst_ip: [127, 0, 0, 1], dst_port: 80, inbound: false, sni_scoped: false, state: FlowState::Closed,
         guest_write: GuestWrite::Open, host_closed: false,
         our_seq: 100, guest_seq: 200, guest_window: WINDOW,
         to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: 0 }
@@ -639,6 +639,159 @@ fn allowlist_dns_and_socket_admission_use_the_same_pins() {
     }
     assert_eq!(mock.s().udp_opens, [SocketAddrV4::new(ip(&REMOTE), 8888)]);
     assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 1883); 8]);
+}
+
+#[test]
+fn sni_gate_waits_for_dns_and_client_hello_before_connecting() {
+    use crate::net::tls_sni::tests::{hello, record};
+    let mock = Mock::default();
+    let mut net = mock_net(&mock);
+    net.nat.as_mut().unwrap().allowlist = Some(Allowlist::parse(&[
+        "download.example,93.184.215.14,tcp,443,tls-sni".into(),
+    ]).unwrap());
+    net.enable_egress_audit();
+    let tcp = |net: &mut crate::net::VirtualNet, dst, segment: Vec<u8>, now| {
+        net.handle(&ethernet(&GATEWAY_MAC, &[2; 6], 0x0800, &ip_packet(6, &GUEST, &dst, &segment)), now)
+    };
+    let syn = |port, dst_port| segment_ports(port, dst_port, 199, 0, SYN, &[]);
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1024, 443), 0)[0]), RST | ACK);
+    for (name, expected) in [("DOWNLOAD.example", REMOTE), ("sibling.example", net.dns_ip)] {
+        let frame = net.handle(&guest_udp(net.dns_ip, 53, &dns_query_msg(1, name, 1)), 1).remove(0);
+        assert!(frame.ends_with(&expected));
+    }
+    let fake_ip = net.dns_ip;
+    assert_eq!(flags(&tcp(&mut net, fake_ip, syn(1024, 443), 2)[0]), RST | ACK);
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1024, 444), 2)[0]), RST | ACK);
+
+    let syn_ack = tcp(&mut net, REMOTE, syn(1024, 443), 3).remove(0);
+    assert_eq!(flags(&syn_ack), SYN | ACK);
+    let ack = seq_of(&syn_ack).wrapping_add(1);
+    let wrong = record(&hello(Some("sibling.example")));
+    tcp(&mut net, REMOTE, segment_ports(1024, 443, 200, ack, ACK, &wrong), 4);
+    assert_eq!(flags(&net.poll(5)[0]), RST | ACK);
+    assert!(mock.s().connects.is_empty());
+
+    let syn_ack = tcp(&mut net, REMOTE, syn(1025, 443), 6).remove(0);
+    let ack = seq_of(&syn_ack).wrapping_add(1);
+    let hello = hello(Some("download.example"));
+    let tls = [record(&hello[..12]), record(&hello[12..])].concat();
+    tcp(&mut net, REMOTE, segment_ports(1025, 443, 200, ack, ACK, &tls[..10]), 7);
+    assert!(net.poll(8).is_empty());
+    assert!(mock.s().connects.is_empty());
+    tcp(&mut net, REMOTE, segment_ports(1025, 443, 210, ack, ACK, &tls[10..]), 9);
+    assert!(net.poll(10).is_empty());
+    assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 443)]);
+    assert!(mock.s().written.is_empty());
+    mock.s().states.insert(1, Connect::Open);
+    let frames = net.poll(11);
+    assert_eq!(flags(&frames[0]), ACK); // Window update, with no second SYN-ACK.
+    assert_eq!(mock.s().written[&1], tls);
+
+    tcp(&mut net, REMOTE, syn(1026, 443), 12);
+    let nat = net.nat.as_mut().unwrap();
+    nat.tcp[1].state = FlowState::InspectingSni { deadline: Instant::now(), inspected: 0 };
+    assert_eq!(flags(&net.poll(13)[0]), RST | ACK);
+    assert_eq!(mock.s().connects.len(), 1);
+
+    let report = net.take_egress_audit(false).unwrap();
+    let attempts = report.get("attempts").unwrap().as_arr().unwrap();
+    let reasons: Vec<_> = attempts.iter().map(|row| row.str_or("reason", "")).collect();
+    assert_eq!(reasons, ["tuple_not_allowlisted", "tuple_not_allowlisted", "tuple_not_allowlisted",
+        "sni_mismatch", "allowlisted_sni", "sni_timeout"]);
+    assert_eq!(attempts[4].str_or("sni", ""), "matched");
+}
+
+#[test]
+fn live_push_download_applies_to_dns_and_closes_only_its_own_flows() {
+    use crate::net::{allowlist::UIFLOW_PUSH_HOST, tls_sni::tests::{hello, record}};
+    let mock = Mock::default();
+    let mut net = mock_net(&mock);
+    net.nat.as_mut().unwrap().allowlist = Some(Allowlist::parse(&[
+        "broker.example,93.184.215.14,tcp,1883".into(),
+    ]).unwrap());
+    net.enable_egress_audit();
+    let dns_ip = net.dns_ip;
+    let dns = |net: &mut crate::net::VirtualNet, name, now| {
+        net.handle(&guest_udp(dns_ip, 53, &dns_query_msg(1, name, 1)), now).remove(0)
+    };
+    let tcp = |net: &mut crate::net::VirtualNet, dst, segment: Vec<u8>, now| {
+        net.handle(&ethernet(&GATEWAY_MAC, &[2; 6], 0x0800, &ip_packet(6, &GUEST, &dst, &segment)), now)
+    };
+    let syn = |sport, dport| segment_ports(sport, dport, 199, 0, SYN, &[]);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 1).ends_with(&dns_ip));
+    assert_eq!(flags(&tcp(&mut net, dns_ip, syn(1024, 443), 2)[0]), RST | ACK);
+    tcp(&mut net, REMOTE, syn(1025, 1883), 3);
+    assert!(net.nat.as_mut().unwrap().set_uiflow_push_download(true, &["93.184.215.14"]).is_some());
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1026, 443), 4)[0]), RST | ACK);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 5).ends_with(&REMOTE));
+    net.reset_egress_dns();
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1026, 443), 5)[0]), RST | ACK);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 6).ends_with(&REMOTE));
+    assert!(dns(&mut net, "sibling.oss-cn-shenzhen.aliyuncs.com", 6).ends_with(&dns_ip));
+    for (sport, sni) in [(1026, "sibling.oss-cn-shenzhen.aliyuncs.com"), (1027, UIFLOW_PUSH_HOST)] {
+        let frame = tcp(&mut net, REMOTE, syn(sport, 443), 7).remove(0);
+        let ack = seq_of(&frame).wrapping_add(1);
+        let tls = record(&hello(Some(sni)));
+        tcp(&mut net, REMOTE, segment_ports(sport, 443, 200, ack, ACK, &tls), 8);
+        net.poll(9);
+    }
+    assert_eq!(mock.s().connects, [SocketAddrV4::new(ip(&REMOTE), 1883), SocketAddrV4::new(ip(&REMOTE), 443)]);
+    let closed = net.nat.as_mut().unwrap().set_uiflow_push_download(false, &[]).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(flags(&closed[0]), RST | ACK);
+    assert_eq!(mock.s().closes, [(2, true)]);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 10).ends_with(&dns_ip));
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1028, 443), 11)[0]), RST | ACK);
+    let report = net.take_egress_audit(false).unwrap();
+    let reasons = report.get("attempts").unwrap().as_arr().unwrap().iter()
+        .map(|row| row.str_or("reason", "")).collect::<Vec<_>>();
+    assert_eq!(reasons, ["tuple_not_allowlisted", "allowlisted_tuple", "tuple_not_allowlisted",
+        "tuple_not_allowlisted", "sni_mismatch", "allowlisted_sni", "tuple_not_allowlisted"]);
+}
+
+#[test]
+fn sni_capacity_preserves_both_direct_grant_slots() {
+    use crate::net::tls_sni::tests::{hello, record};
+    let mock = Mock::default();
+    let mut net = mock_net(&mock);
+    let mut policy = Allowlist::parse(&[
+        "download.example,93.184.215.14,tcp,443,tls-sni".into(),
+        "broker.example,93.184.215.14,tcp,1883".into(),
+        "broker.example,93.184.215.14,tcp,80".into(),
+    ]).unwrap();
+    policy.guest_answers("download.example", 1);
+    net.nat.as_mut().unwrap().allowlist = Some(policy);
+    net.enable_egress_audit();
+    let tcp = |net: &mut crate::net::VirtualNet, segment: Vec<u8>, now| {
+        net.handle(&ethernet(&GATEWAY_MAC, &[2; 6], 0x0800, &ip_packet(6, &GUEST, &REMOTE, &segment)), now)
+    };
+    let syn = |sport, dport| segment_ports(sport, dport, 199, 0, SYN, &[]);
+    let established = tcp(&mut net, syn(1000, 443), 0);
+    let ack = seq_of(&established[0]).wrapping_add(1);
+    let bytes = record(&hello(Some("download.example")));
+    tcp(&mut net, segment_ports(1000, 443, 200, ack, ACK, &bytes), 1);
+    mock.s().states.insert(1, Connect::Open);
+    net.poll(2);
+    assert!(matches!(net.nat.as_ref().unwrap().tcp[0].state, FlowState::Connected(1)));
+
+    for sport in 1001..1000 + ALLOWLIST_SNI_LIMIT as u16 {
+        assert_eq!(flags(&tcp(&mut net, syn(sport, 443), 3)[0]), SYN | ACK);
+    }
+    let denied = tcp(&mut net, syn(2000, 443), 4);
+    assert_eq!(flags(&denied[0]), RST | ACK);
+    assert_eq!(ack_of(&denied[0]), 200);
+    assert_eq!(mock.s().connects.len(), 1);
+    let report = net.take_egress_audit(false).unwrap();
+    let attempts = report.get("attempts").unwrap().as_arr().unwrap();
+    assert_eq!(attempts[1].str_or("reason", ""), "sni_capacity");
+
+    for (sport, port) in [(3000, 1883), (3001, 80)] {
+        assert!(tcp(&mut net, syn(sport, port), 5).is_empty());
+    }
+    assert_eq!(net.nat.as_ref().unwrap().tcp_flow_counts().active, ALLOWLIST_FLOW_LIMIT);
+    assert_eq!(mock.s().connects, [443, 1883, 80].map(|port| SocketAddrV4::new(ip(&REMOTE), port)));
+    tcp(&mut net, segment_ports(1001, 443, 200, 0, RST, &[]), 6);
+    assert_eq!(flags(&tcp(&mut net, syn(2000, 443), 7)[0]), SYN | ACK);
 }
 
 #[test]
