@@ -84,6 +84,8 @@ impl Allowlist {
         self.grants.drain(start..).map(|grant| grant.address.octets()).collect()
     }
 
+    pub(crate) fn push_download_enabled(&self) -> bool { self.push_download_start.is_some() }
+
     pub(crate) fn answers(&self, name: &str) -> Option<Vec<[u8; 4]>> {
         let mut answers: Vec<_> = self.grants.iter().filter(|grant| grant.name.eq_ignore_ascii_case(name))
             .map(|grant| grant.address.octets()).collect();

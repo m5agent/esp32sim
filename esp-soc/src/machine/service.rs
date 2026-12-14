@@ -45,13 +45,11 @@ impl<S: Soc> Machine<S> {
                 self.bus.send_egress_audit(w, true);
                 Some(Json::Null)
             }
-            ("uiflow-push-download", ["on", addresses @ ..]) => {
-                self.bus.send_egress_audit(w, true);
-                self.bus.set_uiflow_push_download(true, addresses).then_some(Json::Bool(true))
-            }
-            ("uiflow-push-download", ["off"]) => {
-                self.bus.send_egress_audit(w, true);
-                self.bus.set_uiflow_push_download(false, &[]).then_some(Json::Bool(false))
+            ("uiflow-push-download", [generation, action, addresses @ ..])
+                if matches!((*action, addresses.is_empty()), ("on", false) | ("off", true)) => {
+                generation.parse::<u64>().ok().and_then(|generation| {
+                    self.service_uiflow_push_download(w, generation, *action == "on", addresses)
+                })
             }
             ("flash-snapshot" | "flash-stop", []) => self.service_flash_snapshot().ok().map(|bytes| {
                 Json::object([("bytes", Json::counter(bytes as u64)), ("cycle", Json::counter(self.bus.cycles()))])
@@ -118,6 +116,24 @@ impl<S: Soc> Machine<S> {
             w.send_text(&format!(r#"{{"t":"service","id":{id},"ok":false}}"#));
         }
         true
+    }
+
+    fn service_uiflow_push_download(&mut self, w: &WebServer, generation: u64, enabled: bool, addresses: &[&str]) -> Option<Json> {
+        let applied = generation == self.reboots;
+        if applied {
+            self.bus.send_egress_audit(w, true);
+            if !self.bus.set_uiflow_push_download(enabled, addresses) {
+                self.send_cloud_egress();
+                return None;
+            }
+        }
+        // The ordered control stream publishes authoritative state before the ack.
+        self.send_cloud_egress();
+        Some(Json::object([
+            ("reset_count", Json::counter(self.reboots)),
+            ("applied", Json::Bool(applied)),
+            ("enabled", Json::Bool(self.bus.uiflow_push_download())),
+        ]))
     }
 
     /// Read scheduler-accounted CPU progress without changing the machine.

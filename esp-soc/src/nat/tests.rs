@@ -724,6 +724,9 @@ fn live_push_download_applies_to_dns_and_closes_only_its_own_flows() {
     assert!(net.nat.as_mut().unwrap().set_uiflow_push_download(true, &["93.184.215.14"]).is_some());
     assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1026, 443), 4)[0]), RST | ACK);
     assert!(dns(&mut net, UIFLOW_PUSH_HOST, 5).ends_with(&REMOTE));
+    net.reset_egress_dns();
+    assert_eq!(flags(&tcp(&mut net, REMOTE, syn(1026, 443), 5)[0]), RST | ACK);
+    assert!(dns(&mut net, UIFLOW_PUSH_HOST, 6).ends_with(&REMOTE));
     assert!(dns(&mut net, "sibling.oss-cn-shenzhen.aliyuncs.com", 6).ends_with(&dns_ip));
     for (sport, sni) in [(1026, "sibling.oss-cn-shenzhen.aliyuncs.com"), (1027, UIFLOW_PUSH_HOST)] {
         let frame = tcp(&mut net, REMOTE, syn(sport, 443), 7).remove(0);
@@ -743,7 +746,7 @@ fn live_push_download_applies_to_dns_and_closes_only_its_own_flows() {
     let reasons = report.get("attempts").unwrap().as_arr().unwrap().iter()
         .map(|row| row.str_or("reason", "")).collect::<Vec<_>>();
     assert_eq!(reasons, ["tuple_not_allowlisted", "allowlisted_tuple", "tuple_not_allowlisted",
-        "sni_mismatch", "allowlisted_sni", "tuple_not_allowlisted"]);
+        "tuple_not_allowlisted", "sni_mismatch", "allowlisted_sni", "tuple_not_allowlisted"]);
 }
 
 #[test]

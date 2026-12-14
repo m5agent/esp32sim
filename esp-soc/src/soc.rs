@@ -168,6 +168,12 @@ pub trait SocBus: Bus {
     fn set_uiflow_push_download(&mut self, enabled: bool, addresses: &[&str]) -> bool {
         self.wifi_link_mut().is_some_and(|link| link.set_uiflow_push_download(enabled, addresses))
     }
+    fn uiflow_push_download(&self) -> bool {
+        self.wifi_link().is_some_and(|link| link.uiflow_push_download())
+    }
+    fn reset_cloud_dns(&mut self) {
+        if let Some(link) = self.wifi_link_mut() { link.reset_cloud_dns(); }
+    }
     fn send_egress_audit(&mut self, service: &crate::web::WebServer, flush: bool) {
         if let Some(link) = self.wifi_link_mut() { link.send_egress_audit(service, flush); }
     }
