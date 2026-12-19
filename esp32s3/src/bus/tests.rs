@@ -1838,6 +1838,26 @@ fn unrelated_gdma_channel_does_not_stage_rmt() {
 }
 
 #[test]
+fn rmt_upper_ram_reaches_tx_and_raw_capture_through_the_s3_bus() {
+    let mut bus = dma_bus();
+    let pulse = 0x8000 | 2 | (2 << 16);
+    bus.periph.rmt.set_raw_tx_capture(383);
+    for w in 0..383 {
+        bus.write32(0x6001_6800 + w * 4, pulse).unwrap();
+    }
+    bus.write32(0x6001_6dfc, 2).unwrap();
+    bus.write32(0x6001_6020, (8 << 16) | (1 << 8) | 1).unwrap();
+    bus.periph.rmt.tick(10_000);
+    assert_eq!(bus.read32(0x6001_6050).unwrap() & 0x3ff, 0);
+    assert_eq!(bus.periph.rmt.done[0].1.len(), 384);
+    assert!(bus.periph.rmt.raw_tx_symbols(0, 384).is_none(), "reject truncated captures");
+    bus.periph.rmt.set_raw_tx_capture(384);
+    bus.write32(0x6001_6020, (8 << 16) | (1 << 8) | 1).unwrap();
+    bus.periph.rmt.tick(10_000);
+    assert_eq!(bus.periph.rmt.raw_tx_symbols(0, 384).unwrap()[383], 2);
+}
+
+#[test]
 fn rmt_dma_stages_symbols_and_returns_descriptors_without_a_tick_pump() {
     for auto in [0, 4] {
     let mut bus = dma_bus();
