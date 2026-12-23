@@ -820,31 +820,68 @@ fn pie_vadd_s16_saturates_or_wraps() {
     }
 }
 
-// TRM Tables 4.4-3/4: signed ties and non-ties distinguish all seven explicit modes.
 fn signed_mul_setup(cpu: &mut Cpu) {
     cpu.q[4] = q16([0x8000, 0x8000, (-10i16) as u16, (-6i16) as u16, 6, 10, (-5i16) as u16, 5]);
     cpu.q[2] = q16([0x8000, 0x7fff, 1, 1, 1, 1, 1, 1]);
     cpu.pie_sar = 2;
 }
 
+// TRM Tables 4.4-3/4: ties and values on either side of a tie distinguish all seven modes.
+const SIGNED_MUL_ROUNDING: [(&str, [i16; 8]); 7] = [
+    ("8bc7021f", [-3, -2, 1, 2, -2, 1, -2, 1]), // FLOOR
+    ("8bc70a1f", [-2, -1, 2, 3, -1, 2, -1, 2]), // CEILING
+    ("8bc7121f", [-3, -2, 2, 3, -2, 2, -2, 2]), // away from zero
+    ("8bc71a1f", [-2, -1, 1, 2, -1, 1, -1, 1]), // toward zero
+    ("8bc7821f", [-3, -2, 2, 3, -2, 2, -1, 1]), // nearest, ties away
+    ("8bc78a1f", [-2, -1, 1, 2, -2, 2, -1, 1]), // nearest, ties toward zero
+    ("8bc7921f", [-2, -2, 2, 2, -2, 2, -1, 1]), // nearest, ties even
+];
+
+fn signed_mul_rounding_setup(cpu: &mut Cpu) {
+    cpu.q[4] = q16([-10i16, -6, 6, 10, -7, 7, -5, 5].map(|v| v as u16));
+    cpu.q[2] = q16([1; 8]);
+    cpu.pie_sar = 2;
+}
+
 #[test]
 fn pie_vmul_s16_rounding_modes() {
-    for (hex, want) in [
-        ("8bc7021f", [-3, -2, 1, 2, -2, 1]), // FLOOR
-        ("8bc70a1f", [-2, -1, 2, 3, -1, 2]), // CEILING
-        ("8bc7121f", [-3, -2, 2, 3, -2, 2]), // away from zero
-        ("8bc71a1f", [-2, -1, 1, 2, -1, 1]), // toward zero
-        ("8bc7821f", [-3, -2, 2, 3, -1, 1]), // nearest, ties away
-        ("8bc78a1f", [-2, -1, 1, 2, -1, 1]), // nearest, ties toward zero
-        ("8bc7921f", [-2, -2, 2, 2, -1, 1]), // nearest, ties even
-    ] {
-        let (cpu, _, trap) = pie_one(hex, signed_mul_setup);
+    for (hex, want) in SIGNED_MUL_ROUNDING {
+        let (cpu, _, trap) = pie_one(hex, signed_mul_rounding_setup);
         assert_eq!(trap, Ok(()), "{hex}");
-        let lanes = l16(cpu.q[4]).map(|v| v as i16);
-        assert_eq!(lanes[..2], [i16::MAX, i16::MIN], "{hex}");
-        assert_eq!(lanes[2..], want, "{hex}");
-        assert_eq!(cpu.pie_cfg & 12, 0, "disabled vxsat and no rounding exception");
+        assert_eq!(l16(cpu.q[4]).map(|v| v as i16), want, "{hex}");
+        assert_eq!(cpu.pie_cfg & 12, 0, "explicit rounding sets no exception");
     }
+}
+
+#[test]
+fn pie_vmul_s16_dynamic_rounding_aliases_upper_vxrm_values() {
+    for vxrm in 0..16u32 {
+        let cfg = vxrm << 4;
+        let mode = vxrm & 7;
+        let (want, flags) = if mode == 7 { (SIGNED_MUL_ROUNDING[0].1, 8) }
+                            else { (SIGNED_MUL_ROUNDING[mode as usize].1, 0) };
+        let (cpu, _, trap) = pie_one("8bc79a1f", |c| {
+            signed_mul_rounding_setup(c);
+            c.write_pie_cfg(cfg);
+        });
+        assert_eq!(trap, Ok(()), "vxrm={vxrm}");
+        assert_eq!(l16(cpu.q[4]).map(|v| v as i16), want, "vxrm={vxrm}");
+        assert_eq!(cpu.pie_cfg, cfg | flags, "vxrm={vxrm}");
+    }
+}
+
+#[test]
+fn p4_pie_vmul_s16_rounding_exception_clears_on_cfg_read() {
+    // Write CFG from s1, multiply with SAR=2, read CFG into a0 then a1,
+    // write SAR=0, multiply exactly, and read CFG into a2.
+    let program = asm("9080a01b 8bc79a1f 8080211b 8080219b 90c0201b 8bc79a1f 8080221b");
+    let (mut cpu, mut ram) = machine_on(Cpu::new_esp32p4_rev3(), &program, "esp.movx.w.cfg s1");
+    cpu.write_csr(csr::MEXT_PIE_STATUS, 1);
+    signed_mul_rounding_setup(&mut cpu);
+    cpu.x[9] = 0x70;
+    for _ in 0..7 { step(&mut cpu, &mut ram).unwrap(); }
+    assert_eq!(l16(cpu.q[4]).map(|v| v as i16), SIGNED_MUL_ROUNDING[0].1);
+    assert_eq!(&cpu.x[10..13], &[0x78, 0x70, 0x70]);
 }
 
 #[test]
@@ -1085,7 +1122,7 @@ fn pie_moves_to_and_from_general_registers() {
     let (cpu, _, _) = pie_one("9082201b", |c| c.x[12] = 0xffff_ffff);
     assert_eq!(cpu.pie_cfg, 0x1f3);
     let (cpu, _, _) = pie_one("8080229b", |c| c.pie_cfg = 0x1ff);
-    assert_eq!((cpu.x[13], cpu.pie_cfg), (0x1ff, 0x1fb), "reading CFG clears vxsat");
+    assert_eq!((cpu.x[13], cpu.pie_cfg), (0x1ff, 0x1f3), "reading CFG clears vxsat and rm_exc");
 }
 
 /// The .ip loads and stores (TRM 4.7.2.312, 4.7.2.318, 4.7.2.285, 4.7.2.274): force-aligned

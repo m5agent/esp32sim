@@ -1197,6 +1197,13 @@ results with FLOOR, whereas count 0 left the products unshifted. The vendor mode
 trapped on the explicit FLOOR encoding, so the explicit rounding forms use the
 assembler and TRM as their references.
 
+For an inexact UNNECESSARY multiply, consecutive `esp.movx.r.cfg` reads returned
+`0x78` then `0x70` in esp-emu v1.6.0. The first read clears `CFG.rm_exc` and
+`CFG.vxsat` after returning their values. The TRM defines rounding modes 0–7.
+For dynamic multiply rounding, esp32sim uses the low three bits of `CFG.vxrm`,
+matching esp-emu's arithmetic for settings 8–15. esp32sim retains the full
+four-bit field on CFG readback, as specified in TRM Register 4.1.
+
 The TRM's SAR section gives the vector shift count as five bits (§4.4.1.3.1), while
 the `esp.vsl.u32`/`esp.vsl.s32` operation listings (§4.7.2.354–355) show `SAR[5:0]`.
 The model keeps all six bits in SAR (§4.7.2.244) and uses `SAR[4:0]` for these

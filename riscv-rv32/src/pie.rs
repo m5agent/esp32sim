@@ -116,7 +116,8 @@ fn clamp_s16(cpu: &mut Cpu, v: i64, sat: bool) -> u32 {
 /// esp.vmul.s16/u16 (TRM 4.7.2.147/155): shift each 32-bit lane product right by SAR[5:0],
 /// round per TRM Table 4.4-4, then saturate or keep the low 16 bits.
 fn vmul16(cpu: &mut Cpu, x: u128, y: u128, signed: bool, sat: bool, rm: u32) -> u128 {
-    let rm = if rm == RM_DYN { (cpu.pie_cfg >> 4) & 0xf } else { rm };
+    // TRM Table 4.4-3 defines vxrm 0–7. esp-emu v1.6.0 aliases 8–15 to 0–7.
+    let rm = if rm == RM_DYN { (cpu.pie_cfg >> 4) & 7 } else { rm };
     let (a, b, s) = (lanes16(x), lanes16(y), cpu.pie_sar & 0x3f);
     let mut out = [0u32; 8];
     for k in 0..8 {
@@ -124,10 +125,10 @@ fn vmul16(cpu: &mut Cpu, x: u128, y: u128, signed: bool, sat: bool, rm: u32) -> 
         // Round the magnitude. Negating it swaps FLOOR and CEILING; the other modes
         // are symmetric (HALF_UP ties away from zero, HALF_DOWN ties toward zero).
         let magnitude_rm = if p < 0 {
-            match rm { 0 | 7..=15 => 1, 1 => 0, _ => rm }
+            match rm { 0 | RM_DYN => 1, 1 => 0, _ => rm }
         } else { rm };
         let (magnitude, inexact) = round_shr(p.unsigned_abs(), s, magnitude_rm);
-        if rm >= RM_DYN && inexact { cpu.pie_cfg |= CFG_RM_EXC; }
+        if rm == RM_DYN && inexact { cpu.pie_cfg |= CFG_RM_EXC; }
         let v = if p < 0 { -(magnitude as i64) } else { magnitude as i64 };
         out[k] = if signed { clamp_s16(cpu, v, sat) } else { clamp(cpu, v, 0xffff, sat) };
     }

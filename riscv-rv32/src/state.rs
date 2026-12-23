@@ -280,8 +280,8 @@ impl Cpu {
     /// CFG as written by esp.movx.w.cfg: vxsat_en (8), vxrm (7:4), mis_ld (1) and mis_st (0) are
     /// writable; rm_exc (3) and vxsat (2) are read-only; 31:9 are reserved (ESP32-P4 TRM, Register 4.1).
     pub fn write_pie_cfg(&mut self, v: u32) { self.pie_cfg = (v & 0x1f3) | (self.pie_cfg & 0xc); }
-    /// CFG as esp.movx.r.cfg reads it: reading clears vxsat (ESP32-P4 TRM 4.4.4).
-    pub fn read_pie_cfg(&mut self) -> u32 { let v = self.pie_cfg; self.pie_cfg &= !4; v }
+    /// Read CFG and clear vxsat and rm_exc, as observed in esp-emu v1.6.0 (P4 rev 3.1).
+    pub fn read_pie_cfg(&mut self) -> u32 { let v = self.pie_cfg; self.pie_cfg &= !0xc; v }
     /// FS = Off: every F instruction and FP CSR access is illegal (privileged ISA v1.13,
     /// "Extension Context Status in mstatus Register").
     #[inline(always)]
