@@ -2065,3 +2065,37 @@
     2030:	4584029f          	.insn	4, 0x4584029f
     2034:	4984029f          	.insn	4, 0x4984029f
     2038:	5184029f          	.insn	4, 0x5184029f
+    203c:	1280201b          	esp.vzip.8	q0,q4
+    2040:	3280201b          	esp.vzip.8	q1,q4
+    2044:	5280201b          	esp.vzip.8	q2,q4
+    2048:	7280201b          	esp.vzip.8	q3,q4
+    204c:	9280201b          	esp.vzip.8	q4,q4
+    2050:	b280201b          	esp.vzip.8	q5,q4
+    2054:	d280201b          	esp.vzip.8	q6,q4
+    2058:	f280201b          	esp.vzip.8	q7,q4
+    205c:	2280201b          	esp.vzip.8	q1,q0
+    2060:	2680201b          	esp.vzip.8	q1,q1
+    2064:	2a80201b          	esp.vzip.8	q1,q2
+    2068:	2e80201b          	esp.vzip.8	q1,q3
+    206c:	3680201b          	esp.vzip.8	q1,q5
+    2070:	3a80201b          	esp.vzip.8	q1,q6
+    2074:	3e80201b          	esp.vzip.8	q1,q7
+    2078:	0280209b          	.insn	4, 0x0280209b
+    207c:	0280211b          	esp.vsadds.u8	q0,q0,s0,trunc
+    2080:	0280221b          	.insn	4, 0x0280221b
+    2084:	0280241b          	esp.vsmulas.u8.qacc	q0,q0,0,trunc
+    2088:	0280281b          	.insn	4, 0x0280281b
+    208c:	0280301b          	.insn	4, 0x0280301b
+    2090:	0280001b          	.insn	4, 0x0280001b
+    2094:	0280601b          	esp.slcxxp.2q	q0,q2,s0,s8
+    2098:	0280a01b          	esp.vcmulas.s8.qacc.l	q0,q0,trunc
+    209c:	0281201b          	esp.vzip.32	q0,q0
+    20a0:	0282201b          	esp.vzip.16	q0,q0
+    20a4:	0284201b          	esp.vunzip.8	q0,q0
+    20a8:	0288201b          	.insn	4, 0x0288201b
+    20ac:	0290201b          	.insn	4, 0x0290201b
+    20b0:	02a0201b          	esp.vmulas.u8.xacc	q0,q0,trunc
+    20b4:	02c0201b          	.insn	4, 0x02c0201b
+    20b8:	0200201b          	esp.max.u8.a	q2,s0
+    20bc:	0380201b          	.insn	4, 0x0380201b
+    20c0:	0080201b          	esp.movi.8.a	q0,s0,0

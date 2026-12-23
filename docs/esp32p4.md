@@ -1181,8 +1181,8 @@ also covers vector zero, signed 32-bit add/subtract and right shift, widening si
 FreeRTOS can save and restore these tasks through the guest's Q, QACC, UA_STATE,
 XACC, SAR, SAR_BYTE, and FFT_BIT_WIDTH register transfers. Unimplemented encodings
 still trap. On rev ≥ 3, the core uses the Xespv2p2 subset, including the vector load, broadcast,
-signed 16-bit lane equality and bitwise NOT encodings. Both revisions' PIE state is controlled
-by `mext_pie_status` and reflected in `mstatus.XS`.
+signed 16-bit lane equality, bitwise NOT and byte lane-interleave encodings. Both revisions' PIE
+state is controlled by `mext_pie_status` and reflected in `mstatus.XS`.
 See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.

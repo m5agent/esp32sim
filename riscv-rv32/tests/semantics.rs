@@ -857,6 +857,16 @@ fn pie_vext_u8_widens_both_halves() {
     assert_eq!(l16(cpu.q[5]), [0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff]);
 }
 
+/// esp.vzip.8 q0,q1 (TRM 4.7.2.253): interleave the bytes of q1:q0, x0 y0 x1 y1 ...
+#[test]
+fn pie_vzip_8_interleaves_bytes() {
+    let (cpu, _, t) = pie_one("0680201b", |c| { c.q[0] = qb(|k| k as u8); c.q[1] = qb(|k| 16 + k as u8); });
+    assert_eq!(t, Ok(()));
+    let bytes: Vec<u8> = (0..16u8).flat_map(|k| [k, 16 + k]).collect();
+    assert_eq!(cpu.q[0], u128::from_le_bytes(bytes[..16].try_into().unwrap()));
+    assert_eq!(cpu.q[1], u128::from_le_bytes(bytes[16..].try_into().unwrap()));
+}
+
 /// esp.vunzip.8 q0,q1 (TRM 4.7.2.254): the even bytes of q1:q0 to q0, the odd to q1.
 #[test]
 fn pie_vunzip_8_splits_even_and_odd_bytes() {

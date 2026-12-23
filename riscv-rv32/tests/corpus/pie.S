@@ -2071,3 +2071,38 @@ esp.notq q5,q7
 .insn 4, 0x4584029f
 .insn 4, 0x4984029f
 .insn 4, 0x5184029f
+# esp.vzip.8 operand fields and fixed-bit boundaries
+esp.vzip.8 q0,q4
+esp.vzip.8 q1,q4
+esp.vzip.8 q2,q4
+esp.vzip.8 q3,q4
+esp.vzip.8 q4,q4
+esp.vzip.8 q5,q4
+esp.vzip.8 q6,q4
+esp.vzip.8 q7,q4
+esp.vzip.8 q1,q0
+esp.vzip.8 q1,q1
+esp.vzip.8 q1,q2
+esp.vzip.8 q1,q3
+esp.vzip.8 q1,q5
+esp.vzip.8 q1,q6
+esp.vzip.8 q1,q7
+.insn 4, 0x0280209b
+.insn 4, 0x0280211b
+.insn 4, 0x0280221b
+.insn 4, 0x0280241b
+.insn 4, 0x0280281b
+.insn 4, 0x0280301b
+.insn 4, 0x0280001b
+.insn 4, 0x0280601b
+.insn 4, 0x0280a01b
+.insn 4, 0x0281201b
+.insn 4, 0x0282201b
+.insn 4, 0x0284201b
+.insn 4, 0x0288201b
+.insn 4, 0x0290201b
+.insn 4, 0x02a0201b
+.insn 4, 0x02c0201b
+.insn 4, 0x0200201b
+.insn 4, 0x0380201b
+.insn 4, 0x0080201b

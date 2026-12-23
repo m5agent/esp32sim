@@ -216,6 +216,37 @@ fn p4_pie_compare_and_not_match_the_interpreter() {
     }
 }
 
+#[test]
+fn p4_pie_vzip8_matches_the_interpreter() {
+    for (mut compiled, mut oracle, zip) in [
+        (Cpu::new_esp32p4(), Cpu::new_esp32p4(), 0x0680_005f_u32),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x0680_201b_u32),
+    ] {
+        let mut bus = TestBus::new();
+        for (k, word) in [zip, j_type(0, -4)].into_iter().enumerate() {
+            bus.ram[0x200 + k * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut oracle_bus = bus.clone();
+        for cpu in [&mut compiled, &mut oracle] {
+            cpu.pc = CODE;
+            cpu.set_pie_state(1);
+            cpu.q[0] = u128::from_le_bytes(std::array::from_fn(|k| k as u8));
+            cpu.q[1] = u128::from_le_bytes(std::array::from_fn(|k| 16 + k as u8));
+        }
+        compiled.blocks.set_jit_hot(1);
+        oracle.set_jit(false);
+        assert_eq!(compiled.run(&mut bus, 192), oracle.run(&mut oracle_bus, 192));
+        assert_eq!(state(&compiled), state(&oracle));
+        assert_eq!(compiled.retired_count, 192);
+        let expected: Vec<u8> = (0..16u8).flat_map(|k| [k, 16 + k]).collect();
+        assert_eq!(compiled.q[0], u128::from_le_bytes(expected[..16].try_into().unwrap()));
+        assert_eq!(compiled.q[1], u128::from_le_bytes(expected[16..].try_into().unwrap()));
+        if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert!(compiled.blocks.compiled() > 0);
+        }
+    }
+}
+
 /// Returns the number of `run` calls compared, blocks built and instructions run; `loops` takes
 /// the programs of `loop_insn`.
 fn one(seed: u64, kind: u32, loops: bool) -> (u64, u64, u64) {

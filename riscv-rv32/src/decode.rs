@@ -284,6 +284,7 @@ pub const PIE_FORMS: &[(u32, u32, Op)] = &[
     (0x1fff_fc7f, 0x0184_001f, Op::EspNotq),
     (0xffff_fc7f, 0x0000_101b, Op::EspZeroQ),
     (0xfc87_fc7f, 0x0004_201b, Op::EspVextU8),
+    (0x03ff_ffff, 0x0280_201b, Op::EspVzip8),
     (0x03ff_ffff, 0x0284_201b, Op::EspVunzip8),
     (0x00f7_ffff, 0x0040_211b, Op::EspVzipt8),
     (0x00f7_ffff, 0x0040_251b, Op::EspVunzipt8),

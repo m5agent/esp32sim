@@ -58,6 +58,7 @@ fn p4_revisions_select_their_pie_words() {
         (0x0401_b55f_u32, 0x0741_811f_u32, "esp.vcmp.eq.s16\tq2,q0,q1"),
         (0x4006_22df, 0x4184_029f, "esp.notq\tq5,q2"),
         (0x0202_a43b, 0x0312_841f, "esp.vld.128.ip\tq1,a3,0"),
+        (0xe280_005f, 0xe280_201b, "esp.vzip.8\tq7,q0"),
     ];
     for (legacy, modern, text) in cases {
         for (cpu, word, other) in [(&rev1, legacy, modern), (&rev3, modern, legacy)] {
