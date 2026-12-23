@@ -24,7 +24,8 @@ fn machine_on(mut cpu: Cpu, prog: &[u8], first: &str) -> (Cpu, FlatRam) {
     ram.mem[..prog.len()].copy_from_slice(prog);
     cpu.pc = BASE;
     let mut b = [0u8; 4]; b.copy_from_slice(&ram.mem[..4]);
-    assert_eq!(disasm::format_for(cpu.misa, &decode_for(cpu.misa, BASE, b)).replace('\t', " "), first, "the pasted program does not start with the expected instruction");
+    let isa = cpu.isa();
+    assert_eq!(disasm::format_for(isa, &decode_for(isa, BASE, b)).replace('\t', " "), first, "the pasted program does not start with the expected instruction");
     (cpu, ram)
 }
 
@@ -921,18 +922,82 @@ fn pie_vsl32_shifts_saturates_or_truncates() {
     assert_eq!(t, Ok(()));
     assert_eq!(lanes(cpu.q[4]), [2, 0x7fff_ffff, 0xffff_fffe, 0x8000_0000]);
     assert_eq!(lanes(pie_one("8204301b", set_s).0.q[4]), [2, 0x8000_0000, 0xffff_fffe, 0]); // trunc
-    // SAR[4:0]: SAR = 33 shifts by 1; saturating overflow sets vxsat with vxsat_en
-    assert_eq!(lanes(pie_one("8104301b", |c| { set_u(c); c.pie_sar = 33; }).0.q[4]), [2, 0x8000_0000, 0xffff_ffff, 0xffff_ffff]);
+    // Saturating overflow sets vxsat with vxsat_en.
     let (cpu, _, _) = pie_one("8104301b", |c| { set_u(c); c.pie_cfg = 1 << 8; });
     assert_eq!(cpu.pie_cfg & 4, 4);
-    let (mut cpu, _, _) = pie_one("8104301b", |c| { set_u(c); c.pie_sar = 0; c.pie_cfg = 1 << 8; });
+    let (cpu, _, _) = pie_one("8104301b", |c| { set_u(c); c.pie_sar = 0; c.pie_cfg = 1 << 8; });
     assert_eq!(cpu.pie_cfg & 4, 0, "no overflow with SAR = 0");
-    cpu.pie_cfg = 0x104;
-    assert_eq!((cpu.read_pie_cfg(), cpu.pie_cfg), (0x104, 0x100), "reading CFG clears vxsat");
     // qd == qy: the source is read before the destination is written
     let (cpu, _, t) = pie_one("9104301b", |c| { c.q[4] = pack([1, 2, 3, 4]); c.pie_sar = 1; });
     assert_eq!(t, Ok(()));
     assert_eq!(lanes(cpu.q[4]), [2, 4, 6, 8]);
+}
+
+/// esp.vsl.u32 / esp.vsl.s32 saturating forms use SAR[4:0] at counts 31, 32 and 63.
+/// Espressif esp-emu v1.6.0 on its P4 rev 3.1 model confirmed this for both forms:
+/// SAR=32 shifts by 0 and SAR=63 shifts like SAR=31, while SAR still reads back six bits.
+/// The TRM operation listings (§4.7.2.354-.355) show SAR[5:0]; §4.4.1.3.1 gives five bits.
+#[test]
+fn p4_pie_vsl32_saturating_uses_five_bit_guest_sar() {
+    const INPUT: u128 = 0x0000_0002_ffff_ffff_0000_0000_0000_0001;
+    // movx.w.sar s0; movx.r.sar s1; vsl.{u,s}32 q4,q0,sat
+    for (shift, at_31) in [
+        ("8104301b", 0xffff_ffff_ffff_ffff_0000_0000_8000_0000),
+        ("8304301b", 0x7fff_ffff_8000_0000_0000_0000_7fff_ffff),
+    ] {
+        let program = asm(&format!("90c0201b 80c0209b {shift}"));
+        for (count, want) in [(31, at_31), (32, INPUT), (63, at_31)] {
+            let (mut cpu, mut ram) = machine_on(Cpu::new_esp32p4_rev3(), &program, "esp.movx.w.sar s0");
+            cpu.write_csr(csr::MEXT_PIE_STATUS, 1);
+            cpu.x[8] = count;
+            cpu.q[0] = INPUT;
+            for _ in 0..3 { step(&mut cpu, &mut ram).unwrap(); }
+            assert_eq!(cpu.x[9], count, "SAR readback keeps all six bits");
+            assert_eq!(cpu.q[4], want, "{shift} with SAR={count}");
+        }
+    }
+}
+
+/// esp.vsl.u32 / esp.vsl.s32 truncating forms mask SAR to five bits per TRM §4.4.1.3.1.
+/// Espressif esp-emu v1.6.0 trapped on these encodings, so this is TRM/guest-test evidence
+/// only, unlike the vendor-confirmed saturating forms above.
+#[test]
+fn p4_pie_vsl32_truncating_uses_five_bit_guest_sar() {
+    const INPUT: u128 = 0x0000_0002_ffff_ffff_0000_0000_0000_0001;
+    const AT_31: u128 = 0x0000_0000_8000_0000_0000_0000_8000_0000;
+    // movx.w.sar s0; movx.r.sar s1; vsl.{u,s}32 q4,q0,trunc
+    for shift in ["8004301b", "8204301b"] {
+        let program = asm(&format!("90c0201b 80c0209b {shift}"));
+        for (count, want) in [(31, AT_31), (32, INPUT), (63, AT_31)] {
+            let (mut cpu, mut ram) = machine_on(Cpu::new_esp32p4_rev3(), &program, "esp.movx.w.sar s0");
+            cpu.write_csr(csr::MEXT_PIE_STATUS, 1);
+            cpu.x[8] = count;
+            cpu.q[0] = INPUT;
+            for _ in 0..3 { step(&mut cpu, &mut ram).unwrap(); }
+            assert_eq!(cpu.x[9], count, "SAR readback keeps all six bits");
+            assert_eq!(cpu.q[4], want, "{shift} with SAR={count}");
+        }
+    }
+}
+
+/// With vxsat_en set, an overflowing saturating vsl sets vxsat; a following in-range
+/// saturating vsl leaves it set; the first movx.r.cfg reads 0x104 and clears vxsat, so the
+/// second reads 0x100. Espressif esp-emu v1.6.0's P4 rev 3.1 model showed the same sequence.
+#[test]
+fn p4_pie_vxsat_survives_an_in_range_shift_until_cfg_read() {
+    // movx.w.cfg s1; movx.w.sar s0; vsl.{u,s}32 q4,q0,sat; q4,q1,sat; movx.r.cfg a0, a1
+    for shifts in ["8104301b 8504301b", "8304301b 8704301b"] {
+        let program = asm(&format!("9080a01b 90c0201b {shifts} 8080211b 8080219b"));
+        let (mut cpu, mut ram) = machine_on(Cpu::new_esp32p4_rev3(), &program, "esp.movx.w.cfg s1");
+        cpu.write_csr(csr::MEXT_PIE_STATUS, 1);
+        cpu.x[9] = 0x100;
+        cpu.x[8] = 1;
+        cpu.q[0] = 0x8000_0000;
+        cpu.q[1] = 1;
+        for _ in 0..6 { step(&mut cpu, &mut ram).unwrap(); }
+        assert_eq!(cpu.q[4], 2, "the second shift is in range");
+        assert_eq!((cpu.x[10], cpu.x[11]), (0x104, 0x100), "{shifts}");
+    }
 }
 
 /// esp.movi.32.a (TRM 4.7.2.230), esp.movx.w/r.sar (4.7.2.244/237), esp.movx.w/r.cfg

@@ -1188,6 +1188,17 @@ See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.
 
+The TRM's SAR section gives the vector shift count as five bits (§4.4.1.3.1), while
+the `esp.vsl.u32`/`esp.vsl.s32` operation listings (§4.7.2.354–355) show `SAR[5:0]`.
+The model keeps all six bits in SAR (§4.7.2.244) and uses `SAR[4:0]` for these
+shifts. Espressif esp-emu v1.6.0 on its P4 rev 3.1 model confirmed the five-bit
+behavior for both saturating forms at counts 31, 32 (zero-bit shift) and 63
+(same as 31); it trapped on the truncating forms, which are covered only by the
+TRM and guest tests. When enabled, `CFG.vxsat` remains set after saturation
+through a later in-range shift until `esp.movx.r.cfg` reads and clears it (the
+same model read 0x104 then 0x100), in agreement with the
+[ESP-DL SIMD reference](https://github.com/espressif/esp-dl/blob/d2dcf39c32233a2cbadcb0c1980af7d85e4d979c/tools/agents/skills/esp32p4-pie-simd/references/instructions.md#saturation-status-vxsat).
+
 ## Audio PLL calibration
 
 The P4 analog I2C master completes APLL calibration immediately when CAL_START is

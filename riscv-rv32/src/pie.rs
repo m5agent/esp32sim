@@ -86,8 +86,10 @@ fn store128<B: Bus>(cpu: &Cpu, bus: &mut B, ad: u32, v: u128) -> Result<(), u32>
     Ok(())
 }
 
-/// Saturate `v` to `max` when `sat`, else keep the low bits (TRM 4.4.4); a clamp sets CFG.vxsat
-/// when CFG.vxsat_en is set.
+/// Saturate `v` to `max` when `sat`, else keep the low bits (TRM 4.4.4).
+/// A clamp sets CFG.vxsat when enabled. It stays set through later in-range shifts until a
+/// CFG read, as documented by Espressif's ESP-DL SIMD reference and observed in esp-emu
+/// v1.6.0's rev ≥ 3 P4 model.
 fn clamp(cpu: &mut Cpu, v: i64, max: i64, sat: bool) -> u32 {
     if !sat { return (v & max) as u32; }
     let c = v.clamp(0, max);
@@ -288,8 +290,10 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         }
         // TRM 4.4.1.3.1: vector shifts use the low five bits of SAR.
         EspVsrS32 => cpu.q[q10] = map32(|k| lane32(q(q26), k) >> (cpu.pie_sar & 31)),
-        // TRM 4.7.2.354-.355: per 32-bit lane left shift by SAR[4:0]; sat clamps to the
-        // signed/unsigned 32-bit range (TRM 4.4.4), trunc keeps the low 32 bits.
+        // SAR[4:0] per TRM 4.4.1.3.1; the operation listings in 4.7.2.354-.355 show
+        // SAR[5:0]. Espressif's esp-emu v1.6.0 P4 rev 3.1 model confirmed SAR[4:0]
+        // for both sat forms at 31/32/63 (and trapped on trunc, covered by TRM/tests).
+        // sat clamps to the signed/unsigned 32-bit range; trunc keeps the low 32 bits.
         EspVslU32 => {
             let (x, s, sat) = (q(q26), cpu.pie_sar & 31, pie_sat(i.op, w));
             let mut out = 0u128;
