@@ -277,6 +277,12 @@ stock firmware's panel-ID fallback. UIFlow2 v2.5.4 skips the DSI ID read
 when the GT911 answers its I2C probe.
 The P4 launcher defaults to 16 MiB flash and 32 MiB PSRAM for either profile.
 
+The ST7123 model accepts a trailing DCS parameter on reset, sleep and display
+on/off commands, as used by the esp-bsp Tab5 initialization table for sleep-out
+and display-on. DCS Get Display ID (`0x04`) returns the model ID `71 23 00`.
+The first two bytes match the existing vendor ID read (`0xf4`), and the third
+byte is a fixed placeholder.
+
 | Device | Emulator path |
 | --- | --- |
 | 720 × 1280 display | MIPI-DSI DBI command and RX FIFO, and DPI scanout through DW-GDMA from guest memory. Scanout is paced at 60 Hz on the virtual clock. |

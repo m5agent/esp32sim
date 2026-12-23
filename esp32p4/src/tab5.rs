@@ -17,6 +17,8 @@ const INT: u8 = 23;
 const BACKLIGHT: u8 = 22;
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 1280;
+// The modeled display ID starts with the existing vendor ID; the third byte is a fixed placeholder.
+const ST7123_ID: [u8; 3] = [0x71, 0x23, 0x00];
 type Points = Arc<Mutex<[TouchState; 5]>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,16 +414,22 @@ impl BoardModel for Tab5 {
         let was_visible = self.visible();
         match data {
             [0xff, 0x98, 0x81, page] if self.active_panel() == Panel::Ili9881c => self.page = *page,
-            [0x01] if self.page == 0 => { self.sleeping = true; self.on = false; }
-            [0x10] if self.page == 0 => self.sleeping = true,
-            [0x11] if self.page == 0 => self.sleeping = false,
-            [0x28] if self.page == 0 => self.on = false,
-            [0x29] if self.page == 0 => self.on = true,
+            // The esp-bsp ST7123 init table sends SLPOUT and DISPON with a
+            // dummy parameter. The modeled no-parameter DCS commands use only the opcode.
+            [cmd, rest @ ..] if self.page == 0 && (rest.is_empty() ||
+                matches!(dtype, 0x15 | 0x39) && self.active_panel() == Panel::St7123) => match cmd {
+                    0x01 => { self.sleeping = true; self.on = false; }
+                    0x10 => self.sleeping = true,
+                    0x11 => self.sleeping = false,
+                    0x28 => self.on = false,
+                    0x29 => self.on = true,
+                    _ => {}
+                },
             _ => {}
         }
         if self.visible() != was_visible { self.version += 1; }
     }
-    fn dsi_read(&mut self, channel: u8, _dtype: u8, request: &[u8], _len: usize) -> Vec<u8> {
+    fn dsi_read(&mut self, channel: u8, dtype: u8, request: &[u8], _len: usize) -> Vec<u8> {
         if channel != 0 || !self.powered { return Vec::new(); }
         self.reads += 1;
         match (self.active_panel(), self.page, request) {
@@ -429,7 +437,8 @@ impl BoardModel for Tab5 {
             (Panel::Ili9881c, 1, [1]) => vec![0x81],
             (Panel::Ili9881c, 1, [2]) => vec![0x0c],
             // Vendor ID probe used by M5GFX 0.2.30 in Tab5 board discovery.
-            (Panel::St7123, 0, [0xf4]) => vec![0x71, 0x23],
+            (Panel::St7123, 0, [0xf4]) => ST7123_ID[..2].to_vec(),
+            (Panel::St7123, 0, [0x04]) if dtype == 0x06 => ST7123_ID.to_vec(),
             (Panel::Ili9881c, 0, [0xf4]) => vec![0, 0],
             (Panel::St7123, 0, [0..=2]) => vec![0],
             (_, 0, [0x0a]) => vec![0x08 | (u8::from(!self.sleeping) << 4) | (u8::from(self.on) << 2)],
@@ -501,6 +510,62 @@ mod tests {
             assert!(!other.start(false));
             assert_eq!(board.active_panel() == Panel::St7123, first == 0x55);
         }
+    }
+
+    #[test]
+    fn st7123_dcs_short_writes_control_display_with_or_without_parameter() {
+        for (dtype, parameter) in [(0x05, 0), (0x15, 0), (0x15, 0xa5)] {
+            let mut dsi = crate::dsi::Dsi::default();
+            let mut panel = Tab5::new(Panel::St7123);
+            dsi.write(0x04, 1); // power up
+            let mut send = |panel: &mut Tab5, cmd: u32| {
+                dsi.write(0x6c, dtype | cmd << 8 | parameter << 16);
+                dsi.deliver(panel, 0);
+            };
+            let pixels = [0x00, 0xf8].repeat((WIDTH * HEIGHT) as usize);
+            panel.dsi_frame(WIDTH, HEIGHT, 2, &pixels);
+
+            send(&mut panel, 0x11);
+            assert!(!panel.sleeping);
+            assert_eq!(panel.display().unwrap().2[0], 0);
+            send(&mut panel, 0x29);
+            assert!(panel.on);
+            assert_eq!(panel.display().unwrap().2[0], 0xf800);
+            send(&mut panel, 0x10);
+            assert!(panel.sleeping && panel.on);
+            assert_eq!(panel.display().unwrap().2[0], 0);
+            send(&mut panel, 0x11);
+            assert_eq!(panel.display().unwrap().2[0], 0xf800);
+            send(&mut panel, 0x28);
+            assert!(!panel.sleeping && !panel.on);
+            assert_eq!(panel.display().unwrap().2[0], 0);
+            send(&mut panel, 0x29);
+            send(&mut panel, 0x01);
+            assert!(panel.sleeping && !panel.on);
+            assert_eq!(panel.display().unwrap().2[0], 0);
+        }
+    }
+
+    #[test]
+    fn st7123_dcs_display_id_reaches_the_host_receive_fifo() {
+        let mut dsi = crate::dsi::Dsi::default();
+        let mut panel = Tab5::new(Panel::St7123);
+        dsi.write(0x04, 1); // power up
+        dsi.write(0x08, 1 << 8); // timeout clock divider
+        dsi.write(0x2c, 1 << 2); // enable BTA
+        dsi.write(0x78, 64); // LP receive timeout
+        dsi.write(0x6c, 0x0337); // maximum return packet size: 3
+        dsi.deliver(&mut panel, 0);
+        assert_eq!(dsi.read(0x74) & 0x50, 0x10);
+        dsi.write(0x6c, 0x0406); // DCS read: Get Display ID
+        dsi.deliver(&mut panel, 0);
+        assert_eq!(dsi.read(0x74) & 0x50, 0x50);
+        dsi.advance(&mut panel, dsi.next_deadline().unwrap());
+        assert_eq!(dsi.read(0x74) & 0x50, 0);
+        assert_eq!(dsi.read(0x70), 0x0000_2371);
+        assert_eq!(dsi.read(0x74) & 0x50, 0x10);
+        assert_eq!(dsi.read(0xc0), 0);
+        assert_eq!(panel.dsi_read(0, 0x06, &[0x04], 3), [0x71, 0x23, 0x00]);
     }
 
     #[test]
