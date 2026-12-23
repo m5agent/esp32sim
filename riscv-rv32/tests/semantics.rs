@@ -926,8 +926,8 @@ fn pie_usar_and_src_q_rebuild_a_misaligned_load() {
 }
 
 /// PIE starts Off: the instruction is illegal and EXT_ILL.PIE says why (TRM 2.7.2.3); once
-/// enabled, an executed PIE instruction makes the state Dirty and mstatus.XS/SD follow. The P4
-/// core, without `ISA_PIE`, decodes the same word as an ordinary illegal instruction.
+/// enabled, an executed PIE instruction makes the state Dirty and mstatus.XS/SD follow. The
+/// legacy P4 core decodes this Xespv2p2 word as an ordinary illegal instruction.
 #[test]
 fn pie_is_lazily_enabled_like_the_fpu() {
     let mut cpu = Cpu::new_esp32s31();
@@ -952,7 +952,7 @@ fn pie_is_lazily_enabled_like_the_fpu() {
     cpu.reset();
     assert_eq!((cpu.pie_state, cpu.q, cpu.has_pie()), (0, [0; 8], true));
 
-    let mut p4 = Cpu::new_esp32p4_rev3();
+    let mut p4 = Cpu::new_esp32p4();
     p4.pc = BASE; p4.mtvec = BASE + 0x100;
     assert_eq!(step(&mut p4, &mut ram), Err(Trap::Exception(2)));
     assert_eq!(p4.ext_ill & 4, 0);
