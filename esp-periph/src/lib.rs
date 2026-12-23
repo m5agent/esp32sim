@@ -28,6 +28,7 @@ pub mod aes;
 pub mod rsa;
 pub mod gdma;
 pub mod dma2d;
+pub mod jpeg;
 pub mod ppa;
 pub mod i2s;
 pub mod rmt;

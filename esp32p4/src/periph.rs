@@ -30,7 +30,8 @@ pub mod src {
     pub const DSI_BRIDGE: usize = 86;
     // ESP-IDF v5.5.5 soc/esp32p4/include/soc/interrupts.h: ETS_DSI_INTR_SOURCE.
     pub const DSI_HOST: usize = 88;
-    // IDF v5.4.1/v5.5.4 soc/interrupts.h: DMA2D RX0/1 and TX0/1/2 on rev < 3.
+    // IDF v5.4.1/v5.5.4 soc/interrupts.h: JPEG, PPA, DMA2D RX0/1 and TX0/1/2 on rev < 3.
+    pub const JPEG: usize = 95;
     pub const PPA: usize = 96;
     // IDF v5.5.5 soc/esp32p4/include/soc/interrupts.h: ETS_ISP_INTR_SOURCE.
     pub const ISP: usize = 100;
@@ -655,6 +656,7 @@ pub struct Peripherals {
     pub dw_dma: crate::dw_dma::DwDma,
     pub csi: crate::csi::Csi,
     pub(crate) isp: crate::isp::Isp,
+    pub jpeg: esp_periph::jpeg::Jpeg,
     pub dma2d: esp_periph::dma2d::Dma2d,
     pub ppa: esp_periph::ppa::Ppa,
     pub uart: [Uart; 6],
@@ -746,6 +748,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x500a1 "ISP" optional (isp) => [src::ISP];
     0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
+    0x50086 "JPEG" optional (jpeg) => [src::JPEG];
     0x50087 "PPA" (ppa) => [src::PPA];
     0x50088 "DMA2D" (dma2d) => [src::DMA2D_IN_CH0, src::DMA2D_IN_CH0 + 1, NO_SOURCE,
                                 src::DMA2D_OUT_CH0, src::DMA2D_OUT_CH0 + 1, src::DMA2D_OUT_CH0 + 2];
@@ -853,7 +856,7 @@ impl Peripherals {
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
             aes: Aes::new(), sha: ShaP4::default(), intmtx: IntMatrix { dma2d_rx2_map: (wafer.0 >= 3).then_some([0; 2]), ..IntMatrix::new() }, clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-            csi: crate::csi::Csi::new(), isp: Default::default(), dsi: Default::default(), dw_dma: Default::default(), dma2d: Default::default(), ppa: esp_periph::ppa::Ppa::for_p4(wafer.0), adc: Default::default(),
+            csi: crate::csi::Csi::new(), isp: Default::default(), dsi: Default::default(), dw_dma: Default::default(), jpeg: Default::default(), dma2d: Default::default(), ppa: esp_periph::ppa::Ppa::for_p4(wafer.0), adc: Default::default(),
             spi2: GpSpi::new(), i2c0: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4], dma2d_rx2_pending: false,
         }
@@ -909,6 +912,9 @@ impl Peripherals {
         if addr == 0x500e_6018 { self.csi.set_clocks(v); }
         if addr == 0x500e_60c0 {
             self.csi.set_reset(v);
+            // ESP-IDF v5.5.4 hw_ver1/soc/hp_sys_clkrst_reg.h: RST_EN_JPEG.
+            self.jpeg.set_reset(v & (1 << 30) != 0);
+            Dispatch::refresh_optional(self, esp_periph::jpeg::BLOCK);
             if v & (1 << 29) != 0 {
                 self.isp.reset();
                 Dispatch::refresh_optional(self, crate::isp::BLOCK);

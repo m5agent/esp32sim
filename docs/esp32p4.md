@@ -1213,12 +1213,33 @@ last value. The sharpen filter, D-PHY electrical timing and JPEG encoding
 remain open. See the [ESP32-P4 rev 1.3 TRM, chapters 5, 34 and 38](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 and the [ESP-IDF v5.5.5 CSI driver](https://github.com/espressif/esp-idf/blob/b774170ff46c393eeb5e495ea37936038d3f4f4f/components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c).
 
+## JPEG decoding
+
+The JPEG codec at `0x50086000` decodes one sequential baseline scan. The
+guest loads the SOF0 dimensions and sampling factors, DQT coefficients, DHT
+tables and DRI interval, as the ESP-IDF v5.5.4 driver does. DMA2D peripheral
+selection 0 carries the SOS marker, entropy bytes and EOI through a 1D TX
+descriptor chain. The codec decodes that scan using the programmed tables.
+The DMA2D RX channel writes the MCU-padded picture to the guest's 2D
+multiple-block descriptor, updates ownership and asserts RX SUC_EOF. JPEG
+source 95 reports DONE and decoder errors through the raw, enable, status
+and clear registers. Use `--debug jpeg,dma2d` to see decode and descriptor
+completion.
+
+The input supports grayscale and YCbCr 4:4:4, 4:2:2 and 4:2:0, including
+restart markers. Supported output is grayscale, packed 4:4:4 and DMA2D
+RGB565/RGB888. Sampling expansion uses nearest-neighbor chroma and the
+DMA2D matrix programmed by the guest. Encoding, multiple or progressive
+scans, non-FIFO table loading, native subsampled YCbCr output and cycle
+timing are outside this model. See [ESP32-P4 rev 1.3 TRM, chapter 33](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
+and [ESP-IDF v5.5.4 JPEG decode](https://github.com/espressif/esp-idf/blob/v5.5.4/components/esp_driver_jpeg/jpeg_decode.c).
+
 ## Not there yet
 
 - **Core P4X**: Ethernet EMAC/IP101GRI, the optional ESP32-C6 radio sidecar,
-  USB host, CSI camera, JPEG, SPI microSD, audio PCM and IMU motion are outside
-  the board model. USB PHY eFuse programming and CST3530 firmware updates
-  are not modelled.
+  USB host, CSI camera, SPI microSD, audio PCM and IMU motion are outside
+  the board model. JPEG decoding on this board still needs a firmware run.
+  USB PHY eFuse programming and CST3530 firmware updates are not modelled.
 
 - **Rev ≥ 3 beyond hello_world and ESP-Hosted**: its register-layout differences and 400 MHz
   ("Revisions").

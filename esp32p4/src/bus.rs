@@ -420,7 +420,12 @@ impl SocBus {
             crate::dw_dma::BLOCK => self.schedule_dsi(),
             crate::csi::BLOCK => self.periph.csi.schedule(self.cycles),
             0x500e6 if matches!(a & 0xfff, 0x18 | 0xc0) => self.periph.csi.schedule(self.cycles),
+            esp_periph::jpeg::BLOCK if self.periph.jpeg.pending() => self.run_jpeg(),
             // IDF v5.4.1/v5.5.4 soc/reg_base.h, DR_REG_PPA_BASE / DR_REG_DMA2D_BASE.
+            0x50088 if self.periph.jpeg.pending() => {
+                self.run_jpeg();
+                self.run_dma2d();
+            }
             0x50087 | 0x50088 => self.run_dma2d(),
             // AES can be triggered before or after the two AXI-GDMA links start.
             0x5008a => {
@@ -450,6 +455,13 @@ impl SocBus {
             Some(i) => { if self.ena_latency.on_write(old_ena, self.periph.uart[i].int_ena) { self.irq_dirty = true; } else { self.uart_busy = true; } }
             None => self.irq_dirty = true,
         }
+    }
+
+    #[cold]
+    fn run_jpeg(&mut self) {
+        let mut memory = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        self.periph.dma2d.service_jpeg(&mut self.periph.jpeg, &mut memory);
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, esp_periph::jpeg::BLOCK);
     }
 
     #[cold]
