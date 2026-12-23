@@ -207,7 +207,7 @@ fn cores_without_zb_zc_reject_them_and_older_code_decodes_the_same() {
 fn s31_pie_decoder_matches_corpus() {
     let n = check(&corpus(&["pie.dis"]), S31);
     assert!(n >= 1600, "only {} corpus cases — the corpus file is incomplete", n);
-    let subset = ["esp.vmul.u16", "esp.vmul.u16.ld.incp", "esp.vadd.u16", "esp.vadd.u16.ld.incp", "esp.vsub.u16", "esp.vsub.s16", "esp.vsub.u8",
+    let subset = ["esp.vmul.u16", "esp.vmul.s16", "esp.vmul.u16.ld.incp", "esp.vadd.u16", "esp.vadd.s16", "esp.vadd.u16.ld.incp", "esp.vsub.u16", "esp.vsub.s16", "esp.vsub.u8",
         "esp.vmin.u16", "esp.vcmp.eq.u16", "esp.vcmp.eq.s16", "esp.andq", "esp.orq", "esp.xorq", "esp.notq", "esp.zero.q", "esp.vext.u8", "esp.vunzip.8",
         "esp.vzip.8", "esp.vzipt.8", "esp.vunzipt.8", "esp.src.q", "esp.vld.128.ip", "esp.vst.128.ip", "esp.vldbc.16.ip", "esp.ld.128.usar.ip",
         "esp.movx.w.sar", "esp.movx.r.sar", "esp.movx.w.cfg", "esp.movx.r.cfg", "esp.movi.32.a", "esp.vsl.u32", "esp.vsl.s32"];
