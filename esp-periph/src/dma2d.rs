@@ -223,10 +223,16 @@ impl Dma2d {
                 }
                 row * rows
             } else {
-                let n = d.size().min(data.len() - pos);
+                let capacity = d.size();
+                // TRM §6.4.9 requires nonzero 1D SIZE. RX LENGTH is written back by DMA.
+                if capacity == 0 {
+                    self.inp[ch].desc = addr;
+                    return Err(Fault::Prohibited);
+                }
+                let n = capacity.min(data.len() - pos);
                 mem.write(d.buf, &data[pos..pos + n])?;
                 pos += n;
-                d.size()
+                capacity
             };
 
             let last = pos >= data.len();

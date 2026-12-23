@@ -1769,6 +1769,63 @@ mod tests {
         }
     }
 
+    fn check_dma2d_zero_size_rx(tx_fault: bool) {
+        let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+        let tx = 0x5008_8000;
+        let rx = 0x5008_8500;
+        let head = 0x4ff0_1000;
+        let tail = head + 24;
+        let dest = 0x4ff0_1040;
+        let next = dest + 24;
+        let src = 0x4ff0_2000;
+        let dst = 0x4ff0_3000;
+        let (tx_link, rx_link, tx_raw) = if tx_fault { (tail, 0, 7) } else { (0, next, 0xb) };
+        let invalid_rx = [0x8000_0000, 0, 0, dst, rx_link];
+        let valid_rx = [0x8000_0004, 0, 0, dst + 4, 0];
+        for (addr, desc) in [
+            (head, [0xc001_0004, 0, 0, src, tx_link]),
+            (tail, [0x0001_0004, 0, 0, src, 0]), // CPU-owned successor.
+            (dest, invalid_rx),
+            (next, valid_rx),
+        ] {
+            for (i, word) in desc.into_iter().enumerate() {
+                b.write32(addr + i as u32 * 4, word).unwrap();
+            }
+        }
+        b.write32(src, 0x1122_3344).unwrap();
+        b.write32(dst, 0xdead_beef).unwrap();
+        b.write32(dst + 4, 0xfeed_face).unwrap();
+        for (off, value) in [(0, 0x11), (0x38, 4), (0x20, head), (0x1c, 1 << 21)] {
+            b.write32(tx + off, value).unwrap();
+        }
+        for (off, value) in [(0, 0x11), (8, 8), (0x20, dest), (0x1c, 1 << 22)] {
+            b.write32(rx + off, value).unwrap();
+        }
+        assert_eq!(b.read32(tx + 4).unwrap(), tx_raw);
+        let raw = b.read32(rx + 4).unwrap();
+        let first = std::array::from_fn(|i| b.read32(dest + i as u32 * 4).unwrap());
+        let successor = std::array::from_fn(|i| b.read32(next + i as u32 * 4).unwrap());
+        let data = [b.read32(dst).unwrap(), b.read32(dst + 4).unwrap()];
+        let observed = (raw, first, successor, data);
+        assert_eq!(observed, (8, invalid_rx, valid_rx, [0xdead_beef, 0xfeed_face]), "{observed:08x?}");
+        assert_ne!(b.read32(rx + 0x1c).unwrap() & (1 << 24), 0); // RX parked.
+        assert_eq!(b.read32(rx + 0x28).unwrap(), 0); // No successful EOF descriptor.
+        assert_eq!(b.read32(rx + 0x30).unwrap(), dest);
+        b.periph.refresh_lines();
+        let rx_irq = 1 << (crate::periph::src::DMA2D_IN_CH0 - 96);
+        assert_ne!(b.periph.source_status()[3] & rx_irq, 0);
+    }
+
+    #[test]
+    fn dma2d_zero_size_rx_faults_with_partial_tx_data() {
+        check_dma2d_zero_size_rx(true);
+    }
+
+    #[test]
+    fn dma2d_zero_size_rx_does_not_advance_to_valid_successor() {
+        check_dma2d_zero_size_rx(false);
+    }
+
     #[test]
     fn rev3_dma2d_rx2_completion_reaches_the_configured_clic() {
         let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
