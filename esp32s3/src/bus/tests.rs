@@ -1881,6 +1881,74 @@ fn spi3_routes_come_from_its_matrix_signals() {
     assert_eq!(bus.periph.spi2_pins().sclk, 0, "SPI2 is routed nowhere");
 }
 
+#[test]
+fn cardputer_spi3_routes_mirrored_clock_and_data_by_chip_select() {
+    use esp_periph::sdmmc::{MemStore, SdCard};
+
+    // ESP-IDF v5.5.5 esp32s3 gpio_reg.h, gpio_sig_map.h, io_mux_reg.h and spi_reg.h.
+    const GPIO: u32 = 0x6000_4000;
+    const MUX: u32 = 0x6000_9004;
+    const LCD_DC: u32 = 1 << (34 - 32);
+    const LCD_CS: u32 = 1 << (37 - 32);
+    const SD_CS: u32 = 1 << 12;
+    let transfer = |bus: &mut SocBus, phases, bits: u32| {
+        bus.write32(SPI3 + 0x10, phases).unwrap();
+        bus.write32(SPI3 + 0x1c, bits - 1).unwrap();
+        bus.write32(SPI3, 1 << 24).unwrap();
+        bus.read32(SPI3 + 0x98).unwrap()
+    };
+    let send_cmd0 = |bus: &mut SocBus| {
+        bus.write32(SPI3 + 0x98, 0x40).unwrap();
+        bus.write32(SPI3 + 0x9c, 0x9500).unwrap();
+        transfer(bus, 1 << 27, 48);
+    };
+    for name in ["m5stack-cardputer", "m5stack-cardputer-adv"] {
+        for with_sd in [false, true] {
+            let mut bus = SocBus::new(8 << 20, 0, [0; 6]);
+            bus.board = crate::board::make_board(name).unwrap();
+            if with_sd {
+                bus.board.insert_spi_sd(SdCard::new(Box::new(MemStore(vec![0; 1 << 20]))).unwrap());
+            }
+            bus.attach_board_devices();
+            for (pin, signal) in [(36, 66), (40, 66), (35, 68), (14, 68), (12, 256), (34, 256), (37, 256), (39, 256)] {
+                bus.write32(MUX + 4 * pin, (1 << 12) | (1 << 9)).unwrap();
+                bus.write32(GPIO + 0x554 + 4 * pin, signal).unwrap();
+            }
+            bus.write32(GPIO + 0x154 + 4 * 67, 0x80 | 39).unwrap();
+            bus.write32(SPI3 + 0x20, 0x3f).unwrap(); // Software chip selects.
+            bus.write32(GPIO + 0x04, SD_CS).unwrap();
+            bus.write32(GPIO + 0x20, SD_CS).unwrap();
+            bus.write32(GPIO + 0x30, LCD_CS | LCD_DC).unwrap();
+
+            bus.write32(SPI3 + 0x98, 0x2c).unwrap(); // ST7789 RAMWR, LCD CS low.
+            transfer(&mut bus, 1 << 27, 8);
+            assert_eq!(bus.board.display_frames(), 1, "{name}, SD attached={with_sd}");
+            bus.write32(GPIO + 0x14, LCD_DC).unwrap();
+            let version = bus.board.display_version();
+            bus.write32(SPI3 + 0x98, 0x00f8).unwrap();
+            transfer(&mut bus, 1 << 27, 16);
+            assert_eq!(bus.board.display_version(), version + 1, "{name} pixel write");
+
+            bus.write32(GPIO + 0x14, LCD_CS).unwrap();
+            bus.write32(GPIO + 0x0c, SD_CS).unwrap();
+            send_cmd0(&mut bus);
+            let reply = transfer(&mut bus, 1 << 28, 32);
+            if with_sd {
+                assert!(reply.to_le_bytes().contains(&1), "{name} CMD0 R1 idle: {reply:#x}");
+            } else {
+                assert_eq!(reply, u32::MAX, "{name} empty socket");
+            }
+            send_cmd0(&mut bus); // Leave an unread response queued before the CS rising edge.
+            bus.write32(GPIO + 0x08, SD_CS).unwrap();
+            bus.write32(GPIO + 0x0c, SD_CS).unwrap();
+            assert_eq!(transfer(&mut bus, 1 << 28, 32), u32::MAX, "{name} discarded SD reply");
+            bus.write32(GPIO + 0x08, SD_CS).unwrap();
+            assert_eq!(transfer(&mut bus, 1 << 28, 32), u32::MAX, "{name} deselected MISO");
+            assert_eq!(bus.board.display_frames(), 1, "{name} LCD stays deselected");
+        }
+    }
+}
+
 /// A descriptor fault on SPI3's DMA is recorded in `spi3_dma_fault` and cleared by the next USR
 /// write, as SPI2's is (`assert_dma_fault_and_recovery`): a CPU-FIFO retry reaches the board as host 3.
 #[test]

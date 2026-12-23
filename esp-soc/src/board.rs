@@ -32,13 +32,14 @@ pub struct SpiPins {
 }
 
 impl SpiPins {
-    /// Clock an SPI SD socket. The board must also call deselect on CS rising
-    /// edges between transactions. The return value is None for another bus's pins.
+    /// Clock a selected SPI SD socket. Return None when the clock is unrouted or
+    /// CS is high so the board can try other devices on the same controller.
+    /// The board must also call deselect on CS rising edges between transactions.
     pub fn transfer_sd(self, socket: SpiPins, card: &mut esp_periph::sdmmc::SpiSdCard,
                        tx: &[u8], rx_len: usize, now_ns: u64) -> Option<Vec<u8>> {
         if self.sclk & socket.sclk == 0 { return None; }
+        if self.cs & socket.cs == 0 { card.deselect(); return None; }
         let mut rx = vec![0xff; rx_len];
-        if self.cs & socket.cs == 0 { card.deselect(); return Some(rx); }
         let miso = self.miso.is_some() && self.miso == socket.miso;
         let mosi = self.mosi & socket.mosi != 0;
         for i in 0..tx.len().max(rx_len) {
@@ -337,8 +338,8 @@ mod tests {
         let wrong_mosi = SpiPins { mosi: 0, ..sd };
         assert_eq!(wrong_mosi.transfer_sd(sd, &mut card, &cmd0, 8, 0).unwrap(), [0xff; 8]);
         assert_eq!(sd.transfer_sd(sd, &mut card, &cmd0[..3], 0, 0).unwrap(), []);
-        let deselected = SpiPins { cs: 0, ..sd };
-        assert_eq!(deselected.transfer_sd(sd, &mut card, &[], 1, 0).unwrap(), [0xff]);
+        let deselected = SpiPins { sclk: sd.sclk | lcd.sclk, cs: 1 << 37, ..sd };
+        assert_eq!(deselected.transfer_sd(sd, &mut card, &[], 1, 0), None);
         assert_eq!(sd.transfer_sd(sd, &mut card, &cmd0[3..], 8, 0).unwrap(), [0xff; 8]);
         let wrong_miso = SpiPins { miso: Some(38), ..sd };
         assert_eq!(wrong_miso.transfer_sd(sd, &mut card, &cmd0, 6, 0).unwrap(), [0xff; 6]);
