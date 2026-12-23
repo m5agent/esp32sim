@@ -14,7 +14,7 @@ ESP32-S3 peripheral MMIO reads and writes must be aligned 32-bit accesses. Byte 
 | SPI0/SPI1 (flash controller) | 0x60002000/3000 | full | user commands, JEDEC (size follows `--flash-mb`), read/program/erase, status/QE; `--flash-octal`: a Macronix octal flash, SPI / STR OPI / DTR OPI by its CR2, 16-bit commands |
 | Octal PSRAM (on SPI1 CS1) | — | full | mode registers MR0–MR8 (MR2 density from `--psram-mb`), sync read/write, `--psram-mb` |
 | efuse | 0x60007000 | partial | MAC, chip revision, defaults; `--efuse-regs` loads a dump |
-| RTC_CNTL | 0x60008000 | partial | reset cause, slow-clock time, SW resets, RTC watchdog reset stages, feed and write protection; watchdog interrupt raw status is set but not routed to the CPU ([model](../esp-periph/src/rtc_cntl.rs)) |
+| RTC_CNTL | 0x60008000 | partial | reset cause, slow-clock time, SW resets, RTC watchdog reset stages, feed and write protection; watchdog interrupt raw status is set but not routed to the CPU ([watchdog model](../esp-periph/src/rtc_cntl.rs)). Timer wake from light and deep sleep, GPIO level wake from light sleep, and light-sleep entry rejection by GPIO or a due timer ([sleep model](../esp32s3/src/rtc_sleep.rs)) |
 | systimer | 0x60023000 | full | 2 units, 3 targets, one-shot/periodic |
 | Timer groups 0/1 | 0x6001F000/20000 | partial | timers 0/1 with alarm, auto-reload and interrupts; timer-group watchdog registers are stubs and never fire ([model](../esp-periph/src/timg.rs)) |
 | GPIO / IO_MUX | 0x60004000/9000 | full | out/enable/input, pin matrix in/out selects, edge/level interrupts, strap |
@@ -42,6 +42,18 @@ ESP32-S3 peripheral MMIO reads and writes must be aligned 32-bit accesses. Byte 
 
 CPU-side: full base ISA, FPU (single precision), MAC16, booleans, PIE (all esp-dl/esp-dsp
 ops; FFT/GPIO/s32 corners decode but are not executed).
+
+## ESP32-S3 RTC sleep
+
+Light sleep supports timer and GPIO wake. Deep sleep supports timer wake with a digital reset.
+Requests without a wake source supported by the model leave the cores and APB running, with no
+sleep wake or reject interrupt. A GPIO wake request with no eligible pin can still hold the cores
+until reset or a timer wake.
+
+The GPIO model samples digital input levels and accepts wake configuration from the digital
+GPIO pin registers and the RTC GPIO pin registers. RTC pad input-enable and sleep-mux gating,
+`GPIO_WAKEUP_FILTER`, and pad synchronization are unmodeled. Each rejection replaces
+`SLP_REJECT_CAUSE` with the active reject sources from that entry attempt.
 
 ## Board I2C devices
 

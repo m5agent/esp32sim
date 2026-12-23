@@ -249,7 +249,7 @@ impl esp_soc::SocBus for SocBus {
         }
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();
-        self.rtc_sleep_target = None;
+        self.rtc_sleep = None;
         self.cancel_spi2_timing();
         // A host reset that asks for Power-On Reset is a power cycle: the RTC domain and the
         // internal SRAM lose their contents (ESP32-S3 TRM §7.1, "Reset" domains; Table 7.1-1
@@ -342,15 +342,21 @@ impl esp_soc::SocBus for SocBus {
         ((1..=20).contains(&pin)).then(|| self.periph.rtc.analog.observation(pin))
     }
     fn gpio_release_input(&mut self, pin: u8) {
-        self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin);
+        if esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin) {
+            self.irq_dirty = true;
+            self.rtc_gpio_input_changed();
+        }
         self.refresh_tick_budget();
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
-        self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
+        if self.periph.gpio.set_input(pin, level) {
+            self.irq_dirty = true;
+            self.rtc_gpio_input_changed();
+        }
         // Host edges queue PCNT work without going through the MMIO refresh hook.
         // Recompute the threshold without dropping cycles already pending.
         self.refresh_tick_budget();
-        if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.periph.wifi.link.flash_written(0, self.flash.len());
