@@ -181,12 +181,13 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         }
         // TRM 4.7.2.138: the smaller unsigned lane
         EspVminU16 => { let (x, y) = (lanes16(q(q29)), lanes16(q(q26))); cpu.q[q7] = from16(std::array::from_fn(|k| x[k].min(y[k]))); }
-        // TRM 4.7.2.209: 0xffff where the lanes are equal, else 0
-        EspVcmpEqU16 => { let (x, y) = (lanes16(q(q29)), lanes16(q(q26))); cpu.q[q7] = from16(std::array::from_fn(|k| if x[k] == y[k] { 0xffff } else { 0 })); }
-        // TRM 4.7.2.202, 4.7.2.204, 4.7.2.205
+        // TRM 4.5.5: equality has the same result for signed and unsigned lanes.
+        EspVcmpEqS16 | EspVcmpEqU16 => { let (x, y) = (lanes16(q(q29)), lanes16(q(q26))); cpu.q[q7] = from16(std::array::from_fn(|k| if x[k] == y[k] { 0xffff } else { 0 })); }
+        // TRM 4.5.6
         EspAndq => cpu.q[q7] = q(q29) & q(q26),
         EspOrq => cpu.q[q7] = q(q29) | q(q26),
         EspXorq => cpu.q[q7] = q(q29) ^ q(q26),
+        EspNotq => cpu.q[q7] = !q(q29),
         // TRM 4.7.2.262
         EspZeroQ => cpu.q[q7] = 0,
         // TRM 4.7.2.251 esp.vext.u8 qz,qv,qw: bytes 0-7 of qw zero-extended into qz's lanes,

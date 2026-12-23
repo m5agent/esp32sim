@@ -186,6 +186,67 @@ fn core(kind: u32) -> Cpu {
     match kind { 0 => Cpu::new(), 1 => Cpu::new_rv32imac(), 2 => Cpu::new_esp32p4_rev3(), _ => Cpu::new_esp32s31() }
 }
 
+#[test]
+fn p4_pie_compare_and_not_match_the_interpreter() {
+    for (mut compiled, mut oracle, compare, invert) in [
+        (Cpu::new_esp32p4(), Cpu::new_esp32p4(), 0x0401_b55f_u32, 0x4006_22df_u32),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x0741_811f, 0x4184_029f),
+    ] {
+        let mut bus = TestBus::new();
+        for (k, word) in [compare, invert, j_type(0, -8)].into_iter().enumerate() {
+            bus.ram[0x200 + k * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut oracle_bus = bus.clone();
+        for cpu in [&mut compiled, &mut oracle] {
+            cpu.pc = CODE;
+            cpu.set_pie_state(1);
+            cpu.q[0] = 0xabcd_0000_8000_7fff_ffff_2222_1111_1234;
+            cpu.q[1] = 0xabcd_0001_8000_7ffe_ffff_3333_1111_5678;
+        }
+        compiled.blocks.set_jit_hot(1);
+        oracle.set_jit(false);
+        assert_eq!(compiled.run(&mut bus, 192), oracle.run(&mut oracle_bus, 192));
+        assert_eq!(state(&compiled), state(&oracle));
+        assert_eq!(compiled.retired_count, 192);
+        assert_eq!(compiled.q[2], 0xffff_0000_ffff_0000_ffff_0000_ffff_0000);
+        assert_eq!(compiled.q[5], !compiled.q[2]);
+        if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert!(compiled.blocks.compiled() > 0);
+        }
+    }
+}
+
+#[test]
+fn p4_pie_vzip8_matches_the_interpreter() {
+    for (mut compiled, mut oracle, zip) in [
+        (Cpu::new_esp32p4(), Cpu::new_esp32p4(), 0x0680_005f_u32),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x0680_201b_u32),
+    ] {
+        let mut bus = TestBus::new();
+        for (k, word) in [zip, j_type(0, -4)].into_iter().enumerate() {
+            bus.ram[0x200 + k * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut oracle_bus = bus.clone();
+        for cpu in [&mut compiled, &mut oracle] {
+            cpu.pc = CODE;
+            cpu.set_pie_state(1);
+            cpu.q[0] = u128::from_le_bytes(std::array::from_fn(|k| k as u8));
+            cpu.q[1] = u128::from_le_bytes(std::array::from_fn(|k| 16 + k as u8));
+        }
+        compiled.blocks.set_jit_hot(1);
+        oracle.set_jit(false);
+        assert_eq!(compiled.run(&mut bus, 192), oracle.run(&mut oracle_bus, 192));
+        assert_eq!(state(&compiled), state(&oracle));
+        assert_eq!(compiled.retired_count, 192);
+        let expected: Vec<u8> = (0..16u8).flat_map(|k| [k, 16 + k]).collect();
+        assert_eq!(compiled.q[0], u128::from_le_bytes(expected[..16].try_into().unwrap()));
+        assert_eq!(compiled.q[1], u128::from_le_bytes(expected[16..].try_into().unwrap()));
+        if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert!(compiled.blocks.compiled() > 0);
+        }
+    }
+}
+
 /// Returns the number of `run` calls compared, blocks built and instructions run; `loops` takes
 /// the programs of `loop_insn`.
 fn one(seed: u64, kind: u32, loops: bool) -> (u64, u64, u64) {

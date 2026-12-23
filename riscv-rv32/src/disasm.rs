@@ -76,10 +76,11 @@ fn format_pie(i: &Insn) -> String {
             format!("{}\t{},{},{}{}", n, q(20), q(29), q(26), sat)
         }
         EspVaddU16LdIncp => format!("esp.vadd.u16.ld.incp\t{},{},{},{},{}{}", q(10), rs1, q(20), q(29), q(26), sat),
-        EspVminU16 | EspVcmpEqU16 | EspAndq | EspOrq | EspXorq => {
-            let n = match i.op { EspVminU16 => "esp.vmin.u16", EspVcmpEqU16 => "esp.vcmp.eq.u16", EspAndq => "esp.andq", EspOrq => "esp.orq", _ => "esp.xorq" };
+        EspVminU16 | EspVcmpEqU16 | EspVcmpEqS16 | EspAndq | EspOrq | EspXorq => {
+            let n = match i.op { EspVminU16 => "esp.vmin.u16", EspVcmpEqU16 => "esp.vcmp.eq.u16", EspVcmpEqS16 => "esp.vcmp.eq.s16", EspAndq => "esp.andq", EspOrq => "esp.orq", _ => "esp.xorq" };
             format!("{}\t{},{},{}", n, q(7), q(29), q(26))
         }
+        EspNotq => format!("esp.notq\t{},{}", q(7), q(29)),
         EspZeroQ => format!("esp.zero.q\t{}", q(7)),
         EspVextU8 => format!("esp.vext.u8\t{},{},{}", q(7), q(20), qw),
         EspVunzip8 => format!("esp.vunzip.8\t{},{}", q(29), q(26)),
@@ -154,7 +155,7 @@ pub fn format_for(misa: u32, i: &Insn) -> String {
     let m = |s: &str| s.to_string();
     match i.op {
         EspVmulU16 | EspVmulU16LdIncp | EspVaddU16 | EspVaddU16LdIncp | EspVsubU16 | EspVsubU8 | EspVminU16
-        | EspVcmpEqU16 | EspAndq | EspOrq | EspXorq | EspZeroQ | EspVextU8 | EspVunzip8 | EspVzipt8 | EspVunzipt8
+        | EspVcmpEqU16 | EspVcmpEqS16 | EspAndq | EspOrq | EspXorq | EspNotq | EspZeroQ | EspVextU8 | EspVunzip8 | EspVzipt8 | EspVunzipt8
         | EspSrcQ | EspVld128Ip | EspVst128Ip | EspVldbc16Ip | EspLd128UsarIp
         | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A
         | EspVldbc32Ip | EspVaddS32 | EspVsubS32 | EspVsrS32 | EspVmulS32S16

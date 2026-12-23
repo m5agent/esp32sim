@@ -1177,10 +1177,12 @@ runs both: `web/wasm/fw/p4-hello.json` boots the rev < 3 hello_world (board `esp
 Rev 0/1 decodes the legacy Xesppie encodings of the vector load, store, broadcast and
 byte-splice operations used by the Tab5 Overpass Satellite Tracker image. The subset
 also covers vector zero, signed 32-bit add/subtract and right shift, widening signed
-16-bit multiply, bitwise AND/OR, and the lane interleaves that its render code uses.
+16-bit multiply, bitwise AND/OR/NOT, signed 16-bit lane equality, and the lane interleaves.
 FreeRTOS can save and restore these tasks through the guest's Q, QACC, UA_STATE,
 XACC, SAR, SAR_BYTE, and FFT_BIT_WIDTH register transfers. Unimplemented encodings
-still trap. P4 rev 3 uses a different PIE encoding and keeps its prior coverage.
+still trap. On rev ≥ 3, the core uses the Xespv2p2 subset, including the vector load, broadcast,
+signed 16-bit lane equality, bitwise NOT and byte lane-interleave encodings. Both revisions' PIE
+state is controlled by `mext_pie_status` and reflected in `mstatus.XS`.
 See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.

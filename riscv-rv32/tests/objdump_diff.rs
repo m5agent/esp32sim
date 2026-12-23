@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use riscv_rv32::decode::{decode, decode_for, Op, ISA_HWLP, ISA_PIE, ISA_ZB, ISA_ZC};
-use riscv_rv32::disasm;
+use riscv_rv32::{disasm, Cpu};
 use riscv_rv32::state::{MISA_RV32IMAC, MISA_RV32IMAFC};
 
 fn norm_num(t: &str) -> Option<i64> {
@@ -208,8 +208,8 @@ fn s31_pie_decoder_matches_corpus() {
     let n = check(&corpus(&["pie.dis"]), S31);
     assert!(n >= 1600, "only {} corpus cases — the corpus file is incomplete", n);
     let subset = ["esp.vmul.u16", "esp.vmul.u16.ld.incp", "esp.vadd.u16", "esp.vadd.u16.ld.incp", "esp.vsub.u16", "esp.vsub.u8",
-        "esp.vmin.u16", "esp.vcmp.eq.u16", "esp.andq", "esp.orq", "esp.xorq", "esp.zero.q", "esp.vext.u8", "esp.vunzip.8",
-        "esp.vzipt.8", "esp.vunzipt.8", "esp.src.q", "esp.vld.128.ip", "esp.vst.128.ip", "esp.vldbc.16.ip", "esp.ld.128.usar.ip",
+        "esp.vmin.u16", "esp.vcmp.eq.u16", "esp.vcmp.eq.s16", "esp.andq", "esp.orq", "esp.xorq", "esp.notq", "esp.zero.q", "esp.vext.u8", "esp.vunzip.8",
+        "esp.vzip.8", "esp.vzipt.8", "esp.vunzipt.8", "esp.src.q", "esp.vld.128.ip", "esp.vst.128.ip", "esp.vldbc.16.ip", "esp.ld.128.usar.ip",
         "esp.movx.w.sar", "esp.movx.r.sar", "esp.movx.w.cfg", "esp.movx.r.cfg", "esp.movi.32.a"];
     let (mut seen, text) = (std::collections::BTreeSet::new(), read(&corpus(&["pie.dis"])[0]));
     for l in lines(&text) {
@@ -217,6 +217,25 @@ fn s31_pie_decoder_matches_corpus() {
         if subset.contains(&m) { assert!(!decode_for(S31, l.addr, l.bytes).is_illegal(), "{:08x} {}", l.addr, l.theirs); seen.insert(m); }
     }
     assert_eq!(seen.len(), subset.len(), "pie.dis lacks some of the subset");
+}
+
+#[test]
+fn tab5_legacy_compare_and_not_decoder_matches_corpus() {
+    let isa = Cpu::new_esp32p4().isa();
+    let mut tested = 0;
+    for l in lines(include_str!("corpus/xesppie.dis")) {
+        let insn = decode_for(isa, l.addr, l.bytes);
+        let mnemonic = l.theirs.split_whitespace().next().unwrap();
+        match mnemonic {
+            "esp.vcmp.eq.s16" | "esp.notq" => {
+                assert_eq!(disasm::format(&insn), l.theirs, "{}", l.hex);
+                tested += 1;
+            }
+            ".insn" => assert!(insn.is_illegal(), "{}", l.hex),
+            _ => assert!(!matches!(insn.op, Op::EspVcmpEqS16 | Op::EspNotq), "{}", l.hex),
+        }
+    }
+    assert_eq!(tested, 37);
 }
 
 /// Without `ISA_PIE` every PIE word is illegal with its raw bits, and with it the older corpora

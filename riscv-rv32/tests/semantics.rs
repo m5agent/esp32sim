@@ -857,6 +857,16 @@ fn pie_vext_u8_widens_both_halves() {
     assert_eq!(l16(cpu.q[5]), [0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff]);
 }
 
+/// esp.vzip.8 q0,q1 (TRM 4.7.2.253): interleave the bytes of q1:q0, x0 y0 x1 y1 ...
+#[test]
+fn pie_vzip_8_interleaves_bytes() {
+    let (cpu, _, t) = pie_one("0680201b", |c| { c.q[0] = qb(|k| k as u8); c.q[1] = qb(|k| 16 + k as u8); });
+    assert_eq!(t, Ok(()));
+    let bytes: Vec<u8> = (0..16u8).flat_map(|k| [k, 16 + k]).collect();
+    assert_eq!(cpu.q[0], u128::from_le_bytes(bytes[..16].try_into().unwrap()));
+    assert_eq!(cpu.q[1], u128::from_le_bytes(bytes[16..].try_into().unwrap()));
+}
+
 /// esp.vunzip.8 q0,q1 (TRM 4.7.2.254): the even bytes of q1:q0 to q0, the odd to q1.
 #[test]
 fn pie_vunzip_8_splits_even_and_odd_bytes() {
@@ -926,8 +936,8 @@ fn pie_usar_and_src_q_rebuild_a_misaligned_load() {
 }
 
 /// PIE starts Off: the instruction is illegal and EXT_ILL.PIE says why (TRM 2.7.2.3); once
-/// enabled, an executed PIE instruction makes the state Dirty and mstatus.XS/SD follow. The P4
-/// core, without `ISA_PIE`, decodes the same word as an ordinary illegal instruction.
+/// enabled, an executed PIE instruction makes the state Dirty and mstatus.XS/SD follow. The
+/// legacy P4 core decodes this Xespv2p2 word as an ordinary illegal instruction.
 #[test]
 fn pie_is_lazily_enabled_like_the_fpu() {
     let mut cpu = Cpu::new_esp32s31();
@@ -952,7 +962,7 @@ fn pie_is_lazily_enabled_like_the_fpu() {
     cpu.reset();
     assert_eq!((cpu.pie_state, cpu.q, cpu.has_pie()), (0, [0; 8], true));
 
-    let mut p4 = Cpu::new_esp32p4_rev3();
+    let mut p4 = Cpu::new_esp32p4();
     p4.pc = BASE; p4.mtvec = BASE + 0x100;
     assert_eq!(step(&mut p4, &mut ram), Err(Trap::Exception(2)));
     assert_eq!(p4.ext_ill & 4, 0);
