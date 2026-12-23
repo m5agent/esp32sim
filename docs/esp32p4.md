@@ -1181,11 +1181,30 @@ also covers vector zero, signed 32-bit add/subtract and right shift, widening si
 FreeRTOS can save and restore these tasks through the guest's Q, QACC, UA_STATE,
 XACC, SAR, SAR_BYTE, and FFT_BIT_WIDTH register transfers. Unimplemented encodings
 still trap. On rev ≥ 3, the core uses the Xespv2p2 subset, including the vector load, broadcast,
-signed 16-bit lane equality, bitwise NOT and byte lane-interleave encodings. Both revisions' PIE
-state is controlled by `mext_pie_status` and reflected in `mstatus.XS`.
+signed 16-bit lane equality, signed 16-bit lane subtract, 32-bit lane left shifts (saturating or
+truncating), bitwise NOT and byte lane-interleave encodings. Both revisions' PIE state is
+controlled by `mext_pie_status` and reflected in `mstatus.XS`.
 See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.
+
+The TRM's SAR section gives the vector shift count as five bits (§4.4.1.3.1), while
+the `esp.vsl.u32`/`esp.vsl.s32` operation listings (§4.7.2.354–355) show `SAR[5:0]`.
+The model keeps all six bits in SAR (§4.7.2.244) and uses `SAR[4:0]` for these
+shifts. Espressif esp-emu v1.6.0 on its P4 rev 3.1 model confirmed the five-bit
+behavior for both saturating forms at counts 31, 32 (zero-bit shift) and 63
+(same as 31); it trapped on the truncating forms, which are covered only by the
+TRM and guest tests.
+
+For both saturating forms, `CFG.vxsat` stayed set after an overflowing shift
+and a subsequent in-range shift, then cleared on the first `esp.movx.r.cfg`
+read, as described in the
+[ESP-DL SIMD reference](https://github.com/espressif/esp-dl/blob/d2dcf39c32233a2cbadcb0c1980af7d85e4d979c/tools/agents/skills/esp32p4-pie-simd/references/instructions.md#saturation-status-vxsat).
+
+For the same signed and unsigned instruction sequences, esp-emu v1.6.0 (P4
+rev 3.1) returned `0x004` then `0x000`, with `CFG.vxsat_en` (bit 8) clear in
+both values. esp32sim returned `0x104` then `0x100` in both JIT and interpreter
+modes, with bit 8 set in both values (TRM Register 4.1).
 
 ## Audio PLL calibration
 

@@ -66,6 +66,11 @@ fn p4_revisions_select_their_pie_words() {
             assert!(decode_for(cpu.isa(), BASE, other.to_le_bytes()).is_illegal());
         }
     }
+    // esp.vsl.u32 and esp.vsub.s16 are Xespv2p2-only: legacy rev 0/1 traps on them.
+    for word in [0x9104_301b_u32, 0x06a7_271b] {
+        assert!(!decode_for(rev3.isa(), BASE, word.to_le_bytes()).is_illegal(), "{word:08x}");
+        assert!(decode_for(rev1.isa(), BASE, word.to_le_bytes()).is_illegal(), "{word:08x}");
+    }
 }
 
 #[test]

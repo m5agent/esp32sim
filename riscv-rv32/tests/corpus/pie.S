@@ -2106,3 +2106,117 @@ esp.vzip.8 q1,q7
 .insn 4, 0x0200201b
 .insn 4, 0x0380201b
 .insn 4, 0x0080201b
+
+# esp.vsl.u32/esl.s32 operand fields, sat/trunc and fixed-bit boundaries
+esp.vsl.u32 q0,q4
+esp.vsl.u32 q1,q4
+esp.vsl.u32 q2,q4
+esp.vsl.u32 q3,q4
+esp.vsl.u32 q4,q4
+esp.vsl.u32 q5,q4
+esp.vsl.u32 q6,q4
+esp.vsl.u32 q7,q4
+esp.vsl.u32 q4,q0
+esp.vsl.u32 q4,q1
+esp.vsl.u32 q4,q2
+esp.vsl.u32 q4,q3
+esp.vsl.u32 q4,q4
+esp.vsl.u32 q4,q5
+esp.vsl.u32 q4,q6
+esp.vsl.u32 q4,q7
+esp.vsl.u32 q4,q4,trunc
+.insn 4, 0x9104309b
+.insn 4, 0x9104311b
+.insn 4, 0x9104321b
+.insn 4, 0x9104101b
+.insn 4, 0x9104701b
+.insn 4, 0x9104b01b
+.insn 4, 0x9105301b
+.insn 4, 0x9106301b
+.insn 4, 0x9100301b
+.insn 4, 0x910c301b
+.insn 4, 0x9114301b
+.insn 4, 0x9124301b
+.insn 4, 0x9144301b
+.insn 4, 0x9184301b
+.insn 4, 0x9304301b
+.insn 4, 0xb104301b
+.insn 4, 0xd104301b
+.insn 4, 0x1104301b
+esp.vsl.s32 q0,q4
+esp.vsl.s32 q1,q4
+esp.vsl.s32 q2,q4
+esp.vsl.s32 q3,q4
+esp.vsl.s32 q4,q4
+esp.vsl.s32 q5,q4
+esp.vsl.s32 q6,q4
+esp.vsl.s32 q7,q4
+esp.vsl.s32 q4,q0
+esp.vsl.s32 q4,q1
+esp.vsl.s32 q4,q2
+esp.vsl.s32 q4,q3
+esp.vsl.s32 q4,q4
+esp.vsl.s32 q4,q5
+esp.vsl.s32 q4,q6
+esp.vsl.s32 q4,q7
+esp.vsl.s32 q4,q4,trunc
+.insn 4, 0x9304309b
+.insn 4, 0x9304311b
+.insn 4, 0x9304321b
+.insn 4, 0x9304101b
+.insn 4, 0x9304701b
+.insn 4, 0x9304b01b
+.insn 4, 0x9305301b
+.insn 4, 0x9306301b
+.insn 4, 0x9300301b
+.insn 4, 0x930c301b
+.insn 4, 0x9314301b
+.insn 4, 0x9324301b
+.insn 4, 0x9344301b
+.insn 4, 0x9384301b
+.insn 4, 0x9104301b
+.insn 4, 0xb304301b
+.insn 4, 0xd304301b
+.insn 4, 0x1304301b
+
+# esp.vsub.s16 operand fields, sat/trunc and fixed-bit boundaries
+esp.vsub.s16 q0,q4,q6
+esp.vsub.s16 q1,q4,q6
+esp.vsub.s16 q2,q4,q6
+esp.vsub.s16 q3,q4,q6
+esp.vsub.s16 q4,q4,q6
+esp.vsub.s16 q5,q4,q6
+esp.vsub.s16 q6,q4,q6
+esp.vsub.s16 q7,q4,q6
+esp.vsub.s16 q1,q0,q6
+esp.vsub.s16 q1,q1,q6
+esp.vsub.s16 q1,q2,q6
+esp.vsub.s16 q1,q3,q6
+esp.vsub.s16 q1,q4,q6
+esp.vsub.s16 q1,q5,q6
+esp.vsub.s16 q1,q6,q6
+esp.vsub.s16 q1,q7,q6
+esp.vsub.s16 q1,q4,q0
+esp.vsub.s16 q1,q4,q1
+esp.vsub.s16 q1,q4,q2
+esp.vsub.s16 q1,q4,q3
+esp.vsub.s16 q1,q4,q4
+esp.vsub.s16 q1,q4,q5
+esp.vsub.s16 q1,q4,q6
+esp.vsub.s16 q1,q4,q7
+esp.vsub.s16 q1,q4,q6,trunc
+.insn 4, 0x9ac7279b
+.insn 4, 0x9ac7261b
+.insn 4, 0x9ac7251b
+.insn 4, 0x9ac7231b
+.insn 4, 0x9ac72f1b
+.insn 4, 0x9ac7371b
+.insn 4, 0x9ac7071b
+.insn 4, 0x9ac7671b
+.insn 4, 0x9ac7a71b
+.insn 4, 0x9ac5271b
+.insn 4, 0x9ac3271b
+.insn 4, 0x9acf271b
+.insn 4, 0x9a47271b
+.insn 4, 0x9bc7271b
+.insn 4, 0x98c7271b
