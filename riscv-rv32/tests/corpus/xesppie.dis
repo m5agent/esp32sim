@@ -1,0 +1,73 @@
+# riscv32-esp-elf-objdump -d xesppie.o (esp-14.2.0_20260121)
+   0:	0401b55f          	esp.vcmp.eq.s16	q2,q0,q1
+   4:	0401b45f          	esp.vcmp.eq.s16	q0,q0,q1
+   8:	0401b4df          	esp.vcmp.eq.s16	q1,q0,q1
+   c:	0401b5df          	esp.vcmp.eq.s16	q3,q0,q1
+  10:	0401b65f          	esp.vcmp.eq.s16	q4,q0,q1
+  14:	0401b6df          	esp.vcmp.eq.s16	q5,q0,q1
+  18:	0401b75f          	esp.vcmp.eq.s16	q6,q0,q1
+  1c:	0401b7df          	esp.vcmp.eq.s16	q7,q0,q1
+  20:	2401b55f          	esp.vcmp.eq.s16	q2,q1,q1
+  24:	4401b55f          	esp.vcmp.eq.s16	q2,q2,q1
+  28:	6401b55f          	esp.vcmp.eq.s16	q2,q3,q1
+  2c:	8401b55f          	esp.vcmp.eq.s16	q2,q4,q1
+  30:	a401b55f          	esp.vcmp.eq.s16	q2,q5,q1
+  34:	c401b55f          	esp.vcmp.eq.s16	q2,q6,q1
+  38:	e401b55f          	esp.vcmp.eq.s16	q2,q7,q1
+  3c:	0001b55f          	esp.vcmp.eq.s16	q2,q0,q0
+  40:	0801b55f          	esp.vcmp.eq.s16	q2,q0,q2
+  44:	0c01b55f          	esp.vcmp.eq.s16	q2,q0,q3
+  48:	1001b55f          	esp.vcmp.eq.s16	q2,q0,q4
+  4c:	1401b55f          	esp.vcmp.eq.s16	q2,q0,q5
+  50:	1801b55f          	esp.vcmp.eq.s16	q2,q0,q6
+  54:	1c01b55f          	esp.vcmp.eq.s16	q2,q0,q7
+  58:	0401b15f          	.insn	4, 0x0401b15f
+  5c:	0401bd5f          	.insn	4, 0x0401bd5f
+  60:	0401a55f          	esp.cmul.u8	q2,q0,q1,3
+  64:	0401955f          	.insn	4, 0x0401955f
+  68:	0401f55f          	.insn	4, 0x0401f55f
+  6c:	0401355f          	esp.vcmp.eq.u16	q2,q0,q1
+  70:	0400b55f          	esp.vcmp.eq.s8	q2,q0,q1
+  74:	0403b55f          	esp.vcmp.lt.s16	q2,q0,q1
+  78:	0405b55f          	esp.vcmp.gt.s16	q2,q0,q1
+  7c:	0409b55f          	.insn	4, 0x0409b55f
+  80:	0411b55f          	.insn	4, 0x0411b55f
+  84:	0421b55f          	.insn	4, 0x0421b55f
+  88:	0441b55f          	.insn	4, 0x0441b55f
+  8c:	0481b55f          	.insn	4, 0x0481b55f
+  90:	0501b55f          	.insn	4, 0x0501b55f
+  94:	0601b55f          	.insn	4, 0x0601b55f
+  98:	400622df          	esp.notq	q5,q2
+  9c:	4006205f          	esp.notq	q0,q2
+  a0:	400620df          	esp.notq	q1,q2
+  a4:	4006215f          	esp.notq	q2,q2
+  a8:	400621df          	esp.notq	q3,q2
+  ac:	4006225f          	esp.notq	q4,q2
+  b0:	4006235f          	esp.notq	q6,q2
+  b4:	400623df          	esp.notq	q7,q2
+  b8:	000622df          	esp.notq	q5,q0
+  bc:	200622df          	esp.notq	q5,q1
+  c0:	600622df          	esp.notq	q5,q3
+  c4:	800622df          	esp.notq	q5,q4
+  c8:	a00622df          	esp.notq	q5,q5
+  cc:	c00622df          	esp.notq	q5,q6
+  d0:	e00622df          	esp.notq	q5,q7
+  d4:	400626df          	esp.cmul.s16	q5,q2,q0,0
+  d8:	40062adf          	.insn	4, 0x40062adf
+  dc:	400632df          	.insn	4, 0x400632df
+  e0:	400602df          	.insn	4, 0x400602df
+  e4:	400662df          	.insn	4, 0x400662df
+  e8:	4006a2df          	.insn	4, 0x4006a2df
+  ec:	400722df          	.insn	4, 0x400722df
+  f0:	400422df          	esp.andq	q5,q2,q0
+  f4:	400222df          	esp.xorq	q5,q2,q0
+  f8:	400e22df          	.insn	4, 0x400e22df
+  fc:	401622df          	.insn	4, 0x401622df
+ 100:	402622df          	.insn	4, 0x402622df
+ 104:	404622df          	.insn	4, 0x404622df
+ 108:	408622df          	.insn	4, 0x408622df
+ 10c:	410622df          	.insn	4, 0x410622df
+ 110:	420622df          	.insn	4, 0x420622df
+ 114:	440622df          	.insn	4, 0x440622df
+ 118:	480622df          	.insn	4, 0x480622df
+ 11c:	500622df          	.insn	4, 0x500622df

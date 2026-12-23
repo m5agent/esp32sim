@@ -1996,3 +1996,78 @@ esp.movi.32.a q1,a0,3
 .insn 4, 0xc0c0201b
 .insn 4, 0xd080201b
 .insn 4, 0xd0c0201b
+
+# esp.vcmp.eq.s16 operand fields and fixed-bit boundaries
+esp.vcmp.eq.s16 q2,q0,q1
+esp.vcmp.eq.s16 q0,q0,q1
+esp.vcmp.eq.s16 q1,q0,q1
+esp.vcmp.eq.s16 q3,q0,q1
+esp.vcmp.eq.s16 q4,q0,q1
+esp.vcmp.eq.s16 q5,q0,q1
+esp.vcmp.eq.s16 q6,q0,q1
+esp.vcmp.eq.s16 q7,q0,q1
+esp.vcmp.eq.s16 q2,q1,q1
+esp.vcmp.eq.s16 q2,q2,q1
+esp.vcmp.eq.s16 q2,q3,q1
+esp.vcmp.eq.s16 q2,q4,q1
+esp.vcmp.eq.s16 q2,q5,q1
+esp.vcmp.eq.s16 q2,q6,q1
+esp.vcmp.eq.s16 q2,q7,q1
+esp.vcmp.eq.s16 q2,q0,q0
+esp.vcmp.eq.s16 q2,q0,q2
+esp.vcmp.eq.s16 q2,q0,q3
+esp.vcmp.eq.s16 q2,q0,q4
+esp.vcmp.eq.s16 q2,q0,q5
+esp.vcmp.eq.s16 q2,q0,q6
+esp.vcmp.eq.s16 q2,q0,q7
+.insn 4, 0x0741851f
+.insn 4, 0x0741891f
+.insn 4, 0x0741911f
+.insn 4, 0x0741a11f
+.insn 4, 0x0741c11f
+.insn 4, 0x0741011f
+.insn 4, 0x0740811f
+.insn 4, 0x0743811f
+.insn 4, 0x0745811f
+.insn 4, 0x0749811f
+.insn 4, 0x0751811f
+.insn 4, 0x0761811f
+.insn 4, 0x0701811f
+.insn 4, 0x07c1811f
+.insn 4, 0x0641811f
+.insn 4, 0x0541811f
+# esp.notq operand fields and fixed-bit boundaries
+esp.notq q5,q2
+esp.notq q0,q2
+esp.notq q1,q2
+esp.notq q2,q2
+esp.notq q3,q2
+esp.notq q4,q2
+esp.notq q6,q2
+esp.notq q7,q2
+esp.notq q5,q0
+esp.notq q5,q1
+esp.notq q5,q3
+esp.notq q5,q4
+esp.notq q5,q5
+esp.notq q5,q6
+esp.notq q5,q7
+.insn 4, 0x4184069f
+.insn 4, 0x41840a9f
+.insn 4, 0x4184129f
+.insn 4, 0x4184229f
+.insn 4, 0x4184429f
+.insn 4, 0x4184829f
+.insn 4, 0x4185029f
+.insn 4, 0x4186029f
+.insn 4, 0x4180029f
+.insn 4, 0x418c029f
+.insn 4, 0x4194029f
+.insn 4, 0x41a4029f
+.insn 4, 0x41c4029f
+.insn 4, 0x4104029f
+.insn 4, 0x4084029f
+.insn 4, 0x4384029f
+.insn 4, 0x4584029f
+.insn 4, 0x4984029f
+.insn 4, 0x5184029f

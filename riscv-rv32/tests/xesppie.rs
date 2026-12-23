@@ -1,14 +1,14 @@
-//! Legacy ESP32-P4 Xesppie tests. The encodings were assembled with Espressif's
-//! esp-14.2.0_20260121 binutils, -march=rv32imafc_zicsr_zifencei_xesppie.
+//! ESP32-P4 PIE tests. The encodings were assembled with Espressif's esp-14.2.0_20260121
+//! binutils for legacy Xesppie and for Xespv2p2 on rev >= 3.
 use riscv_rv32::state::{csr, exc, ext_ill, mstatus};
+use riscv_rv32::decode::{ISA_PIE, ISA_XESPPIE};
 use riscv_rv32::{decode_for, disasm, step, Cpu, FlatRam, Trap};
 
 const BASE: u32 = 0x4000_0000;
 const OVERPASS_BROADCAST: u32 = 0x0e02_a03b;
 const OVERPASS_STORE: u32 = 0x8201_223b;
 
-fn machine(words: &[u32]) -> (Cpu, FlatRam) {
-    let mut cpu = Cpu::new_esp32p4();
+fn machine_for(mut cpu: Cpu, words: &[u32]) -> (Cpu, FlatRam) {
     cpu.pc = BASE;
     let mut ram = FlatRam::new(BASE, 0x300);
     for (chunk, word) in ram.mem.as_chunks_mut::<4>().0.iter_mut().zip(words) {
@@ -16,6 +16,8 @@ fn machine(words: &[u32]) -> (Cpu, FlatRam) {
     }
     (cpu, ram)
 }
+
+fn machine(words: &[u32]) -> (Cpu, FlatRam) { machine_for(Cpu::new_esp32p4(), words) }
 
 fn lanes(values: [i32; 4]) -> u128 {
     values.into_iter().enumerate().fold(0, |packed, (k, word)| packed | ((word as u32 as u128) << (32 * k)))
@@ -42,6 +44,69 @@ fn legacy_encodings_are_revision_specific() {
     }
     for word in [0x0311_809f_u32, 0x0e02_a0bb, 0x0000_003b] {
         assert!(decode_for(p4.isa(), BASE, word.to_le_bytes()).is_illegal());
+    }
+}
+
+#[test]
+fn p4_revisions_select_their_pie_words() {
+    let rev1 = Cpu::new_esp32p4();
+    let rev3 = Cpu::new_esp32p4_rev3();
+    let extensions = ISA_PIE | ISA_XESPPIE;
+    assert_eq!(rev1.isa() & extensions, ISA_XESPPIE);
+    assert_eq!(rev3.isa() & extensions, ISA_PIE);
+    let cases = [
+        (0x0401_b55f_u32, 0x0741_811f_u32, "esp.vcmp.eq.s16\tq2,q0,q1"),
+        (0x4006_22df, 0x4184_029f, "esp.notq\tq5,q2"),
+        (0x0202_a43b, 0x0312_841f, "esp.vld.128.ip\tq1,a3,0"),
+    ];
+    for (legacy, modern, text) in cases {
+        for (cpu, word, other) in [(&rev1, legacy, modern), (&rev3, modern, legacy)] {
+            assert_eq!(disasm::format(&decode_for(cpu.isa(), BASE, word.to_le_bytes())), text);
+            assert!(decode_for(cpu.isa(), BASE, other.to_le_bytes()).is_illegal());
+        }
+    }
+}
+
+#[test]
+fn compare_and_not_use_lazy_pie_state_and_write_only_the_destination() {
+    for (cpu, compare, not) in [
+        (Cpu::new_esp32p4(), 0x0401_b55f, 0x4006_22df),
+        (Cpu::new_esp32p4_rev3(), 0x0741_811f, 0x4184_029f),
+    ] {
+        let (mut cpu, mut ram) = machine_for(cpu, &[
+            compare,
+            0x7f20_d073, // csrwi mext_pie_status,1
+            compare,
+            not,
+            0x7f21_5073, // csrwi mext_pie_status,2
+        ]);
+        let initial = [
+            0x8000_8000_1234_0000_ffff_7fff_0000_0123,
+            0x8000_0000_1234_0001_ffff_ffff_0000_0456,
+            1, 2, 3, 4, 5, 6,
+        ];
+        cpu.q = initial;
+        assert_eq!(step(&mut cpu, &mut ram), Err(Trap::Exception(exc::ILLEGAL_INSN)));
+        assert_eq!((cpu.mepc, cpu.mtval, cpu.ext_ill & ext_ill::PIE), (BASE, compare, ext_ill::PIE));
+        assert_eq!(cpu.q, initial);
+        assert_eq!(cpu.read_csr(csr::MEXT_PIE_STATUS), 0);
+        cpu.pc = BASE + 4;
+        let status = |cpu: &mut Cpu| cpu.read_csr(csr::MSTATUS) & (mstatus::XS | mstatus::SD);
+        step(&mut cpu, &mut ram).unwrap();
+        assert_eq!((cpu.read_csr(csr::MEXT_PIE_STATUS), status(&mut cpu)), (1, 1 << 15));
+        let mstatus = cpu.read_csr(csr::MSTATUS);
+        cpu.write_csr(csr::MSTATUS, mstatus & !mstatus::XS);
+        assert_eq!(status(&mut cpu), 1 << 15);
+        step(&mut cpu, &mut ram).unwrap();
+        let mut expected = initial;
+        expected[2] = 0xffff_0000_ffff_0000_ffff_0000_ffff_0000;
+        assert_eq!(cpu.q, expected);
+        assert_eq!((cpu.read_csr(csr::MEXT_PIE_STATUS), status(&mut cpu)), (3, mstatus::XS | mstatus::SD));
+        step(&mut cpu, &mut ram).unwrap();
+        expected[5] = !expected[2];
+        assert_eq!(cpu.q, expected);
+        step(&mut cpu, &mut ram).unwrap();
+        assert_eq!((cpu.read_csr(csr::MEXT_PIE_STATUS), status(&mut cpu)), (2, 2 << 15));
     }
 }
 
