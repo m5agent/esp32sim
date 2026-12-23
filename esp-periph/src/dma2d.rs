@@ -103,7 +103,7 @@ impl Desc {
     fn multiple(&self) -> bool { self.w2 >> 28 & 1 != 0 }
     /// 1D: buffer length (TX bytes to send / RX bytes received) = hb_length | ha_length << 14.
     fn length(&self) -> usize { self.hb() | self.ha() << 14 }
-    /// 1D: buffer size (RX capacity) = vb_size | va_size << 14.
+    /// 1D: buffer capacity = vb_size | va_size << 14.
     fn size(&self) -> usize { self.vb() | self.va() << 14 }
     /// The rows a 2D descriptor covers: (first byte address, bytes per row, row stride, rows).
     /// Single mode is the hb x vb block at (x, y) of the ha-wide picture. Multiple mode walks
@@ -122,8 +122,8 @@ impl Desc {
     }
 }
 
-/// How a TX chain ended.
-struct Gathered { data: Vec<u8>, eof_desc: u32, next: u32, marked_eof: bool }
+/// The TX byte stream and whether any descriptor signaled EOF.
+struct Gathered { data: Vec<u8>, marked_eof: bool }
 #[derive(Clone, Copy)]
 struct Block { width: usize, height: usize, pbyte: u32 }
 
@@ -146,11 +146,12 @@ impl Dma2d {
 
     /// Read a TX chain into one byte stream, as the channel would push it into its FIFO.
     fn gather(&mut self, ch: usize, linear: bool, mem: &mut impl SdmmcMemory) -> Result<Gathered, Fault> {
-        let c = self.out[ch];
+        let c = &mut self.out[ch];
         let (wrback, check_owner) = (c.conf0() & 1 != 0, c.conf0() >> 4 & 1 != 0);
         let mut data = Vec::new();
-        let mut addr = c.desc;
+        let mut marked_eof = false;
         for _ in 0..STEP_BUDGET {
+            let addr = c.desc;
             if addr == 0 || addr & 7 != 0 { return Err(Fault::Unmapped); }
             let d = Desc::read(mem, addr)?;
             if check_owner && !d.owner() { return Err(Fault::Prohibited); }
@@ -163,6 +164,8 @@ impl Dma2d {
                     mem.read(start.wrapping_add((r * stride) as u32), &mut data[at..])?;
                 }
             } else {
+                // TRM §6.4.9 checks the 1D buffer capacity independently of LENGTH.
+                if d.size() == 0 { return Err(Fault::Prohibited); }
                 let at = data.len();
                 if at + d.length() > STREAM_LIMIT { return Err(Fault::Prohibited); }
                 data.resize(at + d.length(), 0);
@@ -170,10 +173,19 @@ impl Dma2d {
             }
             if wrback { mem.write(addr, &(d.w0 & !(1 << 31)).to_le_bytes())?; }
             if self.dbg { eprintln!("[dma2d] out{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} -> {} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
-            if d.suc_eof() || d.next == 0 {
-                return Ok(Gathered { data, eof_desc: addr, next: d.next, marked_eof: d.suc_eof() });
+            c.desc = d.next;
+            c.raise(OUT_DONE);
+            // TRM §6.4.10: each marked descriptor signals EOF, but only the last signals TOTAL_EOF.
+            if d.suc_eof() {
+                marked_eof = true;
+                c.regs[0x28 / 4] = addr;
+                c.raise(OUT_EOF);
+                if d.next == 0 { c.raise(OUT_TOTAL_EOF); }
             }
-            addr = d.next;
+            if d.next == 0 {
+                c.running = false;
+                return Ok(Gathered { data, marked_eof });
+            }
         }
         Err(Fault::Unmapped)
     }
@@ -231,17 +243,6 @@ impl Dma2d {
         Ok(false)
     }
 
-    fn finish_out(&mut self, ch: usize, g: &Gathered) {
-        let c = &mut self.out[ch];
-        c.desc = g.next; c.running = false;
-        c.raise(OUT_DONE);
-        // TRM §6.4.10: EOF requires a marked descriptor; TOTAL_EOF requires the list's last one.
-        if g.marked_eof {
-            c.regs[0x28 / 4] = g.eof_desc;
-            c.raise(OUT_EOF);
-            if g.next == 0 { c.raise(OUT_TOTAL_EOF); }
-        }
-    }
     fn out_error(&mut self, ch: usize) { let c = &mut self.out[ch]; c.running = false; c.raise(OUT_DSCR_ERR); }
     fn in_error(&mut self, ch: usize) { let c = &mut self.inp[ch]; c.running = false; c.raise(IN_DSCR_ERR); }
 
@@ -345,7 +346,6 @@ impl Dma2d {
                 return;
             }
         };
-        self.finish_out(tx, &gathered);
         if gathered.marked_eof { jpeg.tx_eof(); }
 
         let addr = self.inp[rx].desc;
@@ -414,7 +414,6 @@ impl Dma2d {
             let Some(tx) = self.running_out(|p| p >= 4) else { break };
             match self.gather(tx, false, mem) {
                 Ok(g) => {
-                    self.finish_out(tx, &g);
                     match self.convert(false, tx, g.data).and_then(|data| self.convert(true, rx, data)) {
                         Ok(data) => {
                             if self.scatter(rx, &data, None, mem).is_err() { self.in_error(rx); }
@@ -441,7 +440,6 @@ impl Dma2d {
                 for &tx in &txs {
                     match self.gather(tx, false, mem) {
                         Ok(g) => {
-                            self.finish_out(tx, &g);
                             match self.convert(false, tx, g.data) {
                                 Ok(data) => inputs.push(data),
                                 Err(r) => { refused.push(r); ok = false; break; }
@@ -573,7 +571,7 @@ mod tests {
     fn m2m_1d_copy_sets_eof_and_length() {
         let mut m = Ram(vec![0; 0x4000]);
         for i in 0..100u32 { m.0[0x1000 + i as usize] = i as u8 ^ 0x5a; }
-        desc(&mut m, 0x100, 100 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
+        desc(&mut m, 0x100, 100 | 100 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
         desc(&mut m, 0x200, 128 | 1 << 31, 0, 0, 0x2000, 0);
         let (mut d, mut p) = (Dma2d::new(), Ppa::new());
         start(&mut d, false, 1, 0x100, 4, false);
@@ -593,22 +591,31 @@ mod tests {
     }
 
     #[test]
-    fn dma2d_tx_eof_requires_a_marked_descriptor() {
-        for (eof, next, want) in [
-            (0, 0, OUT_DONE),
-            (1 << 30, 0, OUT_DONE | OUT_EOF | OUT_TOTAL_EOF),
-            (1 << 30, 0x118, OUT_DONE | OUT_EOF),
+    fn dma2d_m2m_tx_eof_continues_to_the_end_of_the_chain() {
+        const EOF: u32 = 1 << 30;
+        for (first, last, raw, eof_addr) in [
+            (0, 0, OUT_DONE, 0),
+            (EOF, 0, OUT_DONE | OUT_EOF, 0x100),
+            (EOF, EOF, OUT_DONE | OUT_EOF | OUT_TOTAL_EOF, 0x118),
         ] {
             let mut m = Ram(vec![0; 0x4000]);
-            desc(&mut m, 0x100, 1 << 31 | eof | 4 << 14 | 4, 0, 0, 0x1000, next);
-            let mut d = Dma2d::new();
-            start(&mut d, false, 0, 0x100, PERI_JPEG, false);
-            let gathered = d.gather(0, true, &mut m).unwrap();
-            d.finish_out(0, &gathered);
-            assert_eq!(d.read(0x04), want);
-            assert_eq!(d.read(0x28), if eof == 0 { 0 } else { 0x100 });
-            assert_eq!(d.read(0x2c), next);
-            assert!(!d.out[0].running);
+            m.0[0x1000..0x1004].copy_from_slice(b"head");
+            m.0[0x1100..0x1104].copy_from_slice(b"tail");
+            desc(&mut m, 0x100, 1 << 31 | first | 4 << 14 | 4, 0, 0, 0x1000, 0x118);
+            desc(&mut m, 0x118, 1 << 31 | last | 4 << 14 | 4, 0, 0, 0x1100, 0);
+            desc(&mut m, 0x200, 1 << 31 | 4, 0, 0, 0x2000, 0x218);
+            desc(&mut m, 0x218, 1 << 31 | 4, 0, 0, 0x2100, 0);
+            let (mut d, mut p) = (Dma2d::new(), Ppa::new());
+            start(&mut d, false, 0, 0x100, 4, false);
+            start(&mut d, true, 0, 0x200, 3, true);
+            assert!(d.service(&mut p, &mut m).is_empty());
+            assert_eq!(&m.0[0x2000..0x2004], b"head");
+            assert_eq!(&m.0[0x2100..0x2104], b"tail");
+            assert_eq!(d.read(0x04), raw);
+            assert_eq!(d.read(0x28), eof_addr);
+            assert_eq!(d.read(0x2c), 0);
+            assert_ne!(d.read(0x1c) & (1 << 23), 0);
+            assert_eq!(d.read(IN_BASE + 0x28), 0x218);
         }
     }
 
@@ -724,7 +731,7 @@ mod tests {
     fn unsupported_subsampling_is_refused() {
         let mut m = Ram(vec![0; 0x4000]);
         m.0[0x1000] = 9;
-        desc(&mut m, 0x100, 4 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
+        desc(&mut m, 0x100, 4 | 4 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
         desc(&mut m, 0x200, 4 | 1 << 31, 0, 0, 0x2000, 0);
         let (mut d, mut p) = (Dma2d::new(), Ppa::new());
         d.write(0x48, 1 << 3); // input_sel 1: expand subsampled YUV422

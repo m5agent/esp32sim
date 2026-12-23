@@ -11,6 +11,7 @@ const INPUT: u32 = 0x4ff0_2000;
 const OUTPUT: u32 = 0x4ff0_3000;
 const DONE: u32 = 1;
 const TX_EOF: u32 = 1 << 9;
+const OUT_DSCR_ERR: u32 = 1 << 2;
 const UNSUPPORTED: u32 = 1 << 15;
 const MISSING_EOI: u32 = 1 << 19;
 const BAD_COMPONENT: u32 = (1 << 21) | (1 << 2);
@@ -204,10 +205,12 @@ fn jpeg_yuv444_to_rgb888_driver_and_trm_selectors() {
 }
 
 #[test]
-fn jpeg_marked_tx_reports_eof_for_the_last_descriptor() {
+fn jpeg_marked_tx_continues_and_reports_eof_for_the_last_descriptor() {
     let mut bus = new_bus();
     config(&mut bus, 8, 8, 1, 1, 1, 0);
     links(&mut bus, &scan(&[1], &[0x41, 0xff, 0xd9]), (8, 8), (8, 8), 1);
+    let head = bus.read32(TX_DESC).unwrap();
+    bus.write32(TX_DESC, head | 1 << 30).unwrap();
     let tail = bus.read32(TX_DESC + 24).unwrap();
     bus.write32(TX_DESC + 24, tail | 1 << 30).unwrap();
     start_rx(&mut bus);
@@ -216,6 +219,29 @@ fn jpeg_marked_tx_reports_eof_for_the_last_descriptor() {
     assert_eq!(bus.read32(TX + 0x28).unwrap(), TX_DESC + 24);
     assert_eq!(bus.read32(JPEG + 0x38).unwrap(), DONE | TX_EOF);
     assert_eq!(bus.read32(RX + 0x04).unwrap(), 1 | IN_SUC_EOF);
+}
+
+#[test]
+fn jpeg_zero_tx_size_parks_without_completion() {
+    let mut bus = new_bus();
+    config(&mut bus, 8, 8, 1, 1, 1, 0);
+    links(&mut bus, &scan(&[1], &[0x41, 0xff, 0xd9]), (8, 8), (8, 8), 1);
+    // Clear the low SIZE bits in DW0. The high bits in DW1 are already zero.
+    let tx_w0 = bus.read32(TX_DESC).unwrap() & !0x3fff;
+    let rx_w0 = bus.read32(RX_DESC).unwrap();
+    bus.write32(TX_DESC, tx_w0).unwrap();
+    bus.write32(TX + 0x08, OUT_DSCR_ERR).unwrap();
+    bus.write32(OUTPUT, 0x1234_5678).unwrap();
+    start_rx(&mut bus);
+    start(&mut bus);
+    assert_eq!(bus.read32(TX + 0x04).unwrap(), OUT_DSCR_ERR);
+    assert_ne!(bus.read32(TX + 0x1c).unwrap() & (1 << 23), 0);
+    assert!(source(&bus, src::DMA2D_OUT_CH0 + 2));
+    assert_eq!(bus.read32(RX + 0x04).unwrap(), 0);
+    assert_eq!(bus.read32(JPEG + 0x38).unwrap(), 0);
+    assert_eq!(bus.read32(TX_DESC).unwrap(), tx_w0);
+    assert_eq!(bus.read32(RX_DESC).unwrap(), rx_w0);
+    assert_eq!(bus.read32(OUTPUT).unwrap(), 0x1234_5678);
 }
 
 #[test]

@@ -1224,8 +1224,10 @@ The DMA2D RX channel writes the MCU-padded picture to the guest's 2D
 multiple-block descriptor, updates ownership and asserts RX SUC_EOF.
 Descriptor check failures such as zero block width or height park the RX
 channel with IN_DSCR_ERR. A scan error returns a valid RX descriptor with
-ERR_EOF and no partial pixel writeback. TX descriptor EOF interrupts require an
-explicit EOF bit. JPEG source 95 reports DONE and decoder errors through the
+ERR_EOF and no partial pixel writeback. A 1D TX descriptor with zero SIZE
+parks TX with OUT_DSCR_ERR. TX reports OUT_EOF for each marked descriptor and
+continues to its successor. Only a marked terminal descriptor also raises
+OUT_TOTAL_EOF. JPEG source 95 reports DONE and decoder errors through the
 raw, enable, status and clear registers. Use `--debug jpeg,dma2d` to see
 decode and descriptor completion.
 
