@@ -980,9 +980,10 @@ fn p4_pie_vsl32_truncating_uses_five_bit_guest_sar() {
     }
 }
 
-/// With vxsat_en set, an overflowing saturating vsl sets vxsat; a following in-range
-/// saturating vsl leaves it set; the first movx.r.cfg reads 0x104 and clears vxsat, so the
-/// second reads 0x100. Espressif esp-emu v1.6.0's P4 rev 3.1 model showed the same sequence.
+/// For both saturating forms, vxsat survives the in-range shift and clears on the first
+/// movx.r.cfg read. esp-emu v1.6.0 (P4 rev 3.1) read 0x004 then 0x000, with vxsat_en
+/// (bit 8) clear in both values. esp32sim read 0x104 then 0x100 in JIT and interpreter
+/// modes. The assertions below include esp32sim's vxsat_en readback (TRM Register 4.1).
 #[test]
 fn p4_pie_vxsat_survives_an_in_range_shift_until_cfg_read() {
     // movx.w.cfg s1; movx.w.sar s0; vsl.{u,s}32 q4,q0,sat; q4,q1,sat; movx.r.cfg a0, a1
