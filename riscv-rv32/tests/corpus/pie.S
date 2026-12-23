@@ -2220,3 +2220,54 @@ esp.vsub.s16 q1,q4,q6,trunc
 .insn 4, 0x9a47271b
 .insn 4, 0x9bc7271b
 .insn 4, 0x98c7271b
+
+# esp.vmul.s16 operand fields, sat/rm and fixed-bit boundaries
+esp.vmul.s16 q0,q4,q2,sat,dyn
+esp.vmul.s16 q1,q4,q2,sat,dyn
+esp.vmul.s16 q2,q4,q2,sat,dyn
+esp.vmul.s16 q3,q4,q2,sat,dyn
+esp.vmul.s16 q4,q4,q2,sat,dyn
+esp.vmul.s16 q5,q4,q2,sat,dyn
+esp.vmul.s16 q6,q4,q2,sat,dyn
+esp.vmul.s16 q7,q4,q2,sat,dyn
+esp.vmul.s16 q4,q0,q2,sat,dyn
+esp.vmul.s16 q4,q1,q2,sat,dyn
+esp.vmul.s16 q4,q2,q2,sat,dyn
+esp.vmul.s16 q4,q3,q2,sat,dyn
+esp.vmul.s16 q4,q5,q2,sat,dyn
+esp.vmul.s16 q4,q6,q2,sat,dyn
+esp.vmul.s16 q4,q7,q2,sat,dyn
+esp.vmul.s16 q4,q4,q0,sat,dyn
+esp.vmul.s16 q4,q4,q1,sat,dyn
+esp.vmul.s16 q4,q4,q3,sat,dyn
+esp.vmul.s16 q4,q4,q4,sat,dyn
+esp.vmul.s16 q4,q4,q5,sat,dyn
+esp.vmul.s16 q4,q4,q6,sat,dyn
+esp.vmul.s16 q4,q4,q7,sat,dyn
+esp.vmul.s16 q4,q4,q2,sat,rdn
+esp.vmul.s16 q4,q4,q2,sat,rup
+esp.vmul.s16 q4,q4,q2,sat,raz
+esp.vmul.s16 q4,q4,q2,sat,rtz
+esp.vmul.s16 q4,q4,q2,sat,rhaz
+esp.vmul.s16 q4,q4,q2,sat,rhtz
+esp.vmul.s16 q4,q4,q2,sat,rne
+esp.vmul.s16 q4,q4,q2,trunc,rdn
+esp.vmul.s16 q4,q4,q2,trunc,rup
+esp.vmul.s16 q4,q4,q2,trunc,raz
+esp.vmul.s16 q4,q4,q2,trunc,rtz
+esp.vmul.s16 q4,q4,q2,trunc,rhaz
+esp.vmul.s16 q4,q4,q2,trunc,rhtz
+esp.vmul.s16 q4,q4,q2,trunc,rne
+esp.vmul.s16 q4,q4,q2,trunc,dyn
+.insn 4, 0x8bc79e1f
+.insn 4, 0x8bc7ba1f
+.insn 4, 0x8bc7da1f
+.insn 4, 0x8bc59a1f
+.insn 4, 0x8bc39a1f
+.insn 4, 0x8bcf9a1f
+.insn 4, 0x8bd79a1f
+.insn 4, 0x8be79a1f
+.insn 4, 0x8b879a1f
+.insn 4, 0x8b479a1f
+.insn 4, 0x8ac79a1f
+.insn 4, 0x89c79a1f

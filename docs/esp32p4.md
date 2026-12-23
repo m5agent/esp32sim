@@ -1181,12 +1181,21 @@ also covers vector zero, signed 32-bit add/subtract and right shift, widening si
 FreeRTOS can save and restore these tasks through the guest's Q, QACC, UA_STATE,
 XACC, SAR, SAR_BYTE, and FFT_BIT_WIDTH register transfers. Unimplemented encodings
 still trap. On rev ≥ 3, the core uses the Xespv2p2 subset, including the vector load, broadcast,
-signed 16-bit lane equality, signed 16-bit lane subtract, 32-bit lane left shifts (saturating or
+signed 16-bit lane equality, signed 16-bit lane subtract and multiply, 32-bit lane left shifts (saturating or
 truncating), bitwise NOT and byte lane-interleave encodings. Both revisions' PIE state is
 controlled by `mext_pie_status` and reflected in `mstatus.XS`.
 See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.
+
+For `esp.vmul.s16` (TRM §4.7.2.147 and Tables 4.4-3/4), the eight signed products
+are shifted right by `SAR[5:0]`, rounded by the instruction or `CFG.vxrm`, and
+saturated to signed 16 bits or truncated. In esp-emu v1.6.0, the default `sat,dyn`
+form agreed on signed overflow, dynamic round-to-nearest-even, and the inexact
+flag. Counts 32 and 63 both sign-filled negative results and zero-filled positive
+results with FLOOR, whereas count 0 left the products unshifted. The vendor model
+trapped on the explicit FLOOR encoding, so the explicit rounding forms use the
+assembler and TRM as their references.
 
 The TRM's SAR section gives the vector shift count as five bits (§4.4.1.3.1), while
 the `esp.vsl.u32`/`esp.vsl.s32` operation listings (§4.7.2.354–355) show `SAR[5:0]`.

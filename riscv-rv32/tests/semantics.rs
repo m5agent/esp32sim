@@ -803,6 +803,60 @@ fn pie_vmul_u16_shifts_rounds_and_saturates() {
     assert_eq!(cpu.read_pie_cfg() & 4, 0);
 }
 
+// TRM Tables 4.4-3/4: signed ties and non-ties distinguish all seven explicit modes.
+fn signed_mul_setup(cpu: &mut Cpu) {
+    cpu.q[4] = q16([0x8000, 0x8000, (-10i16) as u16, (-6i16) as u16, 6, 10, (-5i16) as u16, 5]);
+    cpu.q[2] = q16([0x8000, 0x7fff, 1, 1, 1, 1, 1, 1]);
+    cpu.pie_sar = 2;
+}
+
+#[test]
+fn pie_vmul_s16_rounding_modes() {
+    for (hex, want) in [
+        ("8bc7021f", [-3, -2, 1, 2, -2, 1]), // FLOOR
+        ("8bc70a1f", [-2, -1, 2, 3, -1, 2]), // CEILING
+        ("8bc7121f", [-3, -2, 2, 3, -2, 2]), // away from zero
+        ("8bc71a1f", [-2, -1, 1, 2, -1, 1]), // toward zero
+        ("8bc7821f", [-3, -2, 2, 3, -1, 1]), // nearest, ties away
+        ("8bc78a1f", [-2, -1, 1, 2, -1, 1]), // nearest, ties toward zero
+        ("8bc7921f", [-2, -2, 2, 2, -1, 1]), // nearest, ties even
+    ] {
+        let (cpu, _, trap) = pie_one(hex, signed_mul_setup);
+        assert_eq!(trap, Ok(()), "{hex}");
+        let lanes = l16(cpu.q[4]).map(|v| v as i16);
+        assert_eq!(lanes[..2], [i16::MAX, i16::MIN], "{hex}");
+        assert_eq!(lanes[2..], want, "{hex}");
+        assert_eq!(cpu.pie_cfg & 12, 0, "disabled vxsat and no rounding exception");
+    }
+}
+
+#[test]
+fn pie_vmul_s16_saturation_truncation_and_dynamic_rounding() {
+    // Default sat,dyn, with qz aliasing qx, matches the Espressif esp-emu v1.6.0 probe.
+    for (sar, cfg, want, flags) in [
+        (0, 0x100, [32767, -32768, -10, -6, 6, 10, -5, 5], 4),
+        (2, 0x160, [32767, -32768, -2, -2, 2, 2, -1, 1], 4),
+        (2, 0x170, [32767, -32768, -3, -2, 1, 2, -2, 1], 12),
+        (0, 0x170, [32767, -32768, -10, -6, 6, 10, -5, 5], 4),
+        (31, 0, [0, -1, -1, -1, 0, 0, -1, 0], 0),
+        (32, 0, [0, -1, -1, -1, 0, 0, -1, 0], 0),
+        (63, 0, [0, -1, -1, -1, 0, 0, -1, 0], 0),
+    ] {
+        let (cpu, _, trap) = pie_one("8bc79a1f", |c| {
+            signed_mul_setup(c); c.pie_sar = sar; c.pie_cfg = cfg;
+        });
+        assert_eq!(trap, Ok(()));
+        assert_eq!(l16(cpu.q[4]).map(|v| v as i16), want, "SAR={sar} CFG={cfg:x}");
+        assert_eq!(cpu.pie_cfg, cfg | flags);
+    }
+    let (cpu, _, trap) = pie_one("8bc69a1f", |c| {
+        signed_mul_setup(c); c.pie_sar = 0; c.pie_cfg = 0x100;
+    });
+    assert_eq!(trap, Ok(()));
+    assert_eq!(l16(cpu.q[4]).map(|v| v as i16), [0, -32768, -10, -6, 6, 10, -5, 5]);
+    assert_eq!(cpu.pie_cfg, 0x100);
+}
+
 /// esp.vmul.u16.ld.incp (TRM 4.7.2.156): the product, and qu loaded from rs1 force-aligned, rs1 += 16.
 #[test]
 fn pie_vmul_u16_ld_incp_loads_and_increments() {

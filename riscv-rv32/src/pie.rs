@@ -105,17 +105,31 @@ fn clamp_s32(cpu: &mut Cpu, v: i64, sat: bool) -> u32 {
     c as i32 as u32
 }
 
-/// esp.vmul.u16 qz,qx,qy,sat,rm (TRM 4.7.2.155): each 32-bit lane product shifted right by
-/// SAR[5:0], rounded by rm (TRM 4.4.5), then saturated to 16 bits with sat, else truncated.
-fn vmul_u16(cpu: &mut Cpu, x: u128, y: u128, sat: bool, rm: u32) -> u128 {
+/// Signed 16-bit saturation, or keep the low 16 bits.
+fn clamp_s16(cpu: &mut Cpu, v: i64, sat: bool) -> u32 {
+    if !sat { return (v & 0xffff) as u32; }
+    let c = v.clamp(i16::MIN as i64, i16::MAX as i64);
+    if c != v && cpu.pie_cfg & CFG_VXSAT_EN != 0 { cpu.pie_cfg |= CFG_VXSAT; }
+    c as i16 as u16 as u32
+}
+
+/// esp.vmul.s16/u16 (TRM 4.7.2.147/155): shift each 32-bit lane product right by SAR[5:0],
+/// round per TRM Table 4.4-4, then saturate or keep the low 16 bits.
+fn vmul16(cpu: &mut Cpu, x: u128, y: u128, signed: bool, sat: bool, rm: u32) -> u128 {
     let rm = if rm == RM_DYN { (cpu.pie_cfg >> 4) & 0xf } else { rm };
     let (a, b, s) = (lanes16(x), lanes16(y), cpu.pie_sar & 0x3f);
     let mut out = [0u32; 8];
     for k in 0..8 {
-        let (v, inexact) = round_shr(a[k] as u64 * b[k] as u64, s, rm);
-        // vxrm = 7 (or a reserved 8-15): UNNECESSARY, FLOOR that reports an inexact shift
+        let p = if signed { a[k] as i16 as i64 * b[k] as i16 as i64 } else { a[k] as i64 * b[k] as i64 };
+        // Round the magnitude. Negating it swaps FLOOR and CEILING; the other modes
+        // are symmetric (HALF_UP ties away from zero, HALF_DOWN ties toward zero).
+        let magnitude_rm = if p < 0 {
+            match rm { 0 | 7..=15 => 1, 1 => 0, _ => rm }
+        } else { rm };
+        let (magnitude, inexact) = round_shr(p.unsigned_abs(), s, magnitude_rm);
         if rm >= RM_DYN && inexact { cpu.pie_cfg |= CFG_RM_EXC; }
-        out[k] = clamp(cpu, v as i64, 0xffff, sat);
+        let v = if p < 0 { -(magnitude as i64) } else { magnitude as i64 };
+        out[k] = if signed { clamp_s16(cpu, v, sat) } else { clamp(cpu, v, 0xffff, sat) };
     }
     from16(out)
 }
@@ -136,11 +150,7 @@ fn vsub_s16(cpu: &mut Cpu, x: u128, y: u128, sat: bool) -> u128 {
     let mut out = [0u32; 8];
     for k in 0..8 {
         let v = a[k] as i16 as i64 - b[k] as i16 as i64;
-        out[k] = if !sat { (v & 0xffff) as u32 } else {
-            let c = v.clamp(-0x8000, 0x7fff);
-            if c != v && cpu.pie_cfg & CFG_VXSAT_EN != 0 { cpu.pie_cfg |= CFG_VXSAT; }
-            (c as i16 as u16) as u32
-        };
+        out[k] = clamp_s16(cpu, v, sat);
     }
     from16(out)
 }
@@ -181,13 +191,16 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
     }; }
     match i.op {
         // qz = qx * qy (operand order of the syntax: qz bits 9:7, qx 31:29, qy 28:26)
-        EspVmulU16 => { let v = vmul_u16(cpu, q(q29), q(q26), pie_sat(i.op, w), pie_rm(i.op, w)); cpu.q[q7] = v; }
+        EspVmulU16 | EspVmulS16 => {
+            let v = vmul16(cpu, q(q29), q(q26), i.op == EspVmulS16, pie_sat(i.op, w), pie_rm(i.op, w));
+            cpu.q[q7] = v;
+        }
         // TRM 4.7.2.156: the product as vmul.u16, and qu = load128(rs1), rs1 += 16. The sources
         // are read before either write; qu is written last.
         EspVmulU16LdIncp => {
             let (x, y) = (q(q29), q(q26));
             let m = load!(a);
-            let v = vmul_u16(cpu, x, y, pie_sat(i.op, w), pie_rm(i.op, w));
+            let v = vmul16(cpu, x, y, false, pie_sat(i.op, w), pie_rm(i.op, w));
             cpu.q[q7] = v; cpu.q[q10] = m; cpu.set(i.rs1, a.wrapping_add(16));
         }
         EspVaddU16 | EspVsubU16 => { let v = vaddsub_u16(cpu, q(q29), q(q26), i.op == EspVsubU16, pie_sat(i.op, w)); cpu.q[q20] = v; }
