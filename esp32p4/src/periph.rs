@@ -359,16 +359,50 @@ impl Device for LpAon {
 /// register), which is how the clock code reads back the CPU PLL divider it programmed.
 /// IDF v5.5.3 components/esp_rom/patches/esp_rom_regi2c_esp32p4.c, register/hw_ver1/soc/i2c_ana_mst_reg.h.
 #[derive(Default)]
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+pub struct AnaMst { ram: RegRam, ana: esp_periph::Regi2c, apll_cal_done: bool }
+impl AnaMst {
+    const WRITE: u32 = 1 << 24;
+    // ESP-IDF v6.1 components/soc/esp32p4/include/soc/regi2c_apll.h:
+    // I2C_APLL (0x6f), registers 0 (CAL_RSTB/CAL_START) and 3 (read-only CAL status).
+    const APLL_CAL_CONTROL: u32 = 0x006f;
+    const APLL_CAL_STATUS: u32 = 0x036f;
+    const APLL_CAL_RSTB: u32 = 1 << (16 + 4);
+    const APLL_CAL_START: u32 = 1 << (16 + 5);
+    const APLL_CAL_END: u32 = 1 << (16 + 7);
+
+    pub(crate) fn retain_analog_from(&mut self, old: &mut Self) {
+        self.ana = std::mem::take(&mut old.ana);
+        self.apll_cal_done = old.apll_cal_done;
+    }
+}
 impl Device for AnaMst {
     fn read(&mut self, off: u32) -> u32 {
         match off {
-            0x00 | 0x04 => self.ana.read(0, self.ram.read(off), |_| &0),
+            0x00 | 0x04 => {
+                let control = self.ram.read(off);
+                let word = self.ana.read(0, control, |_| &0);
+                if self.apll_cal_done && control & (Self::WRITE | 0xffff) == Self::APLL_CAL_STATUS {
+                    word | Self::APLL_CAL_END
+                } else {
+                    word
+                }
+            }
             _ => self.ram.read(off),
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
+        if (off == 0x00 || off == 0x04) && v & Self::WRITE != 0 {
+            let address = v & 0xffff;
+            if address != Self::APLL_CAL_STATUS { self.ana.write(0, v); }
+            if address == Self::APLL_CAL_CONTROL {
+                // Complete immediately. IDF clears CAL_START again before polling CAL_END.
+                if v & Self::APLL_CAL_RSTB == 0 {
+                    self.apll_cal_done = false;
+                } else if v & Self::APLL_CAL_START != 0 {
+                    self.apll_cal_done = true;
+                }
+            }
+        }
         self.ram.write(off, v);
         WriteEffect::NONE
     }
@@ -1069,6 +1103,50 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apll_calibration_completes_and_stays_done_after_the_start_pulse() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let ctrl = 0x5012_4000; // IDF v6.1's P4 regi2c_enable_block selects CTRL0.
+        let transfer = |p: &mut Peripherals, word| {
+            p.write32(ctrl, word | (1 << 25));
+            p.read32(ctrl)
+        };
+        assert_eq!(transfer(&mut p, 0x036f), 0x0000_036f);
+        assert_eq!(transfer(&mut p, 0x012a_096f), 0x012a_096f); // Configure DSDM0.
+        assert_eq!(transfer(&mut p, 0x096f), 0x002a_096f);
+        for (cal, status) in [(0x0f, 0), (0x3f, 0x80), (0x1f, 0x80)] {
+            transfer(&mut p, 0x0100_006f | (cal << 16));
+            assert_eq!(transfer(&mut p, 0x006f), 0x006f | (cal << 16));
+            assert_eq!(transfer(&mut p, 0x036f), 0x036f | (status << 16));
+        }
+        assert_eq!(transfer(&mut p, 0x0100_036f), 0x0100_036f);
+        assert_eq!(transfer(&mut p, 0x036f), 0x0080_036f);
+        transfer(&mut p, 0x012f_006f); // Reset asserted, even with START set.
+        assert_eq!(transfer(&mut p, 0x036f), 0x0000_036f);
+        transfer(&mut p, 0x011f_006f); // Releasing reset alone doesn't start calibration.
+        assert_eq!(transfer(&mut p, 0x036f), 0x0000_036f);
+        transfer(&mut p, 0x013f_006f);
+        assert_eq!(transfer(&mut p, 0x036f), 0x0080_036f);
+    }
+
+    #[test]
+    fn apll_status_is_read_only_and_other_analog_registers_are_unchanged() {
+        let mut ana = AnaMst::default();
+        ana.write(0, 0x01ff_036f);
+        ana.write(4, 0x0040_036f); // Read control containing stale data.
+        assert_eq!(ana.read(4), 0x0000_036f);
+        ana.write(4, 0x015a_0370);
+        ana.write(0, 0x0370);
+        assert_eq!(ana.read(0), 0x005a_0370);
+        ana.write(0, 0x0870);
+        assert_eq!(ana.read(0), 0x0000_0870);
+        ana.write(0, 0x01a5_046f);
+        ana.write(4, 0x046f);
+        assert_eq!(ana.read(4), 0x00a5_046f);
+        ana.write(8, 0x793c_036f);
+        assert_eq!(ana.read(8), 0x793c_036f);
+    }
 
     #[test]
     fn uart_config_update_completes_on_every_controller() {
