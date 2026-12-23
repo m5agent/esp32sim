@@ -539,6 +539,74 @@ mod tests {
         assert_eq!(i2c.read(0x60) & (1 << 31), 0, "the unexecuted READ is not marked done");
     }
 
+    // ESP32-P4 TRM §42.7: TRANS_COMPLETE is raised when the controller detects STOP, and
+    // INT_RAW is WTC through INT_CLR. ESP-IDF v5.5.4's p4 i2c_master waits for BUS_BUSY to
+    // clear and disables INT_ENA before the ISR clears this raw bit; a later probe re-enables
+    // interrupts and takes the stale completion as I2C_EVENT_DONE (fixed upstream in
+    // espressif/esp-idf commit 83b6b87669e4). Keep both hardware semantics covered here.
+    #[test]
+    fn raw_interrupts_are_only_cleared_by_int_clr_and_survive_disable_enable() {
+        let mut i2c = I2c::new();
+        // NACK on a missing device, then let the automatic STOP complete: both NACK and
+        // TRANS_COMPLETE remain raw until INT_CLR. Disabling INT_ENA masks the status and
+        // lowers the interrupt line but does not discard the latched raw bit.
+        i2c.write(0x28, INT_NACK | INT_TRANS_COMPLETE);
+        i2c.write(0x58, 6 << 11); // START
+        i2c.write(0x5c, (1 << 11) | (1 << 8) | 1); // WRITE, ACK checked, one byte
+        i2c.write(0x60, 2 << 11); // STOP
+        i2c.write(0x1c, 0x63 << 1);
+        i2c.write(0x04, 1 << 5);
+        i2c.advance(u64::MAX);
+        assert_eq!(i2c.read(0x20) & (INT_NACK | INT_TRANS_COMPLETE), INT_NACK | INT_TRANS_COMPLETE);
+        assert_eq!(i2c.read(0x2c) & (INT_NACK | INT_TRANS_COMPLETE), INT_NACK | INT_TRANS_COMPLETE);
+        assert!(i2c.irq());
+        i2c.write(0x24, INT_NACK); // ISR clears only the NACK bit
+        assert_eq!(i2c.read(0x20), INT_TRANS_COMPLETE);
+        assert_eq!(i2c.read(0x2c), INT_TRANS_COMPLETE);
+        i2c.write(0x28, 0); // task disables interrupts while the completion is still latched
+        assert_eq!(i2c.read(0x2c), 0);
+        assert!(!i2c.irq());
+        assert_eq!(i2c.read(0x20), INT_TRANS_COMPLETE, "masking does not clear the raw bit");
+        i2c.write(0x28, INT_TRANS_COMPLETE); // next transaction re-enables: stale completion fires
+        assert_eq!(i2c.read(0x2c), INT_TRANS_COMPLETE);
+        assert!(i2c.irq());
+        i2c.write(0x24, INT_TRANS_COMPLETE);
+        assert_eq!(i2c.read(0x20), 0);
+        assert!(!i2c.irq());
+    }
+
+    #[test]
+    fn nack_stop_completion_latches_after_bus_busy_clears_while_irq_is_disabled() {
+        let mut i2c = I2c::new();
+        // Probe sequence: address NACK, ISR clears NACK, task polls SR until BUS_BUSY clears,
+        // then disables INT_ENA before the STOP completion interrupt is serviced. The latched
+        // TRANS_COMPLETE raw bit is still pending when the next probe enables interrupts.
+        i2c.write(0x28, INT_NACK | INT_TRANS_COMPLETE);
+        i2c.write(0x58, 6 << 11);
+        i2c.write(0x5c, (1 << 11) | (1 << 8) | 1);
+        i2c.write(0x60, 2 << 11);
+        i2c.write(0x1c, 0x63 << 1);
+        i2c.write(0x04, 1 << 5);
+        for _ in 0..200 {
+            if i2c.int_raw & INT_NACK != 0 { break; }
+            i2c.advance(1);
+        }
+        assert_ne!(i2c.int_raw & INT_NACK, 0);
+        i2c.write(0x24, INT_NACK);
+        assert_ne!(i2c.read(0x08) & (1 << 4), 0, "bus still busy during the error STOP");
+        for _ in 0..1000 {
+            if i2c.read(0x08) & (1 << 4) == 0 { break; }
+            i2c.advance(1);
+        }
+        assert_eq!(i2c.read(0x08) & (1 << 4), 0, "bus released after the error STOP");
+        assert_eq!(i2c.read(0x20), INT_TRANS_COMPLETE);
+        i2c.write(0x28, 0);
+        assert!(!i2c.irq());
+        assert_eq!(i2c.read(0x20), INT_TRANS_COMPLETE, "completion stays stale");
+        i2c.write(0x28, INT_TRANS_COMPLETE);
+        assert_eq!(i2c.read(0x2c), INT_TRANS_COMPLETE);
+    }
+
     #[test]
     fn classic_executes_sixteen_slots_and_old_stop_opcode() {
         let mut classic = I2c::new_classic();
