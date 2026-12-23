@@ -33,6 +33,7 @@ fn rtc_timer_wakes_both_cores_after_light_sleep() {
 
 const RTC_SLEEP_BASE: u32 = 0x6000_8000;
 const GPIO_SLEEP_TRIGGER: u32 = 1 << (15 + 2);
+const TIMER_SLEEP_TRIGGER: u32 = 1 << (15 + 3);
 const GPIO_SLEEP_LOW: u32 = (1 << 10) | (4 << 7);
 const GPIO_SLEEP_HIGH: u32 = (1 << 10) | (5 << 7);
 
@@ -113,7 +114,8 @@ fn rtc_timer_wakes_when_the_gpio_level_stays_inactive() {
     let mut bus = SocBus::new(1024, 1024, [0; 6]);
     bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
     bus.write32(rtc + 0x04, 2).unwrap();
-    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER | (1 << 18)).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER | TIMER_SLEEP_TRIGGER).unwrap();
+    bus.write32(rtc + 0x68, (1 << 30) | (1 << (12 + 3))).unwrap(); // Reject only if the timer is due at entry.
     bus.write32(rtc + 0x18, 1 << 31).unwrap();
     assert!(bus.rtc_sleeping());
     bus.tick(3_200);
@@ -126,11 +128,11 @@ fn rtc_gpio_wake_requires_a_global_trigger_and_enabled_level_pin() {
     use esp_soc::SocBus as _;
 
     let rtc = RTC_SLEEP_BASE;
-    for (wake, pin_config) in [(0, GPIO_SLEEP_LOW), (GPIO_SLEEP_TRIGGER, 4 << 7), (GPIO_SLEEP_TRIGGER, (1 << 10) | (2 << 7))] {
+    for pin_config in [4 << 7, (1 << 10) | (2 << 7)] {
         let mut bus = SocBus::new(1024, 1024, [0; 6]);
         bus.write32(rtc + 0x04, 1).unwrap(); // timer wake disabled
         bus.write32(gpio_pin_reg(11), pin_config).unwrap();
-        bus.write32(rtc + 0x3c, wake).unwrap();
+        bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
         bus.write32(rtc + 0x18, 1 << 31).unwrap();
         bus.gpio_set_input(11, false);
         bus.tick(240_000);
@@ -138,6 +140,76 @@ fn rtc_gpio_wake_requires_a_global_trigger_and_enabled_level_pin() {
         assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 0);
         bus.reboot([0; 6]);
         assert!(!bus.rtc_sleeping());
+    }
+}
+
+#[test]
+fn rtc_unsupported_wake_sources_leave_cores_and_apb_running() {
+    use esp_soc::{CoreState, Soc};
+
+    let rtc = RTC_SLEEP_BASE;
+    // ESP-IDF v5.4.2 soc/rtc.h: EXT0/1, UART0/1, touch and ULP trigger bits.
+    for deep in [true, false] {
+        let unsupported = [1, 2, 3, 1 << 6, 1 << 7, 1 << 8, 1 << 9, 0];
+        // RTC_GPIO_TRIG_EN is also unsupported in deep sleep.
+        for wake in unsupported.into_iter().chain(deep.then_some(1 << 2)) {
+            let mut bus = SocBus::new(1024, 1024, [0; 6]);
+            bus.write32(0x600c_0000, 1 << 1).unwrap(); // CORE_1_CLKGATE_EN
+            bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
+            bus.write32(rtc + 0x90, u32::from(deep) << 31).unwrap();
+            bus.write32(rtc + 0x3c, wake << 15).unwrap();
+            bus.write32(rtc + 0x18, 1 << 31).unwrap();
+            assert!(!bus.rtc_sleeping(), "deep={deep}, WAKEUP_ENA={wake:#x}");
+            for core in 0..2 {
+                assert!(matches!(crate::S3::core_state(&bus, core), CoreState::Running));
+            }
+            let systimer_before = bus.periph.systimer.unit;
+            bus.tick(1_600);
+            bus.flush_ticks();
+            assert_ne!(bus.periph.systimer.unit, systimer_before);
+            assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 0);
+        }
+    }
+}
+
+#[test]
+fn rtc_deep_sleep_with_timer_still_resets() {
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(rtc + 0x90, 1 << 31).unwrap(); // DIG_WRAP_POWER_DOWN
+    bus.write32(rtc + 0x04, 1).unwrap();
+    bus.write32(rtc + 0x3c, TIMER_SLEEP_TRIGGER | (1 << 15)).unwrap(); // Also arm EXT0.
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert!(bus.rtc_sleeping());
+    bus.tick(1_600);
+    assert!(!bus.rtc_sleeping());
+    assert!(bus.periph.rtc.sw_reset);
+    assert_eq!(bus.periph.rtc.reset_cause, 5);
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 3);
+}
+
+#[test]
+fn rtc_due_timer_rejects_light_sleep_only_when_enabled() {
+    let rtc = RTC_SLEEP_BASE;
+    for (alarm, reject_enable, rejected) in [(2, 1 << 30, true), (1, 1 << 30, true), (2, 0, false)] {
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.tick(3_200);
+        bus.flush_ticks();
+        assert_eq!(bus.periph.rtc.slow_ticks, 2);
+        bus.write32(rtc + 0x04, alarm).unwrap();
+        bus.write32(rtc + 0x3c, TIMER_SLEEP_TRIGGER).unwrap();
+        bus.write32(rtc + 0x68, reject_enable | (1 << (12 + 3))).unwrap();
+        bus.write32(rtc + 0x40, 3).unwrap(); // Enable both sleep interrupts.
+        bus.write32(rtc + 0x18, 1 << 31).unwrap();
+        assert!(!bus.rtc_sleeping());
+        assert!(!bus.periph.rtc.sw_reset);
+        let state_bit = if rejected { 1 << 30 } else { 1 << 29 };
+        let raw_bit = if rejected { 2 } else { 1 };
+        assert_eq!(bus.read32(rtc + 0x18).unwrap() & (7 << 29), state_bit);
+        assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, raw_bit);
+        assert_eq!(bus.read32(rtc + 0x48).unwrap() & 3, raw_bit);
+        assert_eq!(bus.read32(rtc + 0x128).unwrap(), if rejected { 1 << 3 } else { 0 });
+        assert_eq!(bus.read32(rtc + 0x130).unwrap(), if rejected { 0 } else { 1 << 3 });
     }
 }
 
@@ -168,35 +240,57 @@ fn rtc_gpio_active_at_entry_rejects_sleep_only_when_requested() {
 }
 
 #[test]
+fn rtc_digital_only_gpio_rejects_sleep_at_active_level() {
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(gpio_pin_reg(38), GPIO_SLEEP_HIGH).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
+    bus.write32(rtc + 0x68, (1 << 30) | (1 << (12 + 2))).unwrap();
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert!(!bus.rtc_sleeping());
+    assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 2);
+    assert_eq!(bus.read32(rtc + 0x128).unwrap(), 1 << 2);
+}
+
+#[test]
 fn rtc_gpio_wake_drains_board_edges_at_the_board_deadline() {
     use crate::board::BoardModel;
+    use esp_soc::board::BoardEdge;
+    use esp_soc::SocBus as _;
 
-    struct WakeBoard { now: u64, edge: Option<esp_soc::board::BoardEdge> }
+    struct WakeBoard { now: u64, edges: Vec<BoardEdge> }
     impl BoardModel for WakeBoard {
         fn name(&self) -> &'static str { "rtc-wake-test" }
         fn advance_to(&mut self, cycle: u64) { self.now = cycle; }
-        fn next_deadline(&self) -> Option<u64> { self.edge.as_ref().map(|edge| edge.cycle) }
-        fn take_edges(&mut self) -> Vec<esp_soc::board::BoardEdge> {
-            if self.edge.as_ref().is_some_and(|edge| edge.cycle <= self.now) {
-                return self.edge.take().into_iter().collect();
+        fn next_deadline(&self) -> Option<u64> { self.edges.first().map(|edge| edge.cycle) }
+        fn take_edges(&mut self) -> Vec<BoardEdge> {
+            if self.next_deadline().is_some_and(|cycle| cycle <= self.now) {
+                return std::mem::take(&mut self.edges);
             }
             Vec::new()
         }
     }
 
     let rtc = RTC_SLEEP_BASE;
-    let mut bus = SocBus::new(1024, 1024, [0; 6]);
-    let edge = esp_soc::board::BoardEdge { cycle: 12_000, pin: 11, level: false };
-    bus.board = Box::new(WakeBoard { now: 0, edge: Some(edge) });
-    bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
-    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
-    bus.write32(rtc + 0x18, 1 << 31).unwrap();
-    assert_eq!(bus.next_deadline(), 12_000);
-    bus.tick(11_999);
-    assert!(bus.rtc_sleeping());
-    bus.tick(1);
-    assert!(!bus.rtc_sleeping());
-    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 2);
+    for (timer_wake, cause) in [(0, 1 << 2), (TIMER_SLEEP_TRIGGER, (1 << 3) | (1 << 2))] {
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.gpio_set_input(38, false);
+        let edges = vec![BoardEdge { cycle: 12_800, pin: 11, level: false },
+                         BoardEdge { cycle: 12_800, pin: 38, level: true }];
+        bus.board = Box::new(WakeBoard { now: 0, edges });
+        bus.write32(rtc + 0x428 + 4 * 11, GPIO_SLEEP_LOW).unwrap(); // RTC_GPIO_PIN11
+        bus.write32(gpio_pin_reg(38), GPIO_SLEEP_HIGH).unwrap(); // Digital-only pin
+        bus.write32(rtc + 0x04, 8).unwrap(); // Eight RTC ticks, also 12,800 cycles.
+        bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER | timer_wake).unwrap();
+        bus.write32(rtc + 0x18, 1 << 31).unwrap();
+        assert_eq!(bus.next_deadline(), 12_800);
+        bus.tick(12_799);
+        assert!(bus.rtc_sleeping());
+        bus.tick(1);
+        assert!(!bus.rtc_sleeping());
+        assert_eq!(bus.periph.gpio.input & ((1 << 11) | (1 << 38)), 1 << 38);
+        assert_eq!(bus.read32(rtc + 0x130).unwrap(), cause);
+    }
 }
 
 struct ProbeBoard {

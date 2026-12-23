@@ -23,8 +23,19 @@ pub(crate) struct RtcSleep {
 }
 
 impl RtcSleep {
+    fn timer_remaining(&self, now: u64) -> Option<u64> {
+        let relative = self.timer_target?.wrapping_sub(now) & TIMER_MASK;
+        Some(if relative & (1 << 47) == 0 { relative } else { 0 })
+    }
+
     fn gpio_asserted(&self, levels: u64) -> bool {
         (self.gpio_low & !levels) | (self.gpio_high & levels) != 0
+    }
+
+    fn active_sources(&self, now: u64, levels: u64) -> u32 {
+        let timer = self.timer_remaining(now) == Some(0);
+        let gpio = self.gpio_asserted(levels);
+        (u32::from(timer) * TIMER_WAKE) | (u32::from(gpio) * GPIO_WAKE)
     }
 }
 
@@ -45,10 +56,16 @@ impl SocBus {
 
     fn enter_rtc_sleep(&mut self) {
         let rtc = &self.periph.rtc.ram;
-        let wake = rtc.read(0x3c) >> 15;
-        let reject = rtc.read(0x68);
         let deep = rtc.read(0x90) & DIGITAL_WRAP_POWER_DOWN != 0;
-        let gpio_reject = reject & LIGHT_SLEEP_REJECT_EN != 0 && (reject >> 12) & GPIO_WAKE != 0;
+        let wake = (rtc.read(0x3c) >> 15) & if deep { TIMER_WAKE } else { TIMER_WAKE | GPIO_WAKE };
+        // Preserve the timer-only model's early return for requests we cannot service.
+        if wake == 0 { return; }
+        let reject_conf = rtc.read(0x68);
+        let reject = if !deep && reject_conf & LIGHT_SLEEP_REJECT_EN != 0 {
+            reject_conf >> 12 // SLEEP_REJECT_ENA
+        } else {
+            0
+        };
         let mut sleep = RtcSleep {
             timer_target: (wake & TIMER_WAKE != 0).then(|| {
                 u64::from(rtc.read(4)) | (u64::from(rtc.read(8) & 0xffff) << 32)
@@ -57,7 +74,7 @@ impl SocBus {
             gpio_high: 0,
             deep,
         };
-        if !deep && (wake & GPIO_WAKE != 0 || gpio_reject) {
+        if (wake | reject) & GPIO_WAKE != 0 {
             // gpio_wakeup_enable() programs GPIO_PINn and, for RTC pads 0..21,
             // RTC_GPIO_PINn. Both use WAKEUP_ENABLE[10] and INT_TYPE[9:7].
             for pin in (0..22).chain(26..self.periph.gpio.pins) {
@@ -73,38 +90,38 @@ impl SocBus {
                     }
                 }
             }
-            if gpio_reject && sleep.gpio_asserted(self.periph.gpio.input) {
-                self.finish_rtc_sleep(GPIO_WAKE, SLEEP_REJECT, SLEEP_REJECT_RAW, 0x128);
+        }
+        // IDF permits active wake sources to reject light sleep before clocks stop.
+        if reject != 0 {
+            let cause = sleep.active_sources(self.periph.rtc.slow_ticks, self.periph.gpio.input) & reject;
+            if cause != 0 {
+                self.finish_rtc_sleep(cause, SLEEP_REJECT, SLEEP_REJECT_RAW, 0x128);
                 return;
             }
-            if wake & GPIO_WAKE == 0 {
-                sleep.gpio_low = 0;
-                sleep.gpio_high = 0;
-            }
+        }
+        if wake & GPIO_WAKE == 0 {
+            sleep.gpio_low = 0;
+            sleep.gpio_high = 0;
         }
         let rtc = &mut self.periph.rtc.ram;
         rtc.write(0x18, rtc.read(0x18) & !(SLEEP_REJECT | SLEEP_WAKEUP));
-        // With no armed wake source the cores stay held until reset.
         self.rtc_sleep = Some(sleep);
         self.irq_dirty = true;
         if self.debug.has("rtc-sleep") {
             let mode = if deep { "deep" } else { "light" };
-            let source = sleep_source(wake & if deep { TIMER_WAKE } else { TIMER_WAKE | GPIO_WAKE });
+            let source = sleep_source(wake);
             eprintln!("[rtc-sleep] enter {source} {mode} sleep t={:.6}s", self.cycles as f64 / CPU_HZ as f64);
         }
         self.check_rtc_wake();
     }
 
     pub(crate) fn rtc_timer_remaining(&self) -> Option<u64> {
-        let relative = self.rtc_sleep.as_ref()?.timer_target?.wrapping_sub(self.periph.rtc.slow_ticks) & TIMER_MASK;
-        Some(if relative & (1 << 47) == 0 { relative } else { 0 })
+        self.rtc_sleep.as_ref()?.timer_remaining(self.periph.rtc.slow_ticks)
     }
 
     pub(crate) fn check_rtc_wake(&mut self) {
         let Some(sleep) = &self.rtc_sleep else { return; };
-        let timer = self.rtc_timer_remaining() == Some(0);
-        let gpio = sleep.gpio_asserted(self.periph.gpio.input);
-        let cause = (u32::from(timer) * TIMER_WAKE) | (u32::from(gpio) * GPIO_WAKE);
+        let cause = sleep.active_sources(self.periph.rtc.slow_ticks, self.periph.gpio.input);
         if cause == 0 { return; }
         if sleep.deep {
             // Deep sleep loses digital CPU state. The RTC reset keeps its
