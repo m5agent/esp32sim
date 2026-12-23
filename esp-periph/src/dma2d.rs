@@ -272,11 +272,11 @@ impl Dma2d {
     /// dma2d_struct.h and dma2d_ll_{tx,rx}_configure_color_space_conv). The matrix
     /// consumes high/middle/low bytes and uses signed fixed-point coefficients.
     fn convert(&self, input: bool, ch: usize, data: Vec<u8>) -> Result<Vec<u8>, Refusal> {
-        self.convert_pixels(input, ch, data, false)
+        self.convert_pixels(input, ch, data, false, true)
     }
 
     // JPEG supplies raster-order triples after expansion of its subsampled chroma.
-    fn convert_pixels(&self, input: bool, ch: usize, data: Vec<u8>, jpeg: bool) -> Result<Vec<u8>, Refusal> {
+    fn convert_pixels(&self, input: bool, ch: usize, mut data: Vec<u8>, jpeg: bool, complete: bool) -> Result<Vec<u8>, Refusal> {
         let (c, base, off) = if input { (&self.inp[ch], IN_BASE + STRIDE * ch as u32, 0x4c) }
                              else { (&self.out[ch], STRIDE * ch as u32, 0x48) };
         let ctrl = c.regs[off as usize / 4];
@@ -296,7 +296,10 @@ impl Dma2d {
         let orders = [[0, 1, 2], [1, 0, 2], [2, 0, 1], [0, 2, 1], [1, 2, 0], [2, 1, 0]];
         let pre = orders.get((scramble & 7) as usize).ok_or(refuse)?;
         let post = orders.get(if input { (scramble >> 3 & 7) as usize } else { 0 }).ok_or(refuse)?;
-        if !data.len().is_multiple_of(src_bytes) || data.len() / src_bytes * dst_bytes > STREAM_LIMIT { return Err(refuse); }
+        let trailing = data.len() % src_bytes;
+        if (complete && trailing != 0) || data.len() / src_bytes * dst_bytes > STREAM_LIMIT { return Err(refuse); }
+        // TRM §6.4.7 processes colors per pixel. A TX descriptor fault can cut a pixel short.
+        data.truncate(data.len() - trailing);
         let sign = |v: u32, bits: u32| ((v << (32 - bits)) as i32) >> (32 - bits);
         let coeff: [[i32; 4]; 3] = std::array::from_fn(|i| {
             let index = off as usize / 4 + 2 + i * 2;
@@ -307,9 +310,7 @@ impl Dma2d {
             // Opaque two-byte pixels can pass through the scrambler without reinterpretation.
             if dst == 0 || proc || pre[2] != 2 || post[2] != 2 { return Err(refuse); }
             if pre[0] != post[0] {
-                let mut data = data;
                 for pixel in data.as_chunks_mut::<2>().0 { pixel.swap(0, 1); }
-                return Ok(data);
             }
             return Ok(data);
         }
@@ -402,7 +403,7 @@ impl Dma2d {
             (3 | 0, 7) => Some(pixels),
             // TRM table 33.7-6: 4:4:4 uses input 2. The v5.5.4 JPEG driver selects 0 for every
             // RGB output; the HAL also defines separate 4:4:4 options that select input 2.
-            (0, 2) | (1 | 2, 0) => self.convert_pixels(true, rx, pixels, true).ok(),
+            (0, 2) | (1 | 2, 0) => self.convert_pixels(true, rx, pixels, true, true).ok(),
             _ => None,
         };
         let Some(data) = data else {
@@ -443,7 +444,10 @@ impl Dma2d {
                     (data, false)
                 }
             };
-            match self.convert(false, tx, data).and_then(|data| self.convert(true, rx, data)) {
+            let data = self.convert_pixels(false, tx, data, false, complete)
+                .and_then(|data| self.convert_pixels(true, rx, data, false, complete));
+            match data {
+                Ok(data) if !complete && data.is_empty() => self.inp[rx].running = false,
                 Ok(data) => {
                     if self.scatter(rx, &data, None, complete, mem).is_err() { self.in_error(rx); }
                     if complete { self.transfers.0 += 1; }

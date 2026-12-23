@@ -1667,6 +1667,65 @@ mod tests {
     }
 
     #[test]
+    fn dma2d_m2m_keeps_whole_pixels_when_a_later_tx_descriptor_faults() {
+        let tx = 0x5008_8000;
+        let rx = 0x5008_8500;
+        let head = 0x4ff0_1000;
+        let next = head + 24;
+        let tail = next + 24;
+        let dest = 0x4ff0_1080;
+        let src = 0x4ff0_2000;
+        let dst = 0x4ff0_3000;
+        // RGB888 identity and 16-bit byte swap. Both streams end mid-pixel on a TX fault.
+        for (format, control, scramble, length, partial, full) in [
+            ("RGB888", 3 << 3 | 2, 0, 4, [0x1122_3344, 0xdead_7788], [0x1122_3344, 0x5566_7788, 0x99aa_bbcc]),
+            ("16-bit", 2 << 3 | 2, 1, 3, [0x2211_4433, 0xdead_8877], [0x2211_4433, 0x66cc_8877, 0x99ef_bbaa]),
+        ] {
+            for check_owner in [true, false] {
+                let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+                for (i, word) in [0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xdead_beef].into_iter().enumerate() {
+                    b.write32(src + i as u32 * 4, word).unwrap();
+                    b.write32(dst + i as u32 * 4, 0xdead_beef).unwrap();
+                }
+                for (addr, desc) in [
+                    (head, [0xc001_0004, 0, 0, src, next]),
+                    (next, [0x8000_0004 | length << 14, 0, 0, src + 4, tail]),
+                    (tail, [0x4000_0008 | (8 - length) << 14, 0, 0, src + 8, 0]),
+                    (dest, [0x8000_0010, 0, 0, dst, 0]),
+                ] {
+                    for (i, word) in desc.into_iter().enumerate() {
+                        b.write32(addr + i as u32 * 4, word).unwrap();
+                    }
+                }
+                for (off, value) in [
+                    (0, 1 | u32::from(check_owner) << 4), (8, 0xf), (0x38, 4), (0x48, control),
+                    (0x4c, scramble), (0x20, head), (0x1c, 1 << 21),
+                ] {
+                    b.write32(tx + off, value).unwrap();
+                }
+                for (off, value) in [(0, 0x11), (8, 0xf), (0x20, dest), (0x1c, 1 << 22)] {
+                    b.write32(rx + off, value).unwrap();
+                }
+                let raw = (b.read32(tx + 4).unwrap(), b.read32(rx + 4).unwrap());
+                let words = std::array::from_fn(|i| b.read32(dst + i as u32 * 4).unwrap());
+                if check_owner {
+                    assert_eq!((raw, words), ((7, 0), [partial[0], partial[1], 0xdead_beef]), "{format}");
+                    assert_eq!(b.read32(tx + 0x28).unwrap(), head);
+                    assert_eq!(b.read32(tx + 0x2c).unwrap(), tail);
+                    assert_eq!(b.read32(head).unwrap(), 0x4001_0004);
+                    assert_eq!(b.read32(next).unwrap(), 4 | length << 14);
+                    assert_eq!(b.read32(tail).unwrap(), 0x4000_0008 | (8 - length) << 14);
+                    assert_eq!(b.read32(dest).unwrap(), 0x8000_0010);
+                } else {
+                    assert_eq!((raw, words), ((0xb, 3), full), "{format}");
+                    assert_eq!(b.read32(dest).unwrap(), 0x4003_0010);
+                }
+                assert_eq!(b.read32(dst + 12).unwrap(), 0xdead_beef);
+            }
+        }
+    }
+
+    #[test]
     fn rev3_dma2d_rx2_completion_reaches_the_configured_clic() {
         let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
         let rx = 0x5008_8700;
