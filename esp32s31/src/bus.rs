@@ -1856,7 +1856,7 @@ mod tests {
         b.cache.write_register(PSRAM_MMU + 0x380, 0).unwrap(); b.cache.write_register(PSRAM_MMU + 0x37c, 0xc01).unwrap(); // vpage 0 -> ppage 1
         b.cache.psram_bytes_mut()[65536 + 16..65536 + 24].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         let (tx, rx, dst) = (SRAM_BASE + 0x100, SRAM_BASE + 0x200, SRAM_BASE + 0x300);
-        for (i, w) in [8 << 14 | 3 << 30, 0, 0, PSRAM_VADDR + 16, 0].into_iter().enumerate() { b.write32(tx + 4 * i as u32, w).unwrap(); }
+        for (i, w) in [8 | 8 << 14 | 3 << 30, 0, 0, PSRAM_VADDR + 16, 0].into_iter().enumerate() { b.write32(tx + 4 * i as u32, w).unwrap(); }
         for (i, w) in [16 | 1 << 31, 0, 0, dst, 0].into_iter().enumerate() { b.write32(rx + 4 * i as u32, w).unwrap(); }
         b.write32(DMA2D + 0x608, 2).unwrap(); b.write32(DMA2D + 0x600, 1).unwrap(); b.write32(DMA2D + 0x63c, 3).unwrap();
         b.write32(DMA2D + 0x620, rx).unwrap(); b.write32(DMA2D + 0x61c, 1 << 22).unwrap();
