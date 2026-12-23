@@ -1658,12 +1658,12 @@ mod tests {
         assert_ne!(b.read32(tx + 0x1c).unwrap() & (1 << 23), 0); // TX parked.
         assert_eq!(b.read32(head).unwrap(), 0x4001_0004);
         assert_eq!(b.read32(tail).unwrap(), 0x0001_0004);
-        assert_eq!(b.read32(dest).unwrap(), 0x8000_0004);
-        assert_eq!(b.read32(rx + 0x04).unwrap(), 0);
+        assert_eq!(b.read32(dest).unwrap(), 0x0001_0004);
+        assert_eq!(b.read32(rx + 0x04).unwrap(), 1); // IN_DONE without IN_SUC_EOF.
         b.periph.refresh_lines();
         let tx_irq = 1 << (crate::periph::src::DMA2D_OUT_CH0 - 96);
         let rx_irq = 1 << (crate::periph::src::DMA2D_IN_CH0 - 96);
-        assert_eq!(b.periph.source_status()[3] & (tx_irq | rx_irq), tx_irq);
+        assert_eq!(b.periph.source_status()[3] & (tx_irq | rx_irq), tx_irq | rx_irq);
     }
 
     #[test]
@@ -1722,6 +1722,50 @@ mod tests {
                 }
                 assert_eq!(b.read32(dst + 12).unwrap(), 0xdead_beef);
             }
+        }
+    }
+
+    #[test]
+    fn dma2d_m2m_retires_full_rx_descriptor_without_eof_on_tx_fault() {
+        let tx = 0x5008_8000;
+        let rx = 0x5008_8500;
+        let head = 0x4ff0_1000;
+        let tail = head + 24;
+        let dest = 0x4ff0_1040;
+        let src = 0x4ff0_2000;
+        let dst = 0x4ff0_3000;
+        // The eight TX bytes contain two whole RGB888 pixels and two trailing bytes.
+        // Seed the RX upper LENGTH field to check DW1 writeback independently of DW0.
+        for (size, rx_raw, dw0, dw1) in [(6, 1, 0x0001_8006, 0x4000_0000), (7, 0, 0x8000_0007, 0x4000_4000)] {
+            let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+            b.write32(src, 0x1122_3344).unwrap();
+            b.write32(src + 4, 0x5566_7788).unwrap();
+            b.write32(dst + 4, 0xdead_beef).unwrap();
+            for (addr, desc) in [
+                (head, [0xc002_0008, 0, 0, src, tail]),
+                (tail, [0x0001_0004, 0, 0, src, 0]), // CPU-owned successor.
+                (dest, [0x8000_0000 | size, 0x4000_4000, 0, dst, 0]),
+            ] {
+                for (i, word) in desc.into_iter().enumerate() {
+                    b.write32(addr + i as u32 * 4, word).unwrap();
+                }
+            }
+            for (off, value) in [(0, 0x11), (0x38, 4), (0x48, 3 << 3 | 2), (0x20, head), (0x1c, 1 << 21)] {
+                b.write32(tx + off, value).unwrap();
+            }
+            for (off, value) in [(0, 0x11), (8, 1), (0x20, dest), (0x1c, 1 << 22)] {
+                b.write32(rx + off, value).unwrap();
+            }
+            assert_eq!(b.read32(dst).unwrap(), 0x1122_3344);
+            assert_eq!(b.read32(dst + 4).unwrap(), 0xdead_7788);
+            assert_eq!(b.read32(tx + 4).unwrap(), 7);
+            let completion = (b.read32(rx + 4).unwrap(), b.read32(dest).unwrap(), b.read32(dest + 4).unwrap());
+            assert_eq!(completion, (rx_raw, dw0, dw1), "RX SIZE={size}");
+            assert_eq!(b.read32(rx + 0x28).unwrap(), 0); // No successful EOF descriptor.
+            assert_ne!(b.read32(rx + 0x1c).unwrap() & (1 << 24), 0); // RX parked.
+            b.periph.refresh_lines();
+            let rx_irq = 1 << (crate::periph::src::DMA2D_IN_CH0 - 96);
+            assert_eq!(b.periph.source_status()[3] & rx_irq != 0, rx_raw != 0);
         }
     }
 

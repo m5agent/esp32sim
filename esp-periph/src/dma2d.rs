@@ -197,9 +197,8 @@ impl Dma2d {
         Err(data)
     }
 
-    /// Write a byte stream down an RX chain. The descriptor holding the last byte gets SUC_EOF
-    /// and (1D) the received length; owner is handed back to the CPU on each one used.
-    /// A TX fault can end the available bytes before RX reaches a completion boundary.
+    /// Write a byte stream down an RX chain. Full descriptors and the descriptor ending a
+    /// complete frame return ownership and (1D) the received length. Only frame end sets SUC_EOF.
     fn scatter(&mut self, ch: usize, data: &[u8], block: Option<Block>, complete: bool, mem: &mut impl SdmmcMemory) -> Result<bool, Fault> {
         let mut addr = self.inp[ch].desc;
         let mut pos = 0;
@@ -214,7 +213,7 @@ impl Dma2d {
             }
             if self.inp[ch].conf0() >> 4 & 1 != 0 && !d.owner() { return Err(Fault::Prohibited); }
             let start = pos;
-            if d.d2() {
+            let capacity = if d.d2() {
                 let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
                 for r in 0..rows {
                     if pos >= data.len() { break; }
@@ -222,15 +221,18 @@ impl Dma2d {
                     mem.write(start.wrapping_add((r * stride) as u32), &data[pos..pos + n])?;
                     pos += n;
                 }
+                row * rows
             } else {
                 let n = d.size().min(data.len() - pos);
                 mem.write(d.buf, &data[pos..pos + n])?;
                 pos += n;
-            }
+                d.size()
+            };
 
             let last = pos >= data.len();
-            if last && !complete {
-                // The synchronous transfer stops at this RX descriptor, with no RX EOF or writeback.
+            let eof = last && complete;
+            // P4 rev 1.3 TRM table 6.4-1 and §6.6: descriptor completion is independent of frame EOF.
+            if last && !complete && pos - start < capacity {
                 let c = &mut self.inp[ch];
                 c.desc = addr;
                 c.running = false;
@@ -240,7 +242,7 @@ impl Dma2d {
             if self.inp[ch].conf0() & 1 == 0 && self.inp[ch].regs[0x3c / 4] & 7 == PERI_JPEG {
                 w0 &= !RX_ERR_EOF;
             }
-            if last { w0 |= 1 << 30; }
+            if eof { w0 |= 1 << 30; }
             if d.d2() {
                 if block.is_some() { mem.write(addr.wrapping_add(4), &d.w1.to_le_bytes())?; }
                 mem.write(addr, &w0.to_le_bytes())?;
@@ -251,11 +253,15 @@ impl Dma2d {
                 mem.write(addr.wrapping_add(4), &((d.w1 & !(0x3fff << 14)) | ((n >> 14 & 0x3fff) << 14)).to_le_bytes())?;
             }
             if self.dbg { eprintln!("[dma2d] in{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} <- {pos}/{} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
+            let c = &mut self.inp[ch];
+            c.raise(IN_DONE);
+            if eof {
+                c.regs[0x28 / 4] = addr;
+                c.raise(IN_SUC_EOF);
+            }
             if last {
-                let c = &mut self.inp[ch];
-                c.regs[0x28 / 4] = addr; c.desc = d.next; c.running = false;
-                c.raise(IN_DONE | IN_SUC_EOF);
-                return Ok(true);
+                c.desc = d.next; c.running = false;
+                return Ok(eof);
             }
             addr = d.next;
         }
