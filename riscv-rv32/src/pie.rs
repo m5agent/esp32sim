@@ -95,6 +95,14 @@ fn clamp(cpu: &mut Cpu, v: i64, max: i64, sat: bool) -> u32 {
     c as u32
 }
 
+/// Signed 32-bit saturation (TRM 4.4.4): clamp when saturated, else keep the low 32 bits.
+fn clamp_s32(cpu: &mut Cpu, v: i64, sat: bool) -> u32 {
+    if !sat { return v as u32; }
+    let c = v.clamp(i32::MIN as i64, i32::MAX as i64);
+    if c != v && cpu.pie_cfg & CFG_VXSAT_EN != 0 { cpu.pie_cfg |= CFG_VXSAT; }
+    c as i32 as u32
+}
+
 /// esp.vmul.u16 qz,qx,qy,sat,rm (TRM 4.7.2.155): each 32-bit lane product shifted right by
 /// SAR[5:0], rounded by rm (TRM 4.4.5), then saturated to 16 bits with sat, else truncated.
 fn vmul_u16(cpu: &mut Cpu, x: u128, y: u128, sat: bool, rm: u32) -> u128 {
@@ -116,6 +124,22 @@ fn vaddsub_u16(cpu: &mut Cpu, x: u128, y: u128, sub: bool, sat: bool) -> u128 {
     let (a, b) = (lanes16(x), lanes16(y));
     let mut out = [0u32; 8];
     for k in 0..8 { let v = if sub { a[k] as i64 - b[k] as i64 } else { a[k] as i64 + b[k] as i64 }; out[k] = clamp(cpu, v, 0xffff, sat); }
+    from16(out)
+}
+
+/// esp.vsub.s16 (TRM 4.7.2.179): signed per-lane difference, saturated to [-2^15, 2^15-1]
+/// with sat, else wrapped.
+fn vsub_s16(cpu: &mut Cpu, x: u128, y: u128, sat: bool) -> u128 {
+    let (a, b) = (lanes16(x), lanes16(y));
+    let mut out = [0u32; 8];
+    for k in 0..8 {
+        let v = a[k] as i16 as i64 - b[k] as i16 as i64;
+        out[k] = if !sat { (v & 0xffff) as u32 } else {
+            let c = v.clamp(-0x8000, 0x7fff);
+            if c != v && cpu.pie_cfg & CFG_VXSAT_EN != 0 { cpu.pie_cfg |= CFG_VXSAT; }
+            (c as i16 as u16) as u32
+        };
+    }
     from16(out)
 }
 
@@ -165,6 +189,8 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
             cpu.q[q7] = v; cpu.q[q10] = m; cpu.set(i.rs1, a.wrapping_add(16));
         }
         EspVaddU16 | EspVsubU16 => { let v = vaddsub_u16(cpu, q(q29), q(q26), i.op == EspVsubU16, pie_sat(i.op, w)); cpu.q[q20] = v; }
+        // TRM 4.7.2.179: qv = sat(qx - qy) in each signed 16-bit lane
+        EspVsubS16 => { let v = vsub_s16(cpu, q(q29), q(q26), pie_sat(i.op, w)); cpu.q[q20] = v; }
         // TRM 4.7.2.102: the sum as vadd.u16 into qv, and qu = load128(rs1), rs1 += 16
         EspVaddU16LdIncp => {
             let (x, y) = (q(q29), q(q26));
@@ -262,6 +288,26 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
         }
         // TRM 4.4.1.3.1: vector shifts use the low five bits of SAR.
         EspVsrS32 => cpu.q[q10] = map32(|k| lane32(q(q26), k) >> (cpu.pie_sar & 31)),
+        // TRM 4.7.2.354-.355: per 32-bit lane left shift by SAR[4:0]; sat clamps to the
+        // signed/unsigned 32-bit range (TRM 4.4.4), trunc keeps the low 32 bits.
+        EspVslU32 => {
+            let (x, s, sat) = (q(q26), cpu.pie_sar & 31, pie_sat(i.op, w));
+            let mut out = 0u128;
+            for k in 0..4 {
+                let v = ((lane32(x, k) as u32) as i64) << s;
+                out |= (clamp(cpu, v, 0xffff_ffff, sat) as u128) << (32 * k);
+            }
+            cpu.q[q10] = out;
+        }
+        EspVslS32 => {
+            let (x, s, sat) = (q(q26), cpu.pie_sar & 31, pie_sat(i.op, w));
+            let mut out = 0u128;
+            for k in 0..4 {
+                let v = (lane32(x, k) as i64) << s;
+                out |= (clamp_s32(cpu, v, sat) as u128) << (32 * k);
+            }
+            cpu.q[q10] = out;
+        }
         // ESP-IDF v5.5.6 portasm.S saves each accumulator quarter, UA_STATE and XACC on
         // a context switch. These are the same register halves as the TRM 4.4.1.2 diagrams.
         EspLdQacc128Ip | EspStQacc128Ip => {

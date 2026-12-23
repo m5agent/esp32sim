@@ -36,11 +36,11 @@ pub enum Op {
     // stay in `raw` (`pie_q`, `pie_qw`); `rs1`/`rd` hold the general register (x8-x15, x24-x31),
     // `imm` the byte offset of an `.ip` form or movi's lane. Kept contiguous: `is_pie` compares
     // discriminants.
-    EspVmulU16, EspVmulU16LdIncp, EspVaddU16, EspVaddU16LdIncp, EspVsubU16, EspVsubU8, EspVminU16,
+    EspVmulU16, EspVmulU16LdIncp, EspVaddU16, EspVaddU16LdIncp, EspVsubU16, EspVsubS16, EspVsubU8, EspVminU16,
     EspVcmpEqU16, EspVcmpEqS16, EspAndq, EspOrq, EspXorq, EspNotq, EspZeroQ, EspVextU8, EspVunzip8, EspVzipt8, EspVunzipt8,
     EspSrcQ, EspVld128Ip, EspVst128Ip, EspVldbc16Ip, EspLd128UsarIp,
     EspMovxWSar, EspMovxRSar, EspMovxWCfg, EspMovxRCfg, EspMovi32A,
-    EspVldbc32Ip, EspVaddS32, EspVsubS32, EspVsrS32, EspVmulS32S16,
+    EspVldbc32Ip, EspVaddS32, EspVsubS32, EspVsrS32, EspVslU32, EspVslS32, EspVmulS32S16,
     EspVzip8, EspVzip16, EspVzip32, EspVunzip32,
     EspLdQacc128Ip, EspStQacc128Ip, EspLdUaStateIp, EspStUaStateIp, EspLdXaccIp, EspStUXaccIp,
     EspMovxWSarBytes, EspMovxRSarBytes, EspMovxWFftBitWidth, EspMovxRFftBitWidth,
@@ -274,6 +274,7 @@ pub const PIE_FORMS: &[(u32, u32, Op)] = &[
     (0x038e_ffff, 0x0284_231b, Op::EspVaddU16),
     (0x0380_63ff, 0x0100_411f, Op::EspVaddU16LdIncp),
     (0x038e_ffff, 0x0284_271b, Op::EspVsubU16),
+    (0x038e_ffff, 0x0286_271b, Op::EspVsubS16),
     (0x038e_ffff, 0x0280_271b, Op::EspVsubU8),
     (0x03ff_fc7f, 0x0344_981f, Op::EspVminU16),
     (0x03ff_fc7f, 0x0341_001f, Op::EspVcmpEqU16),
@@ -298,6 +299,9 @@ pub const PIE_FORMS: &[(u32, u32, Op)] = &[
     (0xfff8_7fff, 0x9080_201b, Op::EspMovxWCfg),
     (0xffff_f87f, 0x8080_201b, Op::EspMovxRCfg),
     (0xe3bb_f87f, 0x00a0_201b, Op::EspMovi32A),
+    // esp.vsl.u32/s32 qd,qy[,trunc]: qd at 12:10, qy at 28:26, signed at 25, sat at 24
+    (0xe2ff_e3ff, 0x8004_201b, Op::EspVslU32),
+    (0xe2ff_e3ff, 0x8204_201b, Op::EspVslS32),
 ];
 
 /// Legacy _xesppie encodings, checked with Espressif as/objdump 14.2.0_20260121.
@@ -391,7 +395,7 @@ pub fn pie_rm(op: Op, w: u32) -> u32 {
     if op == Op::EspVmulU16 { ((w >> 11) & 3) | ((w >> 15) & 1) << 2 } else { (w >> 19) & 7 }
 }
 pub fn pie_sat(op: Op, w: u32) -> bool {
-    let bit = match op { Op::EspVmulU16LdIncp => 22, Op::EspVaddU16LdIncp => 19, _ => 16 };
+    let bit = match op { Op::EspVmulU16LdIncp => 22, Op::EspVaddU16LdIncp => 19, Op::EspVslU32 | Op::EspVslS32 => 24, _ => 16 };
     (w >> bit) & 1 != 0
 }
 

@@ -281,11 +281,11 @@ pub(crate) fn exec_insn_inline<B: Bus, const PMP: bool>(cpu: &mut Cpu, bus: &mut
         CmMvsa01 => { let (a0, a1) = (cpu.x[10], cpu.x[11]); cpu.set(i.rs1, a0); cpu.set(i.rs2, a1); }
         CmMva01s => { let (s1, s2) = (cpu.get(i.rs1), cpu.get(i.rs2)); cpu.x[10] = s1; cpu.x[11] = s2; }
 
-        EspVmulU16 | EspVmulU16LdIncp | EspVaddU16 | EspVaddU16LdIncp | EspVsubU16 | EspVsubU8 | EspVminU16
+        EspVmulU16 | EspVmulU16LdIncp | EspVaddU16 | EspVaddU16LdIncp | EspVsubU16 | EspVsubS16 | EspVsubU8 | EspVminU16
         | EspVcmpEqU16 | EspVcmpEqS16 | EspAndq | EspOrq | EspXorq | EspNotq | EspZeroQ | EspVextU8 | EspVunzip8 | EspVzipt8 | EspVunzipt8
         | EspSrcQ | EspVld128Ip | EspVst128Ip | EspVldbc16Ip | EspLd128UsarIp
         | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A
-        | EspVldbc32Ip | EspVaddS32 | EspVsubS32 | EspVsrS32 | EspVmulS32S16
+        | EspVldbc32Ip | EspVaddS32 | EspVsubS32 | EspVsrS32 | EspVslU32 | EspVslS32 | EspVmulS32S16
         | EspVzip8 | EspVzip16 | EspVzip32 | EspVunzip32
         | EspLdQacc128Ip | EspStQacc128Ip | EspLdUaStateIp | EspStUaStateIp | EspLdXaccIp | EspStUXaccIp
         | EspMovxWSarBytes | EspMovxRSarBytes | EspMovxWFftBitWidth | EspMovxRFftBitWidth => return crate::pie::exec(cpu, bus, i, pc),

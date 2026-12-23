@@ -247,6 +247,73 @@ fn p4_pie_vzip8_matches_the_interpreter() {
     }
 }
 
+#[test]
+fn p4_pie_vsl32_matches_the_interpreter() {
+    let pack = |l: [u32; 4]| l.into_iter().enumerate().fold(0u128, |v, (k, x)| v | (x as u128) << (32 * k));
+    for (mut compiled, mut oracle, word, want) in [
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x8104_301b_u32, pack([2, 0x8000_0000, 0xffff_ffff, 0xffff_ffff])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x8004_301b, pack([2, 0x8000_0000, 0xffff_fffe, 0])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x8304_301b, pack([2, 0x7fff_ffff, 0xffff_fffe, 0x8000_0000])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x8204_301b, pack([2, 0x8000_0000, 0xffff_fffe, 0])),
+    ] {
+        let mut bus = TestBus::new();
+        for (k, w) in [word, j_type(0, -4)].into_iter().enumerate() {
+            bus.ram[0x200 + k * 4..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut oracle_bus = bus.clone();
+        for cpu in [&mut compiled, &mut oracle] {
+            cpu.pc = CODE;
+            cpu.set_pie_state(1);
+            cpu.q[0] = pack([1, 0x4000_0000, 0xffff_ffff, 0x8000_0000]);
+            cpu.pie_sar = 1;
+        }
+        compiled.blocks.set_jit_hot(1);
+        oracle.set_jit(false);
+        assert_eq!(compiled.run(&mut bus, 192), oracle.run(&mut oracle_bus, 192));
+        assert_eq!(state(&compiled), state(&oracle));
+        assert_eq!(compiled.retired_count, 192);
+        assert_eq!(compiled.q[4], want, "{word:08x}");
+        if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert!(compiled.blocks.compiled() > 0);
+        }
+    }
+}
+
+#[test]
+fn p4_pie_vsub_s16_matches_the_interpreter() {
+    let pack16 = |l: [i16; 8]| l.into_iter().enumerate().fold(0u128, |v, (k, x)| v | ((x as u16 as u128) << (16 * k)));
+    for (mut compiled, mut oracle, word, want) in [
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a7_271b_u32,
+            pack16([i16::MIN, i16::MAX, -1, 0, i16::MIN, -1, 0, 0x1233])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a6_271b,
+            pack16([i16::MAX, i16::MIN, -1, 0, i16::MIN, -1, 0, 0x1233])),
+    ] {
+        let mut bus = TestBus::new();
+        for (k, w) in [word, j_type(0, -4)].into_iter().enumerate() {
+            bus.ram[0x200 + k * 4..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut oracle_bus = bus.clone();
+        let set = |c: &mut Cpu| {
+            c.pc = CODE;
+            c.set_pie_state(1);
+            c.q[0] = 0x1234_4000_0001_ffff_8000_0000_7fff_8000;
+            c.q[1] = 0x0001_4000_0002_7fff_8000_0001_ffff_0001;
+            c.pie_cfg = 1 << 8;
+        };
+        for cpu in [&mut compiled, &mut oracle] { set(cpu); }
+        compiled.blocks.set_jit_hot(1);
+        oracle.set_jit(false);
+        assert_eq!(compiled.run(&mut bus, 192), oracle.run(&mut oracle_bus, 192));
+        assert_eq!(state(&compiled), state(&oracle));
+        assert_eq!(compiled.retired_count, 192);
+        assert_eq!(compiled.q[2], want, "{word:08x}");
+        assert_eq!(compiled.pie_cfg & 4, if word & (1 << 16) != 0 { 4 } else { 0 }, "vxsat");
+        if riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none() {
+            assert!(compiled.blocks.compiled() > 0);
+        }
+    }
+}
+
 /// Returns the number of `run` calls compared, blocks built and instructions run; `loops` takes
 /// the programs of `loop_insn`.
 fn one(seed: u64, kind: u32, loops: bool) -> (u64, u64, u64) {
