@@ -1185,6 +1185,15 @@ See the [rev 1.3 TRM, §1.7.2](https://documentation.espressif.com/esp32-p4-chip
 for extension state and the [ESP32-P4 TRM, ch. 4](https://documentation.espressif.com/esp32-p4_technical_reference_manual_en.pdf)
 for instruction semantics.
 
+## Audio PLL calibration
+
+The P4 analog I2C master completes APLL calibration immediately when CAL_START is
+set with CAL_RSTB released. CAL_END remains set after the start pulse until
+calibration reset or cold boot. The read-only status byte reports no cap trim or
+overflow/underflow. The model does not simulate analog lock timing. ESP-IDF v6.1's
+[`clk_ll_apll_set_calibration`](https://github.com/espressif/esp-idf/blob/fff9895c82d744c7237be8847347bdd1b07c6643/components/esp_hal_clock/esp32p4/include/hal/clk_tree_ll.h#L591-L606)
+pulses CAL_START before polling CAL_END.
+
 ## Tab5 MIPI CSI camera
 
 `--board m5stack-tab5-auto --cam-image input.ppm` loads a P6 PPM or BMP still

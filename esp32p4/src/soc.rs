@@ -254,7 +254,7 @@ impl esp_soc::SocBus for SocBus {
         // The analog blocks behind regi2c (the PLLs' dividers among them) keep their registers
         // through a digital reset: IDF's esp_restart leaves the CPLL on (esp_system/port/soc/esp32p4/
         // system_internal.c), and a bootloader that finds HP_ROOT on the CPLL reads its dividers.
-        if !cold { p.ana_mst.ana = std::mem::take(&mut old.ana_mst.ana); }
+        if !cold { p.ana_mst.retain_analog_from(&mut old.ana_mst); }
         p.cycle_base = self.cycles;
         p.efuse = old.efuse;
         p.misc.log_unknown = old.misc.log_unknown;
@@ -442,6 +442,27 @@ impl esp_soc::SocBus for SocBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apll_analog_state_survives_digital_reset_and_clears_on_cold_reset() {
+        let mut bus = SocBus::new(0x1000, [0; 6], (1, 0));
+        let ctrl = 0x5012_4004;
+        bus.periph.write32(ctrl, 0x013f_006f);
+        bus.periph.write32(ctrl, 0x011f_006f);
+        bus.periph.write32(ctrl, 0x0134_096f);
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        assert_eq!(bus.periph.read32(ctrl), 0);
+        bus.periph.write32(ctrl, 0x036f);
+        assert_eq!(bus.periph.read32(ctrl), 0x0080_036f);
+        bus.periph.write32(ctrl, 0x096f);
+        assert_eq!(bus.periph.read32(ctrl), 0x0034_096f);
+        bus.cold_reboot = true;
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        bus.periph.write32(ctrl, 0x036f);
+        assert_eq!(bus.periph.read32(ctrl), 0x0000_036f);
+        bus.periph.write32(ctrl, 0x096f);
+        assert_eq!(bus.periph.read32(ctrl), 0x0000_096f);
+    }
 
     /// An `esp_image_header_t` with the given chip and revision range, the rest zero.
     fn header(chip: u16, min: u16, max: u16) -> Vec<u8> {
