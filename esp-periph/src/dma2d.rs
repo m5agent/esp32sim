@@ -17,6 +17,7 @@
 //! colour conversion supports the programmable matrix, RGB565 expansion and quantization.
 //! Unsupported subsampling modes are refused.
 use crate::device::{Device, WriteEffect};
+use crate::jpeg::{DecodeError, Jpeg};
 use crate::ppa::{Ppa, PpaOp};
 use crate::sdmmc::SdmmcMemory;
 use emu_core::Fault;
@@ -36,10 +37,12 @@ pub const PERI_PPA_SRM: u32 = 1;
 pub const PERI_PPA_BLEND_RX: u32 = 2;
 pub const PERI_PPA_BLEND_BG_TX: u32 = 2;
 pub const PERI_PPA_BLEND_FG_TX: u32 = 3;
+const PERI_JPEG: u32 = 0;
 
 // Interrupt bits (dma2d_struct.h out/in_int_raw).
 const OUT_DONE: u32 = 1 << 0; const OUT_EOF: u32 = 1 << 1; const OUT_DSCR_ERR: u32 = 1 << 2; const OUT_TOTAL_EOF: u32 = 1 << 3;
-const IN_DONE: u32 = 1 << 0; const IN_SUC_EOF: u32 = 1 << 1; const IN_DSCR_ERR: u32 = 1 << 3; const IN_DSCR_EMPTY: u32 = 1 << 10;
+const IN_DONE: u32 = 1 << 0; const IN_SUC_EOF: u32 = 1 << 1; const IN_ERR_EOF: u32 = 1 << 2; const IN_DSCR_ERR: u32 = 1 << 3; const IN_DSCR_EMPTY: u32 = 1 << 10;
+const RX_ERR_EOF: u32 = 1 << 28; // Receive descriptor DW0 (P4 rev 1.3 TRM table 6.4-1).
 
 #[derive(Clone, Copy)]
 pub struct Dma2dCh {
@@ -100,13 +103,15 @@ impl Desc {
     fn multiple(&self) -> bool { self.w2 >> 28 & 1 != 0 }
     /// 1D: buffer length (TX bytes to send / RX bytes received) = hb_length | ha_length << 14.
     fn length(&self) -> usize { self.hb() | self.ha() << 14 }
-    /// 1D: buffer size (RX capacity) = vb_size | va_size << 14.
+    /// 1D: buffer capacity = vb_size | va_size << 14.
     fn size(&self) -> usize { self.vb() | self.va() << 14 }
     /// The rows a 2D descriptor covers: (first byte address, bytes per row, row stride, rows).
     /// Single mode is the hb x vb block at (x, y) of the ha-wide picture. Multiple mode walks
     /// hb x vb blocks until the whole ha x va picture is done; the result in memory is the whole
     /// picture, which this model moves in raster order.
     fn rows(&self) -> Option<(u32, usize, usize, usize)> {
+        // Even a multiple-block transfer must pass the hb/vb check (TRM §6.4.9).
+        if self.hb() == 0 || self.vb() == 0 { return None; }
         // pbyte: 0 = 0.5 B/px, 1 = 1, 2 = 1.5, 3 = 2, 4 = 3, 5 = 4 (dma2d_types.h).
         let half = match self.pbyte() { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 6, 5 => 8, _ => return None };
         let stride = self.ha() * half / 2;
@@ -117,8 +122,8 @@ impl Desc {
     }
 }
 
-/// How a TX chain ended.
-struct Gathered { data: Vec<u8>, eof_desc: u32, next: u32 }
+/// The TX byte stream and whether any descriptor signaled EOF.
+struct Gathered { data: Vec<u8>, marked_eof: bool }
 #[derive(Clone, Copy)]
 struct Block { width: usize, height: usize, pbyte: u32 }
 
@@ -139,40 +144,62 @@ impl Dma2d {
         None
     }
 
-    /// Read a TX chain into one byte stream, as the channel would push it into its FIFO.
-    fn gather(&mut self, ch: usize, mem: &mut impl SdmmcMemory) -> Result<Gathered, Fault> {
-        let c = self.out[ch];
+    /// Read a TX chain as it would enter the FIFO. On error, return only the bytes
+    /// from descriptors that finished, excluding any partial read of the failed descriptor.
+    fn gather(&mut self, ch: usize, linear: bool, mem: &mut impl SdmmcMemory) -> Result<Gathered, Vec<u8>> {
+        let c = &mut self.out[ch];
         let (wrback, check_owner) = (c.conf0() & 1 != 0, c.conf0() >> 4 & 1 != 0);
         let mut data = Vec::new();
-        let mut addr = c.desc;
+        let mut marked_eof = false;
         for _ in 0..STEP_BUDGET {
-            if addr == 0 || addr & 7 != 0 { return Err(Fault::Unmapped); }
-            let d = Desc::read(mem, addr)?;
-            if check_owner && !d.owner() { return Err(Fault::Prohibited); }
-            if d.d2() {
-                let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
-                if data.len() + row * rows > STREAM_LIMIT { return Err(Fault::Prohibited); }
-                for r in 0..rows {
-                    let at = data.len(); data.resize(at + row, 0);
-                    mem.read(start.wrapping_add((r * stride) as u32), &mut data[at..])?;
+            let addr = c.desc;
+            let start = data.len();
+            let mut read = || -> Result<Desc, Fault> {
+                if addr == 0 || addr & 7 != 0 { return Err(Fault::Unmapped); }
+                let d = Desc::read(mem, addr)?;
+                if check_owner && !d.owner() { return Err(Fault::Prohibited); }
+                if d.d2() {
+                    if linear { return Err(Fault::Prohibited); }
+                    let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
+                    if data.len() + row * rows > STREAM_LIMIT { return Err(Fault::Prohibited); }
+                    for r in 0..rows {
+                        let at = data.len(); data.resize(at + row, 0);
+                        mem.read(start.wrapping_add((r * stride) as u32), &mut data[at..])?;
+                    }
+                } else {
+                    // TRM §6.4.9 checks the 1D buffer capacity independently of LENGTH.
+                    if d.size() == 0 || start + d.length() > STREAM_LIMIT { return Err(Fault::Prohibited); }
+                    data.resize(start + d.length(), 0);
+                    mem.read(d.buf, &mut data[start..])?;
                 }
-            } else {
-                let at = data.len();
-                if at + d.length() > STREAM_LIMIT { return Err(Fault::Prohibited); }
-                data.resize(at + d.length(), 0);
-                mem.read(d.buf, &mut data[at..])?;
-            }
-            if wrback { mem.write(addr, &(d.w0 & !(1 << 31)).to_le_bytes())?; }
+                if wrback { mem.write(addr, &(d.w0 & !(1 << 31)).to_le_bytes())?; }
+                Ok(d)
+            };
+            let Ok(d) = read() else {
+                data.truncate(start);
+                return Err(data);
+            };
             if self.dbg { eprintln!("[dma2d] out{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} -> {} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
-            if d.suc_eof() || d.next == 0 { return Ok(Gathered { data, eof_desc: addr, next: d.next }); }
-            addr = d.next;
+            c.desc = d.next;
+            c.raise(OUT_DONE);
+            // TRM §6.4.10: each marked descriptor signals EOF, but only the last signals TOTAL_EOF.
+            if d.suc_eof() {
+                marked_eof = true;
+                c.regs[0x28 / 4] = addr;
+                c.raise(OUT_EOF);
+                if d.next == 0 { c.raise(OUT_TOTAL_EOF); }
+            }
+            if d.next == 0 {
+                c.running = false;
+                return Ok(Gathered { data, marked_eof });
+            }
         }
-        Err(Fault::Unmapped)
+        Err(data)
     }
 
-    /// Write a byte stream down an RX chain. The descriptor holding the last byte gets SUC_EOF
-    /// and (1D) the received length; owner is handed back to the CPU on each one used.
-    fn scatter(&mut self, ch: usize, data: &[u8], block: Option<Block>, mem: &mut impl SdmmcMemory) -> Result<(), Fault> {
+    /// Write a byte stream down an RX chain. Full descriptors and the descriptor ending a
+    /// complete frame return ownership and (1D) the received length. Only frame end sets SUC_EOF.
+    fn scatter(&mut self, ch: usize, data: &[u8], block: Option<Block>, complete: bool, mem: &mut impl SdmmcMemory) -> Result<bool, Fault> {
         let mut addr = self.inp[ch].desc;
         let mut pos = 0;
         for _ in 0..STEP_BUDGET {
@@ -185,8 +212,8 @@ impl Dma2d {
                 d.w1 = (d.w1 & 0x0fff_ffff) | pbyte << 28;
             }
             if self.inp[ch].conf0() >> 4 & 1 != 0 && !d.owner() { return Err(Fault::Prohibited); }
-            let mut w0 = d.w0 & !(1 << 31);
-            if d.d2() {
+            let start = pos;
+            let capacity = if d.d2() {
                 let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
                 for r in 0..rows {
                     if pos >= data.len() { break; }
@@ -194,37 +221,62 @@ impl Dma2d {
                     mem.write(start.wrapping_add((r * stride) as u32), &data[pos..pos + n])?;
                     pos += n;
                 }
-                if block.is_some() { mem.write(addr.wrapping_add(4), &d.w1.to_le_bytes())?; }
-                mem.write(addr, &(w0 | if pos >= data.len() { 1 << 30 } else { 0 }).to_le_bytes())?;
+                row * rows
             } else {
-                let n = d.size().min(data.len() - pos);
+                let capacity = d.size();
+                // TRM §6.4.9 requires nonzero 1D SIZE. RX LENGTH is written back by DMA.
+                if capacity == 0 {
+                    self.inp[ch].desc = addr;
+                    return Err(Fault::Prohibited);
+                }
+                let n = capacity.min(data.len() - pos);
                 mem.write(d.buf, &data[pos..pos + n])?;
                 pos += n;
-                w0 = (w0 & !(0x3fff << 14)) | ((n as u32 & 0x3fff) << 14);
-                if pos >= data.len() { w0 |= 1 << 30; }
+                capacity
+            };
+
+            let last = pos >= data.len();
+            let eof = last && complete;
+            // P4 rev 1.3 TRM table 6.4-1 and §6.6: descriptor completion is independent of frame EOF.
+            if last && !complete && pos - start < capacity {
+                let c = &mut self.inp[ch];
+                c.desc = addr;
+                c.running = false;
+                return Ok(false);
+            }
+            let mut w0 = d.w0 & !(3 << 30);
+            if self.inp[ch].conf0() & 1 == 0 && self.inp[ch].regs[0x3c / 4] & 7 == PERI_JPEG {
+                w0 &= !RX_ERR_EOF;
+            }
+            if eof { w0 |= 1 << 30; }
+            if d.d2() {
+                if block.is_some() { mem.write(addr.wrapping_add(4), &d.w1.to_le_bytes())?; }
                 mem.write(addr, &w0.to_le_bytes())?;
-                mem.write(addr.wrapping_add(4), &((d.w1 & !(0x3fff << 14)) | ((n as u32 >> 14 & 0x3fff) << 14)).to_le_bytes())?;
+            } else {
+                let n = (pos - start) as u32;
+                w0 = (w0 & !(0x3fff << 14)) | ((n & 0x3fff) << 14);
+                mem.write(addr, &w0.to_le_bytes())?;
+                mem.write(addr.wrapping_add(4), &((d.w1 & !(0x3fff << 14)) | ((n >> 14 & 0x3fff) << 14)).to_le_bytes())?;
             }
             if self.dbg { eprintln!("[dma2d] in{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} <- {pos}/{} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
-            if pos >= data.len() {
-                let c = &mut self.inp[ch];
-                c.regs[0x28 / 4] = addr; c.desc = d.next; c.running = false;
-                c.raise(IN_DONE | IN_SUC_EOF);
-                return Ok(());
+            let c = &mut self.inp[ch];
+            c.raise(IN_DONE);
+            if eof {
+                c.regs[0x28 / 4] = addr;
+                c.raise(IN_SUC_EOF);
+            }
+            if last {
+                c.desc = d.next; c.running = false;
+                return Ok(eof);
             }
             addr = d.next;
         }
         // The chain ran out before the data did: descriptor-empty, the rest is lost.
         let c = &mut self.inp[ch];
         c.running = false; c.raise(IN_DSCR_EMPTY);
-        Ok(())
+        Ok(false)
     }
 
-    fn finish_out(&mut self, ch: usize, g: &Gathered) {
-        let c = &mut self.out[ch];
-        c.regs[0x28 / 4] = g.eof_desc; c.desc = g.next; c.running = false;
-        c.raise(OUT_DONE | OUT_EOF | OUT_TOTAL_EOF);
-    }
     fn out_error(&mut self, ch: usize) { let c = &mut self.out[ch]; c.running = false; c.raise(OUT_DSCR_ERR); }
     fn in_error(&mut self, ch: usize) { let c = &mut self.inp[ch]; c.running = false; c.raise(IN_DSCR_ERR); }
 
@@ -232,13 +284,23 @@ impl Dma2d {
     /// dma2d_struct.h and dma2d_ll_{tx,rx}_configure_color_space_conv). The matrix
     /// consumes high/middle/low bytes and uses signed fixed-point coefficients.
     fn convert(&self, input: bool, ch: usize, data: Vec<u8>) -> Result<Vec<u8>, Refusal> {
+        self.convert_pixels(input, ch, data, false, true)
+    }
+
+    // JPEG supplies raster-order triples after expansion of its subsampled chroma.
+    fn convert_pixels(&self, input: bool, ch: usize, mut data: Vec<u8>, jpeg: bool, complete: bool) -> Result<Vec<u8>, Refusal> {
         let (c, base, off) = if input { (&self.inp[ch], IN_BASE + STRIDE * ch as u32, 0x4c) }
                              else { (&self.out[ch], STRIDE * ch as u32, 0x48) };
         let ctrl = c.regs[off as usize / 4];
         let (src, dst) = (ctrl >> 3 & 7, ctrl & 3);
         if src == 7 { return Ok(data); }
         let refuse = Refusal { ppa: false, off: base + off };
-        let src_bytes = match (input, src) { (false, 0 | 2) | (true, 1) => 2, (false, 3) | (true, 2) => 3, _ => return Err(refuse) };
+        let src_bytes = match (input, src) {
+            (true, 0) if jpeg => 3,
+            (false, 0 | 2) | (true, 1) => 2,
+            (false, 3) | (true, 2) => 3,
+            _ => return Err(refuse),
+        };
         let dst_bytes = match (input, dst) { (_, 0) => 2, (false, 2) | (true, 1) => 3, _ => return Err(refuse) };
         let expand = !input && src == 0;
         let proc = ctrl & 4 != 0;
@@ -246,7 +308,10 @@ impl Dma2d {
         let orders = [[0, 1, 2], [1, 0, 2], [2, 0, 1], [0, 2, 1], [1, 2, 0], [2, 1, 0]];
         let pre = orders.get((scramble & 7) as usize).ok_or(refuse)?;
         let post = orders.get(if input { (scramble >> 3 & 7) as usize } else { 0 }).ok_or(refuse)?;
-        if !data.len().is_multiple_of(src_bytes) || data.len() / src_bytes * dst_bytes > STREAM_LIMIT { return Err(refuse); }
+        let trailing = data.len() % src_bytes;
+        if (complete && trailing != 0) || data.len() / src_bytes * dst_bytes > STREAM_LIMIT { return Err(refuse); }
+        // TRM §6.4.7 processes colors per pixel. A TX descriptor fault can cut a pixel short.
+        data.truncate(data.len() - trailing);
         let sign = |v: u32, bits: u32| ((v << (32 - bits)) as i32) >> (32 - bits);
         let coeff: [[i32; 4]; 3] = std::array::from_fn(|i| {
             let index = off as usize / 4 + 2 + i * 2;
@@ -257,9 +322,7 @@ impl Dma2d {
             // Opaque two-byte pixels can pass through the scrambler without reinterpretation.
             if dst == 0 || proc || pre[2] != 2 || post[2] != 2 { return Err(refuse); }
             if pre[0] != post[0] {
-                let mut data = data;
                 for pixel in data.as_chunks_mut::<2>().0 { pixel.swap(0, 1); }
-                return Ok(data);
             }
             return Ok(data);
         }
@@ -276,10 +339,17 @@ impl Dma2d {
                 let convert = |[a, b, c, d]: [i32; 4]| ((a * hi + b * mid + c * lo + d) >> 8).clamp(0, 255) as u8;
                 [convert(coeff[2]), convert(coeff[1]), convert(coeff[0])]
             } else { p };
-            let [lo, mid, hi] = post.map(|i| p[i]);
+            // On the JPEG RX path the post-scrambler acts on the packed RGB565 bytes.
+            let [lo, mid, hi] = if jpeg && dst_bytes == 2 { p } else { post.map(|i| p[i]) };
             if dst_bytes == 2 {
                 let pixel = (u16::from(hi) >> 3) << 11 | (u16::from(mid) >> 2) << 5 | u16::from(lo) >> 3;
-                out.extend_from_slice(&pixel.to_le_bytes());
+                let bytes = pixel.to_le_bytes();
+                if jpeg {
+                    if post[2] != 2 { return Err(refuse); }
+                    out.extend_from_slice(&[bytes[post[0]], bytes[post[1]]]);
+                } else {
+                    out.extend_from_slice(&bytes);
+                }
             } else { out.extend_from_slice(&[lo, mid, hi]); }
         }
         Ok(out)
@@ -297,6 +367,79 @@ impl Dma2d {
             .max_by_key(|&i| self.inp[i].regs[0x40 / 4] >> 4 & 1)
     }
 
+    /// JPEG uses a 1D scan chain on TX and an MCU-padded 2D multiple-block picture on RX.
+    /// Either the engine or links may start first. Only DMA2D RX SUC_EOF signals IDF success.
+    pub fn service_jpeg(&mut self, jpeg: &mut Jpeg, mem: &mut impl SdmmcMemory) {
+        if !jpeg.pending { return; }
+        let (Some(tx), Some(rx)) = (self.running_out(|p| p == PERI_JPEG), self.running_in(false, PERI_JPEG)) else { return };
+        jpeg.pending = false;
+        let gathered = match self.gather(tx, true, mem) {
+            Ok(g) => g,
+            Err(_) => {
+                self.out_error(tx);
+                self.inp[rx].running = false;
+                return;
+            }
+        };
+        if gathered.marked_eof { jpeg.tx_eof(); }
+
+        let addr = self.inp[rx].desc;
+        let Some((out, output_len)) = self.jpeg_rx_desc(rx, mem) else {
+            self.in_error(rx);
+            return;
+        };
+        let mut image = match jpeg.decode(&gathered.data) {
+            Ok(image) => image,
+            Err(error) => {
+                jpeg.fail(error);
+                // This synchronous decoder discards partial pixels. The valid descriptor is
+                // returned to the CPU with error EOF in place of the normal raster writeback.
+                let w0 = (out.w0 & !(3 << 30)) | RX_ERR_EOF;
+                if mem.write(addr, &w0.to_le_bytes()).is_err() {
+                    self.in_error(rx);
+                    return;
+                }
+                let c = &mut self.inp[rx];
+                c.regs[0x2c / 4] = addr; c.desc = out.next; c.running = false;
+                c.raise(IN_ERR_EOF);
+                return;
+            }
+        };
+        if out.ha() != image.width || out.va() != image.height {
+            self.in_error(rx);
+            return;
+        }
+        let pixels = std::mem::take(&mut image.pixels);
+        let src = self.inp[rx].regs[0x4c / 4] >> 3 & 7;
+        let data = match (image.sampling, src) {
+            (3 | 0, 7) => Some(pixels),
+            // TRM table 33.7-6: 4:4:4 uses input 2. The v5.5.4 JPEG driver selects 0 for every
+            // RGB output; the HAL also defines separate 4:4:4 options that select input 2.
+            (0, 2) | (1 | 2, 0) => self.convert_pixels(true, rx, pixels, true, true).ok(),
+            _ => None,
+        };
+        let Some(data) = data else {
+            self.inp[rx].running = false;
+            jpeg.fail(DecodeError(1 << 15, "unsupported DMA2D JPEG RX color conversion"));
+            return;
+        };
+        if data.len() != output_len || !matches!(self.scatter(rx, &data, None, true, mem), Ok(true)) {
+            self.in_error(rx);
+            return;
+        }
+        jpeg.finish(&image);
+    }
+
+    fn jpeg_rx_desc(&self, rx: usize, mem: &mut impl SdmmcMemory) -> Option<(Desc, usize)> {
+        let c = &self.inp[rx];
+        if c.desc == 0 || c.desc & 7 != 0 { return None; }
+        let out = Desc::read(mem, c.desc).ok()?;
+        if !out.d2() || !out.multiple() || out.x() != 0 || out.y() != 0
+            || (c.conf0() >> 4 & 1 != 0 && !out.owner()) { return None; }
+        let (_, row, _, rows) = out.rows()?;
+        Some((out, row * rows))
+    }
+
     /// Run every transfer whose channels (and PPA engine) are all started. Returns what was refused.
     pub fn service(&mut self, ppa: &mut Ppa, mem: &mut impl SdmmcMemory) -> Vec<Refusal> {
         let mut refused = Vec::new();
@@ -304,18 +447,24 @@ impl Dma2d {
         // channel (peri_sel 4-7). TX and RX selection IDs are independent (dma2d_channel.h).
         while let Some(rx) = self.running_in(true, 0) {
             let Some(tx) = self.running_out(|p| p >= 4) else { break };
-            match self.gather(tx, mem) {
-                Ok(g) => {
-                    self.finish_out(tx, &g);
-                    match self.convert(false, tx, g.data).and_then(|data| self.convert(true, rx, data)) {
-                        Ok(data) => {
-                            if self.scatter(rx, &data, None, mem).is_err() { self.in_error(rx); }
-                            self.transfers.0 += 1;
-                        }
-                        Err(r) => { refused.push(r); self.in_error(rx); }
-                    }
+            let (data, complete) = match self.gather(tx, false, mem) {
+                Ok(g) => (g.data, true),
+                Err(data) => {
+                    // TRM §6.4.9 reports the fault on TX. Bytes already sent still reach RX.
+                    self.out_error(tx);
+                    if data.is_empty() { self.inp[rx].running = false; continue; }
+                    (data, false)
                 }
-                Err(_) => { self.out_error(tx); self.in_error(rx); }
+            };
+            let data = self.convert_pixels(false, tx, data, false, complete)
+                .and_then(|data| self.convert_pixels(true, rx, data, false, complete));
+            match data {
+                Ok(data) if !complete && data.is_empty() => self.inp[rx].running = false,
+                Ok(data) => {
+                    if self.scatter(rx, &data, None, complete, mem).is_err() { self.in_error(rx); }
+                    if complete { self.transfers.0 += 1; }
+                }
+                Err(r) => { refused.push(r); self.in_error(rx); }
             }
         }
         // PPA operations wait for their channels.
@@ -331,9 +480,8 @@ impl Dma2d {
                 let mut inputs = Vec::new();
                 let mut ok = true;
                 for &tx in &txs {
-                    match self.gather(tx, mem) {
+                    match self.gather(tx, false, mem) {
                         Ok(g) => {
-                            self.finish_out(tx, &g);
                             match self.convert(false, tx, g.data) {
                                 Ok(data) => inputs.push(data),
                                 Err(r) => { refused.push(r); ok = false; break; }
@@ -353,7 +501,7 @@ impl Dma2d {
                     match result {
                         Ok((out, block)) => match self.convert(true, rx, out) {
                             Ok(out) => {
-                                if self.scatter(rx, &out, block, mem).is_err() { self.in_error(rx); }
+                                if self.scatter(rx, &out, block, true, mem).is_err() { self.in_error(rx); }
                                 self.transfers.1 += 1;
                             }
                             Err(r) => { refused.push(r); self.in_error(rx); }
@@ -408,7 +556,7 @@ impl Device for Dma2d {
                     // CMD_DISABLE (bit 25) aborts the running transfer (dma2d_hal.c reset sequence).
                     if v & (1 << 24 | 1 << 25) != 0 { c.running = false; }
                 }
-                0x04 | 0x0c | 0x14 | 0x24 => {}
+                0x04 | 0x0c | 0x14 | 0x24 | 0x28 | 0x2c => {}
                 0x10 => c.regs[1] &= !v,
                 0x1c => {
                     let (stop, start, restart) = if input { (21, 22, 23) } else { (20, 21, 22) };
@@ -465,7 +613,7 @@ mod tests {
     fn m2m_1d_copy_sets_eof_and_length() {
         let mut m = Ram(vec![0; 0x4000]);
         for i in 0..100u32 { m.0[0x1000 + i as usize] = i as u8 ^ 0x5a; }
-        desc(&mut m, 0x100, 100 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
+        desc(&mut m, 0x100, 100 | 100 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
         desc(&mut m, 0x200, 128 | 1 << 31, 0, 0, 0x2000, 0);
         let (mut d, mut p) = (Dma2d::new(), Ppa::new());
         start(&mut d, false, 1, 0x100, 4, false);
@@ -482,6 +630,45 @@ mod tests {
         assert_eq!((w0 >> 14 & 0x3fff, w0 >> 30), (100, 1), "received length and SUC_EOF, owner back to CPU");
         assert_eq!(d.irq_bits(), 1 << 1 | 1 << 4);
         d.write(0x110, 0xff); d.write(0x610, 0xff); assert_eq!(d.irq_bits(), 0);
+    }
+
+    #[test]
+    fn dma2d_m2m_tx_eof_continues_to_the_end_of_the_chain() {
+        const EOF: u32 = 1 << 30;
+        for (first, last, raw, eof_addr) in [
+            (0, 0, OUT_DONE, 0),
+            (EOF, 0, OUT_DONE | OUT_EOF, 0x100),
+            (EOF, EOF, OUT_DONE | OUT_EOF | OUT_TOTAL_EOF, 0x118),
+        ] {
+            let mut m = Ram(vec![0; 0x4000]);
+            m.0[0x1000..0x1004].copy_from_slice(b"head");
+            m.0[0x1100..0x1104].copy_from_slice(b"tail");
+            desc(&mut m, 0x100, 1 << 31 | first | 4 << 14 | 4, 0, 0, 0x1000, 0x118);
+            desc(&mut m, 0x118, 1 << 31 | last | 4 << 14 | 4, 0, 0, 0x1100, 0);
+            desc(&mut m, 0x200, 1 << 31 | 4, 0, 0, 0x2000, 0x218);
+            desc(&mut m, 0x218, 1 << 31 | 4, 0, 0, 0x2100, 0);
+            let (mut d, mut p) = (Dma2d::new(), Ppa::new());
+            start(&mut d, false, 0, 0x100, 4, false);
+            start(&mut d, true, 0, 0x200, 3, true);
+            assert!(d.service(&mut p, &mut m).is_empty());
+            assert_eq!(&m.0[0x2000..0x2004], b"head");
+            assert_eq!(&m.0[0x2100..0x2104], b"tail");
+            assert_eq!(d.read(0x04), raw);
+            assert_eq!(d.read(0x28), eof_addr);
+            assert_eq!(d.read(0x2c), 0);
+            assert_ne!(d.read(0x1c) & (1 << 23), 0);
+            assert_eq!(d.read(IN_BASE + 0x28), 0x218);
+        }
+    }
+
+    #[test]
+    fn dma2d_multiple_block_checks_both_block_fields() {
+        for (hb, vb) in [(0, 0), (0, 8), (40, 0), (40, 8)] {
+            let (w0, w1, w2) = d2(vb, hb, 8, 8, 4, 0, 0);
+            let desc = Desc { w0, w1, w2: w2 | 1 << 28, buf: 0x1000, next: 0 };
+            // A nonzero hb may exceed the picture width, as in the v5.5.4 JPEG driver.
+            assert_eq!(desc.rows(), (hb != 0 && vb != 0).then_some((0x1000, 24, 24, 8)));
+        }
     }
 
     #[test]
@@ -586,7 +773,7 @@ mod tests {
     fn unsupported_subsampling_is_refused() {
         let mut m = Ram(vec![0; 0x4000]);
         m.0[0x1000] = 9;
-        desc(&mut m, 0x100, 4 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
+        desc(&mut m, 0x100, 4 | 4 << 14 | 1 << 30 | 1 << 31, 0, 0, 0x1000, 0);
         desc(&mut m, 0x200, 4 | 1 << 31, 0, 0, 0x2000, 0);
         let (mut d, mut p) = (Dma2d::new(), Ppa::new());
         d.write(0x48, 1 << 3); // input_sel 1: expand subsampled YUV422
