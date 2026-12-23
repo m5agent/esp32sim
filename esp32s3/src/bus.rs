@@ -2,6 +2,7 @@
 //! memories, external flash + PSRAM through the 512-entry cache MMU, peripherals.
 use crate::periph::{CPU_HZ, Peripherals, PERIPH_BASE, PERIPH_END};
 use crate::board::Board;
+use crate::rtc_sleep::RtcSleep;
 use esp_periph::Device;
 mod dma;
 pub use dma::{DmaDescriptorFault, DmaDescriptorWord};
@@ -117,7 +118,7 @@ pub struct SocBus {
     board_ledc: bool,
     board_power: Option<bool>,
     pub(crate) power_on_reset: bool,
-    pub(crate) rtc_sleep_target: Option<u64>,
+    pub(crate) rtc_sleep: Option<RtcSleep>,
     /// a USB host is on the OTG port (`attach_usb_host`): only then can the core's work fall due
     pub(crate) usb_host: bool,
 }
@@ -205,7 +206,7 @@ impl SocBus {
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
             cache_heap: vec![0; CACHE_HEAP_BYTES as usize], cache_heap_mapped: false,
             mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, debug: Default::default(), board_edges: true, board_rmt_clock_pin: None, board_ledc: false, board_power: None, power_on_reset: false,
-            rtc_sleep_target: None, spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
+            rtc_sleep: None, spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 8], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
             approximate_cache_yield_miss: false, usb_host: false,
@@ -654,7 +655,7 @@ impl SocBus {
         if a == DCACHE_OCCUPY_CTRL && v & 1 != 0 && !self.cache_heap_mapped {
             self.map_cache_heap();
         }
-        if a == 0x6000_8018 && v & (1 << 31) != 0 { self.enter_rtc_timer_sleep(); }
+        if a == 0x6000_8018 { self.write_rtc_sleep_state(v); }
         if a == 0x6004_1014 && v & (1 << 27) != 0 { self.start_lcd_i80(); }
         // Only an SDMMC register write starts a command, only a USB-OTG one can make the cable's work due.
         if matches!(a >> 12, 0x60028 | 0x60080) && (self.periph.sdmmc.pending() || self.periph.usb_otg.pending()) { self.run_dma_hosts(); }
@@ -1056,11 +1057,12 @@ impl SocBus {
     /// Refresh the cached deadline after host-side device configuration changes.
     /// Pending elapsed cycles are retained and count toward the new threshold.
     pub fn refresh_tick_budget(&mut self) {
+        if self.rtc_sleeping() && !self.board_power_off() {
+            self.tick_budget = self.rtc_sleep_budget();
+            return;
+        }
         let cap = if self.cadence_active() { MAX_TICK_DEFER } else { QUIET_TICK_DEFER };
         let mut budget = if self.board_power_off() { cap } else { self.periph.cycles_until_timer().clamp(1, cap) };
-        if let Some(ticks) = self.rtc_timer_remaining() {
-            budget = self.periph.rtc_timer_cycles(ticks).clamp(1, u64::from(u32::MAX)) as u32;
-        }
         if let Some((deadline, _)) = &self.spi2_scheduled {
             let until = u64::from(self.tick_pending).saturating_add(deadline.saturating_sub(self.cycles));
             budget = budget.min(until.clamp(1, u64::from(MAX_TICK_DEFER)) as u32);
@@ -1082,6 +1084,18 @@ impl SocBus {
             }
         }
         self.tick_budget = budget;
+    }
+
+    #[cold]
+    fn rtc_sleep_budget(&self) -> u32 {
+        let rtc_deadline = self.rtc_timer_remaining().into_iter()
+            .chain(self.periph.rtc_sleep_watchdog_remaining())
+            .min().map(|ticks| self.periph.rtc_timer_cycles(ticks));
+        let board_deadline = self.board.next_deadline().map(|deadline| {
+            u64::from(self.tick_pending).saturating_add(deadline.saturating_sub(self.cycles))
+        });
+        rtc_deadline.into_iter().chain(board_deadline).min()
+            .unwrap_or(u64::from(QUIET_TICK_DEFER)).clamp(1, u64::from(u32::MAX)) as u32
     }
 
     /// Each UART's configured baud rate, for pacing queued host input.
@@ -1110,7 +1124,7 @@ impl SocBus {
     /// `flush_ticks` for a caller that refreshes the tick budget itself before anything reads
     /// it (`tick` and `next_deadline` are its only readers).
     #[inline]
-    fn flush_ticks_unbudgeted(&mut self) {
+    pub(crate) fn flush_ticks_unbudgeted(&mut self) {
         let c = std::mem::take(&mut self.tick_pending);
         if c != 0 { self.tick_impl(c); }
     }
@@ -1124,7 +1138,10 @@ impl SocBus {
         }
         if self.rtc_sleeping() {
             self.irq_dirty |= self.periph.advance_rtc_sleep(u64::from(cycles));
-            if self.rtc_timer_remaining() == Some(0) { self.finish_rtc_timer_sleep(); }
+            if self.board_edges {
+                self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles);
+            }
+            self.check_rtc_wake();
             return u32::from(self.irq_dirty);
         }
         let board_i2c = self.board_power.is_some() && self.periph.i2c.iter().any(|i2c| i2c.is_active());

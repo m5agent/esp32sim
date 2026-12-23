@@ -351,7 +351,7 @@ pub struct Peripherals {
     main_watchdogs: [MainWatchdog; 2],
     watchdog_apb_at: u64,
     rtc_watchdog_at: u64,
-    rtc_wdt_irq: u32,
+    rtc_irq: u32,
     pub spi_exec: bool,       // SPI1 command pending execution against the flash array
     last_status: [u32; 4],
     pub intmatrix_dirty: bool,
@@ -463,7 +463,7 @@ impl Peripherals {
 
     pub(crate) fn advance_rtc_sleep(&mut self, cycles: u64) -> bool {
         let changed = self.advance_watchdogs();
-        let rtc_irq = self.rtc_wdt_irq;
+        let rtc_irq = self.rtc_irq;
         let rtc = &mut self.rtc;
         self.clock.advance(&Self::CLOCKS, cycles, |domain, ticks| {
             if domain == ClockDomain::RtcSlow {
@@ -479,7 +479,13 @@ impl Peripherals {
             self.advance_rtc_watchdog();
         }
         self.schedule_watchdogs();
-        changed || self.rtc_wdt_irq != rtc_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
+        changed || self.rtc_irq != rtc_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
+    }
+
+    pub(crate) fn rtc_sleep_watchdog_remaining(&self) -> Option<u64> {
+        let paused = self.rtc.ram.read(0x98) & (1 << 9) != 0; // RTC_CNTL_WDT_PAUSE_IN_SLP
+        self.rtc.wdt_deadline().filter(|_| !paused)
+            .map(|ticks| ticks.saturating_sub(self.rtc.slow_ticks.saturating_sub(self.rtc_watchdog_at)))
     }
 
     pub(crate) fn rtc_timer_cycles(&self, ticks: u64) -> u64 {
@@ -492,7 +498,7 @@ impl Peripherals {
         old.advance_rtc_watchdog();
         std::mem::swap(&mut self.rtc, &mut old.rtc);
         self.rtc_watchdog_at = self.rtc.slow_ticks;
-        self.refresh_rtc_wdt_irq();
+        self.refresh_rtc_irq();
     }
 
     pub(crate) fn schedule_watchdogs(&mut self) {
@@ -510,20 +516,22 @@ impl Peripherals {
         self.event_due = self.watchdog_due.min(self.rwip_correct_at);
     }
 
-    fn refresh_rtc_wdt_irq(&mut self) {
-        self.rtc_wdt_irq = (Device::irq_sources(&self.rtc) as u32) << (SRC_RTC_CORE % 32);
+    pub(crate) fn refresh_rtc_irq(&mut self) {
+        // RTC_CNTL_INT_RAW/ENA: SLP_WAKEUP[0], SLP_REJECT[1], WDT[3].
+        let rtc = &self.rtc.ram;
+        self.rtc_irq = u32::from(rtc.read(0x44) & rtc.read(0x40) & 0b1011 != 0) << (SRC_RTC_CORE % 32);
     }
 
     fn advance_rtc_watchdog(&mut self) {
         let now = self.rtc.slow_ticks;
         self.rtc.wdt_tick(now.saturating_sub(self.rtc_watchdog_at));
         self.rtc_watchdog_at = now;
-        self.refresh_rtc_wdt_irq();
+        self.refresh_rtc_irq();
     }
 
     #[cold]
     fn advance_watchdogs(&mut self) -> bool {
-        let rtc_irq = self.rtc_wdt_irq;
+        let rtc_irq = self.rtc_irq;
         self.advance_rtc_watchdog();
         let mut irq_changed = false;
         let now = self.clock.cycles() / APB_DIVIDER;
@@ -538,7 +546,7 @@ impl Peripherals {
             }
         }
         self.schedule_watchdogs();
-        irq_changed || rtc_irq != self.rtc_wdt_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
+        irq_changed || rtc_irq != self.rtc_irq || self.rtc.app_cpu_reset || self.rtc.sw_reset
     }
 
     #[cold]
@@ -572,7 +580,7 @@ impl Peripherals {
             }),
             watchdog_apb_at: 0,
             rtc_watchdog_at: 0,
-            rtc_wdt_irq: 0,
+            rtc_irq: 0,
             buzzer_dc: f32::from(i16::MIN),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
             usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
@@ -797,7 +805,7 @@ impl Peripherals {
         }
         if matches!(addr, 0x6000_8040 | 0x6000_8044 | 0x6000_804c) {
             self.rtc.write(addr & 0xfff, v);
-            self.refresh_rtc_wdt_irq();
+            self.refresh_rtc_irq();
             return;
         }
         if let Some(off) = self.usb_fifo_offset(addr) {
@@ -878,7 +886,7 @@ impl Peripherals {
         match block {
             0x08 => {
                 self.rtc.ram.write(off, v);
-                self.refresh_rtc_wdt_irq();
+                self.refresh_rtc_irq();
                 self.schedule_watchdogs();
             }
             0xc0 => { if (0x30..=0x3c).contains(&off) { return false; } self.system.ram.write(off, v) }
@@ -924,7 +932,7 @@ impl Peripherals {
     /// Raw per-source interrupt status (4 × 32 bits).
     pub fn source_status(&self) -> [u32; 4] {
         let mut status = Dispatch::source_status(self);
-        status[1] |= self.rtc_wdt_irq;
+        status[1] |= self.rtc_irq;
         if self.rwip_irq_raw & self.rwip_irq_mask != 0 {
             status[0] |= 1 << SRC_RWBLE;
         }

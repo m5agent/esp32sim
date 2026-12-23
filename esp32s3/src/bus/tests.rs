@@ -31,6 +31,174 @@ fn rtc_timer_wakes_both_cores_after_light_sleep() {
     assert_eq!(bus.read32(RTC + 0x44).unwrap() & 1, 0);
 }
 
+const RTC_SLEEP_BASE: u32 = 0x6000_8000;
+const GPIO_SLEEP_TRIGGER: u32 = 1 << (15 + 2);
+const GPIO_SLEEP_LOW: u32 = (1 << 10) | (4 << 7);
+const GPIO_SLEEP_HIGH: u32 = (1 << 10) | (5 << 7);
+
+fn gpio_pin_reg(pin: u32) -> u32 { 0x6000_4074 + 4 * pin }
+
+#[test]
+fn rtc_gpio_wake_holds_both_cores_and_pauses_both_timer_group_watchdogs() {
+    use esp_soc::{CoreState, Soc, SocBus as _};
+
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(0x600c_0000, 1 << 1).unwrap(); // CORE_1_CLKGATE_EN
+    assert!(matches!(crate::S3::core_state(&bus, 1), CoreState::Running));
+    for group in [0x6001_f000, 0x6002_0000] {
+        bus.write32(group + 0x64, 0x50d8_3aa1).unwrap();
+        bus.write32(group + 0x4c, 1 << 16).unwrap(); // APB prescaler 1
+        bus.write32(group + 0x50, 10).unwrap();
+        bus.write32(group + 0x48, (1 << 31) | (1 << 29) | (1 << 12)).unwrap(); // stage 0 INT
+    }
+    bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
+    bus.write32(rtc + 0x40, 1).unwrap(); // SLP_WAKEUP_INT_ENA
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert_eq!(bus.rtc_timer_remaining(), None);
+    for core in 0..2 { assert!(matches!(crate::S3::core_state(&bus, core), CoreState::Held)); }
+
+    let slow_before = bus.periph.rtc.slow_ticks;
+    let systimer_before = bus.periph.systimer.unit;
+    bus.tick(2_000);
+    bus.gpio_set_input(11, false);
+
+    assert!(!bus.rtc_sleeping());
+    for core in 0..2 { assert!(matches!(crate::S3::core_state(&bus, core), CoreState::Running)); }
+    assert!(!bus.periph.rtc.sw_reset);
+    assert_eq!(bus.periph.rtc.slow_ticks, slow_before + 1);
+    assert_eq!(bus.periph.systimer.unit, systimer_before);
+    assert_eq!(bus.read32(rtc + 0x18).unwrap() & (7 << 29), 1 << 29);
+    assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 1);
+    assert_eq!(bus.read32(rtc + 0x48).unwrap() & 3, 1);
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 2);
+    assert_ne!(bus.periph.source_status()[1] & (1 << (39 - 32)), 0);
+    bus.write32(rtc + 0x4c, 1).unwrap();
+    assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 0);
+    assert_eq!(bus.periph.source_status()[1] & (1 << (39 - 32)), 0);
+    for timer in &bus.periph.timg { assert_eq!(timer.int_raw & 4, 0); }
+
+    bus.tick(32); // at least ten APB clocks after wake
+    bus.flush_ticks();
+    for timer in &bus.periph.timg { assert_eq!(timer.int_raw & 4, 4); }
+}
+
+#[test]
+fn rtc_gpio_wake_accepts_either_configured_level_and_can_win_against_a_timer() {
+    use esp_soc::SocBus as _;
+
+    let rtc = RTC_SLEEP_BASE;
+    for (pin, level) in [(11, false), (38, true)] {
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.gpio_set_input(38, false);
+        bus.write32(rtc + 0x428 + 4 * 11, GPIO_SLEEP_LOW).unwrap(); // RTC_GPIO_PIN11
+        bus.write32(gpio_pin_reg(38), GPIO_SLEEP_HIGH).unwrap(); // digital GPIO
+        bus.write32(rtc + 0x04, 150_000).unwrap();
+        bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER | (1 << 18)).unwrap();
+        bus.write32(rtc + 0x18, 1 << 31).unwrap();
+
+        bus.gpio_set_input(12, false);
+        assert!(bus.rtc_sleeping());
+        bus.gpio_set_input(pin, level);
+        assert!(!bus.rtc_sleeping());
+        assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 2);
+        assert_eq!(bus.rtc_timer_remaining(), None);
+    }
+}
+
+#[test]
+fn rtc_timer_wakes_when_the_gpio_level_stays_inactive() {
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
+    bus.write32(rtc + 0x04, 2).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER | (1 << 18)).unwrap();
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert!(bus.rtc_sleeping());
+    bus.tick(3_200);
+    assert!(!bus.rtc_sleeping());
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 3);
+}
+
+#[test]
+fn rtc_gpio_wake_requires_a_global_trigger_and_enabled_level_pin() {
+    use esp_soc::SocBus as _;
+
+    let rtc = RTC_SLEEP_BASE;
+    for (wake, pin_config) in [(0, GPIO_SLEEP_LOW), (GPIO_SLEEP_TRIGGER, 4 << 7), (GPIO_SLEEP_TRIGGER, (1 << 10) | (2 << 7))] {
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.write32(rtc + 0x04, 1).unwrap(); // timer wake disabled
+        bus.write32(gpio_pin_reg(11), pin_config).unwrap();
+        bus.write32(rtc + 0x3c, wake).unwrap();
+        bus.write32(rtc + 0x18, 1 << 31).unwrap();
+        bus.gpio_set_input(11, false);
+        bus.tick(240_000);
+        assert!(bus.rtc_sleeping());
+        assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 0);
+        bus.reboot([0; 6]);
+        assert!(!bus.rtc_sleeping());
+    }
+}
+
+#[test]
+fn rtc_gpio_active_at_entry_rejects_sleep_only_when_requested() {
+    use esp_soc::SocBus as _;
+
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.gpio_set_input(11, false);
+    bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
+    bus.write32(rtc + 0x68, (1 << 30) | (1 << (12 + 2))).unwrap();
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert!(!bus.rtc_sleeping());
+    assert_eq!(bus.read32(rtc + 0x18).unwrap() & (7 << 29), 1 << 30);
+    assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 2);
+    assert_eq!(bus.read32(rtc + 0x128).unwrap(), 1 << 2);
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 0);
+
+    bus.write32(rtc + 0x4c, 2).unwrap();
+    bus.write32(rtc + 0x68, 0).unwrap();
+    bus.write32(rtc + 0x18, (1 << 31) | (1 << 1)).unwrap();
+    assert!(!bus.rtc_sleeping());
+    assert_eq!(bus.read32(rtc + 0x128).unwrap(), 0);
+    assert_eq!(bus.read32(rtc + 0x44).unwrap() & 3, 1);
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 2);
+}
+
+#[test]
+fn rtc_gpio_wake_drains_board_edges_at_the_board_deadline() {
+    use crate::board::BoardModel;
+
+    struct WakeBoard { now: u64, edge: Option<esp_soc::board::BoardEdge> }
+    impl BoardModel for WakeBoard {
+        fn name(&self) -> &'static str { "rtc-wake-test" }
+        fn advance_to(&mut self, cycle: u64) { self.now = cycle; }
+        fn next_deadline(&self) -> Option<u64> { self.edge.as_ref().map(|edge| edge.cycle) }
+        fn take_edges(&mut self) -> Vec<esp_soc::board::BoardEdge> {
+            if self.edge.as_ref().is_some_and(|edge| edge.cycle <= self.now) {
+                return self.edge.take().into_iter().collect();
+            }
+            Vec::new()
+        }
+    }
+
+    let rtc = RTC_SLEEP_BASE;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    let edge = esp_soc::board::BoardEdge { cycle: 12_000, pin: 11, level: false };
+    bus.board = Box::new(WakeBoard { now: 0, edge: Some(edge) });
+    bus.write32(gpio_pin_reg(11), GPIO_SLEEP_LOW).unwrap();
+    bus.write32(rtc + 0x3c, GPIO_SLEEP_TRIGGER).unwrap();
+    bus.write32(rtc + 0x18, 1 << 31).unwrap();
+    assert_eq!(bus.next_deadline(), 12_000);
+    bus.tick(11_999);
+    assert!(bus.rtc_sleeping());
+    bus.tick(1);
+    assert!(!bus.rtc_sleeping());
+    assert_eq!(bus.read32(rtc + 0x130).unwrap(), 1 << 2);
+}
+
 struct ProbeBoard {
     events: Arc<Mutex<Vec<String>>>,
 }
