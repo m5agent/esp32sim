@@ -17,7 +17,7 @@
 //! colour conversion supports the programmable matrix, RGB565 expansion and quantization.
 //! Unsupported subsampling modes are refused.
 use crate::device::{Device, WriteEffect};
-use crate::jpeg::{DecodeError, Jpeg, Raster};
+use crate::jpeg::{DecodeError, Jpeg};
 use crate::ppa::{Ppa, PpaOp};
 use crate::sdmmc::SdmmcMemory;
 use emu_core::Fault;
@@ -41,7 +41,8 @@ const PERI_JPEG: u32 = 0;
 
 // Interrupt bits (dma2d_struct.h out/in_int_raw).
 const OUT_DONE: u32 = 1 << 0; const OUT_EOF: u32 = 1 << 1; const OUT_DSCR_ERR: u32 = 1 << 2; const OUT_TOTAL_EOF: u32 = 1 << 3;
-const IN_DONE: u32 = 1 << 0; const IN_SUC_EOF: u32 = 1 << 1; const IN_DSCR_ERR: u32 = 1 << 3; const IN_DSCR_EMPTY: u32 = 1 << 10;
+const IN_DONE: u32 = 1 << 0; const IN_SUC_EOF: u32 = 1 << 1; const IN_ERR_EOF: u32 = 1 << 2; const IN_DSCR_ERR: u32 = 1 << 3; const IN_DSCR_EMPTY: u32 = 1 << 10;
+const RX_ERR_EOF: u32 = 1 << 28; // Receive descriptor DW0 (P4 rev 1.3 TRM table 6.4-1).
 
 #[derive(Clone, Copy)]
 pub struct Dma2dCh {
@@ -109,6 +110,8 @@ impl Desc {
     /// hb x vb blocks until the whole ha x va picture is done; the result in memory is the whole
     /// picture, which this model moves in raster order.
     fn rows(&self) -> Option<(u32, usize, usize, usize)> {
+        // Even a multiple-block transfer must pass the hb/vb check (TRM §6.4.9).
+        if self.hb() == 0 || self.vb() == 0 { return None; }
         // pbyte: 0 = 0.5 B/px, 1 = 1, 2 = 1.5, 3 = 2, 4 = 3, 5 = 4 (dma2d_types.h).
         let half = match self.pbyte() { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 6, 5 => 8, _ => return None };
         let stride = self.ha() * half / 2;
@@ -191,6 +194,9 @@ impl Dma2d {
             }
             if self.inp[ch].conf0() >> 4 & 1 != 0 && !d.owner() { return Err(Fault::Prohibited); }
             let mut w0 = d.w0 & !(3 << 30);
+            if self.inp[ch].conf0() & 1 == 0 && self.inp[ch].regs[0x3c / 4] & 7 == PERI_JPEG {
+                w0 &= !RX_ERR_EOF;
+            }
             if d.d2() {
                 let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
                 for r in 0..rows {
@@ -227,8 +233,14 @@ impl Dma2d {
 
     fn finish_out(&mut self, ch: usize, g: &Gathered) {
         let c = &mut self.out[ch];
-        c.regs[0x28 / 4] = g.eof_desc; c.desc = g.next; c.running = false;
-        c.raise(OUT_DONE | OUT_EOF | OUT_TOTAL_EOF);
+        c.desc = g.next; c.running = false;
+        c.raise(OUT_DONE);
+        // TRM §6.4.10: EOF requires a marked descriptor; TOTAL_EOF requires the list's last one.
+        if g.marked_eof {
+            c.regs[0x28 / 4] = g.eof_desc;
+            c.raise(OUT_EOF);
+            if g.next == 0 { c.raise(OUT_TOTAL_EOF); }
+        }
     }
     fn out_error(&mut self, ch: usize) { let c = &mut self.out[ch]; c.running = false; c.raise(OUT_DSCR_ERR); }
     fn in_error(&mut self, ch: usize) { let c = &mut self.inp[ch]; c.running = false; c.raise(IN_DSCR_ERR); }
@@ -329,46 +341,68 @@ impl Dma2d {
             Ok(g) => g,
             Err(_) => {
                 self.out_error(tx);
-                self.in_error(rx);
-                jpeg.fail(DecodeError(1 << 19, "DMA2D JPEG TX descriptor or buffer"));
+                self.inp[rx].running = false;
                 return;
             }
         };
         self.finish_out(tx, &gathered);
-        let result = jpeg.decode(&gathered.data).and_then(|mut image| {
-            let data = std::mem::take(&mut image.pixels);
-            self.write_jpeg(rx, &image, data, mem)?;
-            Ok(image)
-        });
-        match result {
-            Ok(image) => jpeg.finish(&image, gathered.marked_eof),
-            Err(error) => {
-                if self.inp[rx].running { self.in_error(rx); }
-                jpeg.fail(error);
-            }
-        }
-    }
+        if gathered.marked_eof { jpeg.tx_eof(); }
 
-    fn write_jpeg(&mut self, rx: usize, image: &Raster, data: Vec<u8>, mem: &mut impl SdmmcMemory) -> Result<(), DecodeError> {
-        let desc_error = DecodeError(1 << 18, "DMA2D JPEG RX descriptor or buffer");
-        let color_error = DecodeError(1 << 15, "unsupported DMA2D JPEG RX color conversion");
-        let out = Desc::read(mem, self.inp[rx].desc).map_err(|_| desc_error)?;
-        if !out.d2() || !out.multiple() || out.x() != 0 || out.y() != 0
-            || out.ha() != image.width || out.va() != image.height {
-            return Err(desc_error);
+        let addr = self.inp[rx].desc;
+        let Some((out, output_len)) = self.jpeg_rx_desc(rx, mem) else {
+            self.in_error(rx);
+            return;
+        };
+        let mut image = match jpeg.decode(&gathered.data) {
+            Ok(image) => image,
+            Err(error) => {
+                jpeg.fail(error);
+                // This synchronous decoder discards partial pixels. The valid descriptor is
+                // returned to the CPU with error EOF in place of the normal raster writeback.
+                let w0 = (out.w0 & !(3 << 30)) | RX_ERR_EOF;
+                if mem.write(addr, &w0.to_le_bytes()).is_err() {
+                    self.in_error(rx);
+                    return;
+                }
+                let c = &mut self.inp[rx];
+                c.regs[0x2c / 4] = addr; c.desc = out.next; c.running = false;
+                c.raise(IN_ERR_EOF);
+                return;
+            }
+        };
+        if out.ha() != image.width || out.va() != image.height {
+            self.in_error(rx);
+            return;
         }
+        let pixels = std::mem::take(&mut image.pixels);
         let src = self.inp[rx].regs[0x4c / 4] >> 3 & 7;
         let data = match (image.sampling, src) {
-            (3, 7) | (0, 7) => data,
-            (0, 2) | (1 | 2, 0) => self.convert_pixels(true, rx, data, true).map_err(|_| color_error)?,
-            _ => return Err(color_error),
+            (3 | 0, 7) => Some(pixels),
+            // TRM table 33.7-6: 4:4:4 uses input 2. The v5.5.4 JPEG driver selects 0 for every
+            // RGB output; the HAL also defines separate 4:4:4 options that select input 2.
+            (0, 2) | (1 | 2, 0) => self.convert_pixels(true, rx, pixels, true).ok(),
+            _ => None,
         };
-        let (_, row, _, rows) = out.rows().ok_or(desc_error)?;
-        if data.len() != row * rows { return Err(desc_error); }
-        match self.scatter(rx, &data, None, mem) {
-            Ok(true) => Ok(()),
-            _ => Err(desc_error),
+        let Some(data) = data else {
+            self.inp[rx].running = false;
+            jpeg.fail(DecodeError(1 << 15, "unsupported DMA2D JPEG RX color conversion"));
+            return;
+        };
+        if data.len() != output_len || !matches!(self.scatter(rx, &data, None, mem), Ok(true)) {
+            self.in_error(rx);
+            return;
         }
+        jpeg.finish(&image);
+    }
+
+    fn jpeg_rx_desc(&self, rx: usize, mem: &mut impl SdmmcMemory) -> Option<(Desc, usize)> {
+        let c = &self.inp[rx];
+        if c.desc == 0 || c.desc & 7 != 0 { return None; }
+        let out = Desc::read(mem, c.desc).ok()?;
+        if !out.d2() || !out.multiple() || out.x() != 0 || out.y() != 0
+            || (c.conf0() >> 4 & 1 != 0 && !out.owner()) { return None; }
+        let (_, row, _, rows) = out.rows()?;
+        Some((out, row * rows))
     }
 
     /// Run every transfer whose channels (and PPA engine) are all started. Returns what was refused.
@@ -482,7 +516,7 @@ impl Device for Dma2d {
                     // CMD_DISABLE (bit 25) aborts the running transfer (dma2d_hal.c reset sequence).
                     if v & (1 << 24 | 1 << 25) != 0 { c.running = false; }
                 }
-                0x04 | 0x0c | 0x14 | 0x24 => {}
+                0x04 | 0x0c | 0x14 | 0x24 | 0x28 | 0x2c => {}
                 0x10 => c.regs[1] &= !v,
                 0x1c => {
                     let (stop, start, restart) = if input { (21, 22, 23) } else { (20, 21, 22) };
@@ -556,6 +590,36 @@ mod tests {
         assert_eq!((w0 >> 14 & 0x3fff, w0 >> 30), (100, 1), "received length and SUC_EOF, owner back to CPU");
         assert_eq!(d.irq_bits(), 1 << 1 | 1 << 4);
         d.write(0x110, 0xff); d.write(0x610, 0xff); assert_eq!(d.irq_bits(), 0);
+    }
+
+    #[test]
+    fn dma2d_tx_eof_requires_a_marked_descriptor() {
+        for (eof, next, want) in [
+            (0, 0, OUT_DONE),
+            (1 << 30, 0, OUT_DONE | OUT_EOF | OUT_TOTAL_EOF),
+            (1 << 30, 0x118, OUT_DONE | OUT_EOF),
+        ] {
+            let mut m = Ram(vec![0; 0x4000]);
+            desc(&mut m, 0x100, 1 << 31 | eof | 4 << 14 | 4, 0, 0, 0x1000, next);
+            let mut d = Dma2d::new();
+            start(&mut d, false, 0, 0x100, PERI_JPEG, false);
+            let gathered = d.gather(0, true, &mut m).unwrap();
+            d.finish_out(0, &gathered);
+            assert_eq!(d.read(0x04), want);
+            assert_eq!(d.read(0x28), if eof == 0 { 0 } else { 0x100 });
+            assert_eq!(d.read(0x2c), next);
+            assert!(!d.out[0].running);
+        }
+    }
+
+    #[test]
+    fn dma2d_multiple_block_checks_both_block_fields() {
+        for (hb, vb) in [(0, 0), (0, 8), (40, 0), (40, 8)] {
+            let (w0, w1, w2) = d2(vb, hb, 8, 8, 4, 0, 0);
+            let desc = Desc { w0, w1, w2: w2 | 1 << 28, buf: 0x1000, next: 0 };
+            // A nonzero hb may exceed the picture width, as in the v5.5.4 JPEG driver.
+            assert_eq!(desc.rows(), (hb != 0 && vb != 0).then_some((0x1000, 24, 24, 8)));
+        }
     }
 
     #[test]

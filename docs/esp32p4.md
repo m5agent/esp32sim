@@ -1221,15 +1221,21 @@ tables and DRI interval, as the ESP-IDF v5.5.4 driver does. DMA2D peripheral
 selection 0 carries the SOS marker, entropy bytes and EOI through a 1D TX
 descriptor chain. The codec decodes that scan using the programmed tables.
 The DMA2D RX channel writes the MCU-padded picture to the guest's 2D
-multiple-block descriptor, updates ownership and asserts RX SUC_EOF. JPEG
-source 95 reports DONE and decoder errors through the raw, enable, status
-and clear registers. Use `--debug jpeg,dma2d` to see decode and descriptor
-completion.
+multiple-block descriptor, updates ownership and asserts RX SUC_EOF.
+Descriptor check failures such as zero block width or height park the RX
+channel with IN_DSCR_ERR. A scan error returns a valid RX descriptor with
+ERR_EOF and no partial pixel writeback. TX descriptor EOF interrupts require an
+explicit EOF bit. JPEG source 95 reports DONE and decoder errors through the
+raw, enable, status and clear registers. Use `--debug jpeg,dma2d` to see
+decode and descriptor completion.
 
 The input supports grayscale and YCbCr 4:4:4, 4:2:2 and 4:2:0, including
 restart markers. Supported output is grayscale, packed 4:4:4 and DMA2D
-RGB565/RGB888. Sampling expansion uses nearest-neighbor chroma and the
-DMA2D matrix programmed by the guest. Encoding, multiple or progressive
+RGB565/RGB888. For 4:4:4 to RGB, the model requires the native input selector 2
+from TRM table 33.7-6. The ESP-IDF v5.5.4 JPEG driver programs selector 0 for
+RGB output even on 4:4:4 scans, so that stock-driver combination is unsupported
+by the model. Sampling expansion uses nearest-neighbor chroma and the DMA2D
+matrix programmed by the guest. Encoding, multiple or progressive
 scans, non-FIFO table loading, native subsampled YCbCr output and cycle
 timing are outside this model. See [ESP32-P4 rev 1.3 TRM, chapter 33](https://documentation.espressif.com/esp32-p4-chip-revision-v1.3_technical_reference_manual_en.pdf)
 and [ESP-IDF v5.5.4 JPEG decode](https://github.com/espressif/esp-idf/blob/v5.5.4/components/esp_driver_jpeg/jpeg_decode.c).

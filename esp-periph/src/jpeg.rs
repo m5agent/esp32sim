@@ -145,10 +145,12 @@ impl Jpeg {
         eprintln!("[jpeg] decode stopped: {}", error.1);
     }
 
-    pub(crate) fn finish(&mut self, image: &Raster, tx_eof: bool) {
+    pub(crate) fn tx_eof(&mut self) { self.raw |= TX_EOF; }
+
+    pub(crate) fn finish(&mut self, image: &Raster) {
         self.status = (image.sampling << 30) | (image.consumed as u32 & 0x03ff_ffff);
         self.blocks = (image.width * image.height / 64) as u32;
-        self.raw |= DONE | if tx_eof { TX_EOF } else { 0 };
+        self.raw |= DONE;
         if self.dbg {
             eprintln!("[jpeg] decoded {}x{} sampling={} from {} scan bytes", image.width, image.height, image.sampling, image.consumed);
         }

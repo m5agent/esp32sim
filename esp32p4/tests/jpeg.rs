@@ -10,9 +10,13 @@ const RX_DESC: u32 = 0x4ff0_1080;
 const INPUT: u32 = 0x4ff0_2000;
 const OUTPUT: u32 = 0x4ff0_3000;
 const DONE: u32 = 1;
-const FRAME_SIZE_ERROR: u32 = 1 << 18;
+const TX_EOF: u32 = 1 << 9;
+const UNSUPPORTED: u32 = 1 << 15;
 const MISSING_EOI: u32 = 1 << 19;
 const BAD_COMPONENT: u32 = (1 << 21) | (1 << 2);
+const IN_SUC_EOF: u32 = 1 << 1;
+const IN_ERR_EOF: u32 = 1 << 2;
+const IN_DSCR_ERR: u32 = 1 << 3;
 
 fn write(bus: &mut SocBus, base: u32, regs: &[(u32, u32)]) {
     for &(offset, word) in regs { bus.write32(base + offset, word).unwrap(); }
@@ -72,6 +76,17 @@ fn start(bus: &mut SocBus) { bus.write32(JPEG, 0x8040_895a).unwrap(); }
 fn start_rx(bus: &mut SocBus) { bus.write32(RX + 0x1c, 1 << 22).unwrap(); }
 fn source(bus: &SocBus, src: usize) -> bool { bus.periph.source_status()[src / 32] & (1 << (src % 32)) != 0 }
 
+fn bt601(bus: &mut SocBus, input_sel: u32, output_sel: u32, post_scramble: u32) {
+    write(bus, RX, &[(0x4c, input_sel << 3 | 4 | output_sel), (0x50, post_scramble << 3)]);
+    for (i, [a, b, c, d]) in [
+        [298i32, 0, 409, -56906], [298, -100, -208, 34707], [298, 516, 0, -70836],
+    ].into_iter().enumerate() {
+        let off = 0x54 + i as u32 * 8;
+        write(bus, RX, &[(off, (a as u32 & 1023) | ((b as u32 & 2047) << 10)),
+            (off + 4, (c as u32 & 1023) | ((d as u32 & 0x3ffff) << 10))]);
+    }
+}
+
 #[test]
 fn jpeg_register_masks_and_reset() {
     let mut bus = new_bus();
@@ -114,6 +129,8 @@ fn jpeg_gray_decodes_ac_and_routes_completion_after_dma_writeback() {
     }
     assert_eq!(bus.read32(TX_DESC).unwrap() >> 31, 0);
     assert_eq!(bus.read32(TX_DESC + 24).unwrap() >> 31, 0);
+    assert_eq!(bus.read32(TX + 0x04).unwrap(), 1, "unmarked TX has OUT_DONE only");
+    assert_eq!(bus.read32(TX + 0x28).unwrap(), 0);
     assert_eq!(bus.read32(RX_DESC).unwrap() >> 30, 1);
     assert_eq!(bus.read32(RX + 0x28).unwrap(), RX_DESC);
     assert_eq!(bus.read32(JPEG + 0x88).unwrap(), 3 << 30 | stream.len() as u32);
@@ -145,19 +162,60 @@ fn jpeg_ycbcr_sampling_and_rgb565_matrix() {
         stream.extend_from_slice(&[0xff, 0xd9]);
         links(&mut bus, &stream, (8 * x, 8 * y), (8 * x, 8 * y), 3);
         // IDF BT.601 coefficients. Source Y=80, Cb=96, Cr=160 gives R=126, G=61, B=9.
-        write(&mut bus, RX, &[(0x4c, src_sel << 3 | 4)]);
-        for (i, [a, b, c, d]) in [
-            [298i32, 0, 409, -56906], [298, -100, -208, 34707], [298, 516, 0, -70836],
-        ].into_iter().enumerate() {
-            let off = 0x54 + i as u32 * 8;
-            write(&mut bus, RX, &[(off, (a as u32 & 1023) | ((b as u32 & 2047) << 10)),
-                (off + 4, (c as u32 & 1023) | ((d as u32 & 0x3ffff) << 10))]);
-        }
+        bt601(&mut bus, src_sel, 0, 0);
         start_rx(&mut bus);
         start(&mut bus);
         assert_eq!(bus.read32(JPEG + 0x40).unwrap(), DONE, "{x}:{y}");
         for i in 0..64 * x * y { assert_eq!(bus.read16(OUTPUT + i * 2).unwrap(), 0x79e1); }
     }
+}
+
+#[test]
+fn jpeg_yuv444_to_rgb888_driver_and_trm_selectors() {
+    for src_sel in [0, 2] {
+        let mut bus = new_bus();
+        config(&mut bus, 8, 8, 1, 1, 3, 0);
+        let stream = scan(&[1, 2, 3], &[0x8f, 0x4f, 0xa8, 0x1f, 0xff, 0xd9]);
+        // v5.5.4 jpeg_decode.c uses one unmarked TX descriptor, and jpeg_param.c sets hb=40.
+        links(&mut bus, &stream, (8, 8), (40, 8), 4);
+        let len = stream.len() as u32;
+        words(&mut bus, TX_DESC, &[1 << 31 | len << 14 | len, 1 << 28, 0, INPUT, 0]);
+        bus.write32(OUTPUT, 0x1234_5678).unwrap();
+        // Driver RGB888 (RGB order) selects 0. TRM table 33.7-6 selects 2 for YUV444.
+        bt601(&mut bus, src_sel, 1, 5);
+        start_rx(&mut bus);
+        start(&mut bus);
+        assert_eq!(bus.read32(TX + 0x04).unwrap(), 1);
+        assert_eq!(bus.read32(RX + 0x1c).unwrap() >> 24 & 1, 1);
+        if src_sel == 0 {
+            assert_eq!(bus.read32(JPEG + 0x38).unwrap(), UNSUPPORTED);
+            assert_eq!(bus.read32(RX + 0x04).unwrap(), 0);
+            assert_eq!(bus.read32(RX_DESC).unwrap() >> 31, 1);
+            assert_eq!(bus.read32(OUTPUT).unwrap(), 0x1234_5678);
+        } else {
+            assert_eq!(bus.read32(JPEG + 0x38).unwrap(), DONE);
+            assert_eq!(bus.read32(RX + 0x04).unwrap(), 1 | IN_SUC_EOF);
+            assert_eq!(bus.read32(RX_DESC).unwrap() >> 30, 1);
+            for i in 0..192u32 {
+                assert_eq!(bus.read8(OUTPUT + i).unwrap(), [126, 61, 9][i as usize % 3]);
+            }
+        }
+    }
+}
+
+#[test]
+fn jpeg_marked_tx_reports_eof_for_the_last_descriptor() {
+    let mut bus = new_bus();
+    config(&mut bus, 8, 8, 1, 1, 1, 0);
+    links(&mut bus, &scan(&[1], &[0x41, 0xff, 0xd9]), (8, 8), (8, 8), 1);
+    let tail = bus.read32(TX_DESC + 24).unwrap();
+    bus.write32(TX_DESC + 24, tail | 1 << 30).unwrap();
+    start_rx(&mut bus);
+    start(&mut bus);
+    assert_eq!(bus.read32(TX + 0x04).unwrap(), 0xb);
+    assert_eq!(bus.read32(TX + 0x28).unwrap(), TX_DESC + 24);
+    assert_eq!(bus.read32(JPEG + 0x38).unwrap(), DONE | TX_EOF);
+    assert_eq!(bus.read32(RX + 0x04).unwrap(), 1 | IN_SUC_EOF);
 }
 
 #[test]
@@ -174,21 +232,50 @@ fn jpeg_restart_resets_predictor() {
 }
 
 #[test]
-fn jpeg_bad_scan_or_rx_descriptor_does_not_signal_dma_success() {
-    let cases = [(2, &[0x41, 0xff, 0xd9][..], 1, BAD_COMPONENT),
-                 (1, &[0x41][..], 1, MISSING_EOI),
-                 (1, &[0x41, 0xff, 0xd9][..], 3, FRAME_SIZE_ERROR)];
-    for (id, entropy, pbyte, flag) in cases {
+fn jpeg_bad_scan_writes_back_error_eof() {
+    for (id, entropy, flag) in [(2, &[0x41, 0xff, 0xd9][..], BAD_COMPONENT),
+                                (1, &[0x41][..], MISSING_EOI)] {
         let mut bus = new_bus();
         config(&mut bus, 8, 8, 1, 1, 1, 0);
-        links(&mut bus, &scan(&[id], entropy), (8, 8), (8, 8), pbyte);
+        links(&mut bus, &scan(&[id], entropy), (8, 8), (8, 8), 1);
         bus.write32(OUTPUT, 0x1234_5678).unwrap();
         start_rx(&mut bus);
         start(&mut bus);
         assert_eq!(bus.read32(JPEG + 0x40).unwrap(), flag);
-        assert_eq!(bus.read32(RX + 0x04).unwrap(), 1 << 3);
+        assert_eq!(bus.read32(RX + 0x04).unwrap(), IN_ERR_EOF);
+        assert_eq!(bus.read32(RX + 0x28).unwrap(), 0);
+        assert_eq!(bus.read32(RX + 0x2c).unwrap(), RX_DESC);
+        assert_eq!(bus.read32(RX + 0x1c).unwrap() >> 24 & 1, 1);
+        assert_eq!(bus.read32(RX_DESC).unwrap(), 0x3000_0000 | 8 << 14 | 8);
+        assert_eq!(bus.read32(OUTPUT).unwrap(), 0x1234_5678);
         assert!(!source(&bus, src::DMA2D_IN_CH0));
-        assert_eq!(bus.read32(RX_DESC).unwrap() >> 31, 1);
+        bus.write32(RX + 0x08, IN_ERR_EOF).unwrap();
+        assert!(source(&bus, src::DMA2D_IN_CH0));
+        bus.write32(RX + 0x10, IN_ERR_EOF).unwrap();
+        assert!(!source(&bus, src::DMA2D_IN_CH0));
+        assert_eq!(bus.read32(RX + 0x04).unwrap(), 0);
+    }
+}
+
+#[test]
+fn jpeg_invalid_rx_geometry_parks_channel_without_writeback() {
+    for (mcu, pbyte) in [((0, 0), 1), ((8, 0), 1), ((0, 8), 1), ((8, 8), 3)] {
+        let mut bus = new_bus();
+        config(&mut bus, 8, 8, 1, 1, 1, 0);
+        links(&mut bus, &scan(&[1], &[0x41, 0xff, 0xd9]), (8, 8), mcu, pbyte);
+        let w0 = bus.read32(RX_DESC).unwrap();
+        bus.write32(OUTPUT, 0x1234_5678).unwrap();
+        bus.write32(RX + 0x08, IN_DSCR_ERR | IN_SUC_EOF | IN_ERR_EOF).unwrap();
+        start_rx(&mut bus);
+        assert_eq!(bus.read32(RX + 0x1c).unwrap() >> 24 & 1, 0);
+        start(&mut bus);
+        assert_eq!(bus.read32(JPEG + 0x38).unwrap(), 0);
+        assert_eq!(bus.read32(RX + 0x04).unwrap(), IN_DSCR_ERR);
+        assert_eq!(bus.read32(RX + 0x1c).unwrap() >> 24 & 1, 1);
+        assert!(source(&bus, src::DMA2D_IN_CH0));
+        assert_eq!(bus.read32(RX + 0x28).unwrap(), 0);
+        assert_eq!(bus.read32(RX + 0x2c).unwrap(), 0);
+        assert_eq!(bus.read32(RX_DESC).unwrap(), w0);
         assert_eq!(bus.read32(OUTPUT).unwrap(), 0x1234_5678);
     }
 }
