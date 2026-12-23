@@ -422,3 +422,23 @@ impl BoardModel for StamPlc {
         report
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use esp_periph::sdmmc::MemStore;
+
+    #[test]
+    fn spi2_lcd_and_sd_keep_their_own_selects() {
+        let mut board = StamPlc::new();
+        board.insert_spi_sd(SdCard::new(Box::new(MemStore(vec![0; 1 << 20]))).unwrap());
+        let lcd = SpiPins { cs: 1 << LCD_CS, ..SD_PINS };
+        let idle = SpiPins { cs: 0, ..SD_PINS };
+        board.spi_transfer_pins(2, lcd, &[0x2c], 0);
+        assert_eq!(board.display_frames(), 1);
+        board.spi_transfer_pins(2, SD_PINS, &[0x40, 0, 0, 0, 0, 0x95], 0);
+        assert!(board.spi_transfer_pins(2, SD_PINS, &[], 4).contains(&1));
+        assert_eq!(board.spi_transfer_pins(2, idle, &[0x2c], 1), [0xff]);
+        assert_eq!(board.display_frames(), 1);
+    }
+}
