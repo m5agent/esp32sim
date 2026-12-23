@@ -280,13 +280,17 @@ fn p4_pie_vsl32_matches_the_interpreter() {
 }
 
 #[test]
-fn p4_pie_vsub_s16_matches_the_interpreter() {
+fn p4_pie_vaddsub_s16_match_the_interpreter() {
     let pack16 = |l: [i16; 8]| l.into_iter().enumerate().fold(0u128, |v, (k, x)| v | ((x as u16 as u128) << (16 * k)));
     for (mut compiled, mut oracle, word, want) in [
         (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a7_271b_u32,
             pack16([i16::MIN, i16::MAX, -1, 0, i16::MIN, -1, 0, 0x1233])),
         (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a6_271b,
             pack16([i16::MAX, i16::MIN, -1, 0, i16::MIN, -1, 0, 0x1233])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a7_231b,
+            pack16([-32767, 32766, 1, i16::MIN, 32766, 3, i16::MAX, 0x1235])),
+        (Cpu::new_esp32p4_rev3(), Cpu::new_esp32p4_rev3(), 0x06a6_231b,
+            pack16([-32767, 32766, 1, 0, 32766, 3, i16::MIN, 0x1235])),
     ] {
         let mut bus = TestBus::new();
         for (k, w) in [word, j_type(0, -4)].into_iter().enumerate() {

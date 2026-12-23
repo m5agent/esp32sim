@@ -2258,3 +2258,43 @@
     2334:	8b479a1f          	.insn	4, 0x8b479a1f
     2338:	8ac79a1f          	.insn	4, 0x8ac79a1f
     233c:	89c79a1f          	.insn	4, 0x89c79a1f
+    2340:	9a87231b          	esp.vadd.s16	q0,q4,q6
+    2344:	9a97231b          	esp.vadd.s16	q1,q4,q6
+    2348:	9aa7231b          	esp.vadd.s16	q2,q4,q6
+    234c:	9ab7231b          	esp.vadd.s16	q3,q4,q6
+    2350:	9ac7231b          	esp.vadd.s16	q4,q4,q6
+    2354:	9ad7231b          	esp.vadd.s16	q5,q4,q6
+    2358:	9ae7231b          	esp.vadd.s16	q6,q4,q6
+    235c:	9af7231b          	esp.vadd.s16	q7,q4,q6
+    2360:	1a97231b          	esp.vadd.s16	q1,q0,q6
+    2364:	3a97231b          	esp.vadd.s16	q1,q1,q6
+    2368:	5a97231b          	esp.vadd.s16	q1,q2,q6
+    236c:	7a97231b          	esp.vadd.s16	q1,q3,q6
+    2370:	9a97231b          	esp.vadd.s16	q1,q4,q6
+    2374:	ba97231b          	esp.vadd.s16	q1,q5,q6
+    2378:	da97231b          	esp.vadd.s16	q1,q6,q6
+    237c:	fa97231b          	esp.vadd.s16	q1,q7,q6
+    2380:	8297231b          	esp.vadd.s16	q1,q4,q0
+    2384:	8697231b          	esp.vadd.s16	q1,q4,q1
+    2388:	8a97231b          	esp.vadd.s16	q1,q4,q2
+    238c:	8e97231b          	esp.vadd.s16	q1,q4,q3
+    2390:	9297231b          	esp.vadd.s16	q1,q4,q4
+    2394:	9697231b          	esp.vadd.s16	q1,q4,q5
+    2398:	9a97231b          	esp.vadd.s16	q1,q4,q6
+    239c:	9e97231b          	esp.vadd.s16	q1,q4,q7
+    23a0:	9a96231b          	esp.vadd.s16	q1,q4,q6,trunc
+    23a4:	9ac7239b          	.insn	4, 0x9ac7239b
+    23a8:	9ac7221b          	.insn	4, 0x9ac7221b
+    23ac:	9ac7211b          	esp.vsadds.s16	q4,q4,t5,trunc
+    23b0:	9ac7271b          	esp.vsub.s16	q4,q4,q6
+    23b4:	9ac72b1b          	.insn	4, 0x9ac72b1b
+    23b8:	9ac7331b          	.insn	4, 0x9ac7331b
+    23bc:	9ac7031b          	.insn	4, 0x9ac7031b
+    23c0:	9ac7631b          	.insn	4, 0x9ac7631b
+    23c4:	9ac7a31b          	.insn	4, 0x9ac7a31b
+    23c8:	9ac5231b          	esp.vadd.u16	q4,q4,q6
+    23cc:	9ac3231b          	esp.vadd.s8	q4,q4,q6
+    23d0:	9acf231b          	.insn	4, 0x9acf231b
+    23d4:	9a47231b          	.insn	4, 0x9a47231b
+    23d8:	9bc7231b          	.insn	4, 0x9bc7231b
+    23dc:	98c7231b          	.insn	4, 0x98c7231b

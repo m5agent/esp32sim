@@ -803,6 +803,23 @@ fn pie_vmul_u16_shifts_rounds_and_saturates() {
     assert_eq!(cpu.read_pie_cfg() & 4, 0);
 }
 
+#[test]
+fn pie_vadd_s16_saturates_or_wraps() {
+    for (hex, want, vxsat) in [
+        ("9ac7231b", [32767, -32768, 0, 0, 12, -1, 1, 0], 4),
+        ("9ac6231b", [-32768, 32767, 0, 0, 12, -1, 1, 0], 0),
+    ] {
+        let (cpu, _, trap) = pie_one(hex, |c| {
+            c.q[4] = q16([32767i16, -32768, 123, -123, 12, 1, -1, 0].map(|v| v as u16));
+            c.q[6] = q16([1i16, -1, -123, 123, 0, -2, 2, 0].map(|v| v as u16));
+            c.pie_cfg = 0x100;
+        });
+        assert_eq!(trap, Ok(()), "{hex}");
+        assert_eq!(l16(cpu.q[4]).map(|v| v as i16), want);
+        assert_eq!(cpu.pie_cfg, 0x100 | vxsat);
+    }
+}
+
 // TRM Tables 4.4-3/4: signed ties and non-ties distinguish all seven explicit modes.
 fn signed_mul_setup(cpu: &mut Cpu) {
     cpu.q[4] = q16([0x8000, 0x8000, (-10i16) as u16, (-6i16) as u16, 6, 10, (-5i16) as u16, 5]);

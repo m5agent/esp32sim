@@ -143,13 +143,14 @@ fn vaddsub_u16(cpu: &mut Cpu, x: u128, y: u128, sub: bool, sat: bool) -> u128 {
     from16(out)
 }
 
-/// esp.vsub.s16 (TRM 4.7.2.179): signed per-lane difference, saturated to [-2^15, 2^15-1]
-/// with sat, else wrapped.
-fn vsub_s16(cpu: &mut Cpu, x: u128, y: u128, sat: bool) -> u128 {
+/// esp.vadd.s16 / esp.vsub.s16 (TRM 4.7.2.92/179): signed per-lane sum or difference,
+/// saturated to [-2^15, 2^15-1] with sat, else wrapped.
+fn vaddsub_s16(cpu: &mut Cpu, x: u128, y: u128, sub: bool, sat: bool) -> u128 {
     let (a, b) = (lanes16(x), lanes16(y));
     let mut out = [0u32; 8];
     for k in 0..8 {
-        let v = a[k] as i16 as i64 - b[k] as i16 as i64;
+        let (x, y) = (a[k] as i16 as i64, b[k] as i16 as i64);
+        let v = if sub { x - y } else { x + y };
         out[k] = clamp_s16(cpu, v, sat);
     }
     from16(out)
@@ -204,8 +205,10 @@ pub fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Result<(),
             cpu.q[q7] = v; cpu.q[q10] = m; cpu.set(i.rs1, a.wrapping_add(16));
         }
         EspVaddU16 | EspVsubU16 => { let v = vaddsub_u16(cpu, q(q29), q(q26), i.op == EspVsubU16, pie_sat(i.op, w)); cpu.q[q20] = v; }
-        // TRM 4.7.2.179: qv = sat(qx - qy) in each signed 16-bit lane
-        EspVsubS16 => { let v = vsub_s16(cpu, q(q29), q(q26), pie_sat(i.op, w)); cpu.q[q20] = v; }
+        EspVaddS16 | EspVsubS16 => {
+            let v = vaddsub_s16(cpu, q(q29), q(q26), i.op == EspVsubS16, pie_sat(i.op, w));
+            cpu.q[q20] = v;
+        }
         // TRM 4.7.2.102: the sum as vadd.u16 into qv, and qu = load128(rs1), rs1 += 16
         EspVaddU16LdIncp => {
             let (x, y) = (q(q29), q(q26));

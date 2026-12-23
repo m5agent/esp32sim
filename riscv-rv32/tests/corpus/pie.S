@@ -2271,3 +2271,45 @@ esp.vmul.s16 q4,q4,q2,trunc,dyn
 .insn 4, 0x8b479a1f
 .insn 4, 0x8ac79a1f
 .insn 4, 0x89c79a1f
+
+# esp.vadd.s16 operand fields, sat/trunc and fixed-bit boundaries
+esp.vadd.s16 q0,q4,q6
+esp.vadd.s16 q1,q4,q6
+esp.vadd.s16 q2,q4,q6
+esp.vadd.s16 q3,q4,q6
+esp.vadd.s16 q4,q4,q6
+esp.vadd.s16 q5,q4,q6
+esp.vadd.s16 q6,q4,q6
+esp.vadd.s16 q7,q4,q6
+esp.vadd.s16 q1,q0,q6
+esp.vadd.s16 q1,q1,q6
+esp.vadd.s16 q1,q2,q6
+esp.vadd.s16 q1,q3,q6
+esp.vadd.s16 q1,q4,q6
+esp.vadd.s16 q1,q5,q6
+esp.vadd.s16 q1,q6,q6
+esp.vadd.s16 q1,q7,q6
+esp.vadd.s16 q1,q4,q0
+esp.vadd.s16 q1,q4,q1
+esp.vadd.s16 q1,q4,q2
+esp.vadd.s16 q1,q4,q3
+esp.vadd.s16 q1,q4,q4
+esp.vadd.s16 q1,q4,q5
+esp.vadd.s16 q1,q4,q6
+esp.vadd.s16 q1,q4,q7
+esp.vadd.s16 q1,q4,q6,trunc
+.insn 4, 0x9ac7239b
+.insn 4, 0x9ac7221b
+.insn 4, 0x9ac7211b
+.insn 4, 0x9ac7271b
+.insn 4, 0x9ac72b1b
+.insn 4, 0x9ac7331b
+.insn 4, 0x9ac7031b
+.insn 4, 0x9ac7631b
+.insn 4, 0x9ac7a31b
+.insn 4, 0x9ac5231b
+.insn 4, 0x9ac3231b
+.insn 4, 0x9acf231b
+.insn 4, 0x9a47231b
+.insn 4, 0x9bc7231b
+.insn 4, 0x98c7231b

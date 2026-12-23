@@ -36,7 +36,7 @@ pub enum Op {
     // stay in `raw` (`pie_q`, `pie_qw`); `rs1`/`rd` hold the general register (x8-x15, x24-x31),
     // `imm` the byte offset of an `.ip` form or movi's lane. Kept contiguous: `is_pie` compares
     // discriminants.
-    EspVmulU16, EspVmulS16, EspVmulU16LdIncp, EspVaddU16, EspVaddU16LdIncp, EspVsubU16, EspVsubS16, EspVsubU8, EspVminU16,
+    EspVmulU16, EspVmulS16, EspVmulU16LdIncp, EspVaddU16, EspVaddS16, EspVaddU16LdIncp, EspVsubU16, EspVsubS16, EspVsubU8, EspVminU16,
     EspVcmpEqU16, EspVcmpEqS16, EspAndq, EspOrq, EspXorq, EspNotq, EspZeroQ, EspVextU8, EspVunzip8, EspVzipt8, EspVunzipt8,
     EspSrcQ, EspVld128Ip, EspVst128Ip, EspVldbc16Ip, EspLd128UsarIp,
     EspMovxWSar, EspMovxRSar, EspMovxWCfg, EspMovxRCfg, EspMovi32A,
@@ -273,6 +273,7 @@ pub const PIE_FORMS: &[(u32, u32, Op)] = &[
     (0x03fe_647f, 0x03c6_001f, Op::EspVmulS16),
     (0x0380_607f, 0x0100_205f, Op::EspVmulU16LdIncp),
     (0x038e_ffff, 0x0284_231b, Op::EspVaddU16),
+    (0x038e_ffff, 0x0286_231b, Op::EspVaddS16),
     (0x0380_63ff, 0x0100_411f, Op::EspVaddU16LdIncp),
     (0x038e_ffff, 0x0284_271b, Op::EspVsubU16),
     (0x038e_ffff, 0x0286_271b, Op::EspVsubS16),
