@@ -144,34 +144,41 @@ impl Dma2d {
         None
     }
 
-    /// Read a TX chain into one byte stream, as the channel would push it into its FIFO.
-    fn gather(&mut self, ch: usize, linear: bool, mem: &mut impl SdmmcMemory) -> Result<Gathered, Fault> {
+    /// Read a TX chain as it would enter the FIFO. On error, return only the bytes
+    /// from descriptors that finished, excluding any partial read of the failed descriptor.
+    fn gather(&mut self, ch: usize, linear: bool, mem: &mut impl SdmmcMemory) -> Result<Gathered, Vec<u8>> {
         let c = &mut self.out[ch];
         let (wrback, check_owner) = (c.conf0() & 1 != 0, c.conf0() >> 4 & 1 != 0);
         let mut data = Vec::new();
         let mut marked_eof = false;
         for _ in 0..STEP_BUDGET {
             let addr = c.desc;
-            if addr == 0 || addr & 7 != 0 { return Err(Fault::Unmapped); }
-            let d = Desc::read(mem, addr)?;
-            if check_owner && !d.owner() { return Err(Fault::Prohibited); }
-            if d.d2() {
-                if linear { return Err(Fault::Prohibited); }
-                let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
-                if data.len() + row * rows > STREAM_LIMIT { return Err(Fault::Prohibited); }
-                for r in 0..rows {
-                    let at = data.len(); data.resize(at + row, 0);
-                    mem.read(start.wrapping_add((r * stride) as u32), &mut data[at..])?;
+            let start = data.len();
+            let mut read = || -> Result<Desc, Fault> {
+                if addr == 0 || addr & 7 != 0 { return Err(Fault::Unmapped); }
+                let d = Desc::read(mem, addr)?;
+                if check_owner && !d.owner() { return Err(Fault::Prohibited); }
+                if d.d2() {
+                    if linear { return Err(Fault::Prohibited); }
+                    let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
+                    if data.len() + row * rows > STREAM_LIMIT { return Err(Fault::Prohibited); }
+                    for r in 0..rows {
+                        let at = data.len(); data.resize(at + row, 0);
+                        mem.read(start.wrapping_add((r * stride) as u32), &mut data[at..])?;
+                    }
+                } else {
+                    // TRM §6.4.9 checks the 1D buffer capacity independently of LENGTH.
+                    if d.size() == 0 || start + d.length() > STREAM_LIMIT { return Err(Fault::Prohibited); }
+                    data.resize(start + d.length(), 0);
+                    mem.read(d.buf, &mut data[start..])?;
                 }
-            } else {
-                // TRM §6.4.9 checks the 1D buffer capacity independently of LENGTH.
-                if d.size() == 0 { return Err(Fault::Prohibited); }
-                let at = data.len();
-                if at + d.length() > STREAM_LIMIT { return Err(Fault::Prohibited); }
-                data.resize(at + d.length(), 0);
-                mem.read(d.buf, &mut data[at..])?;
-            }
-            if wrback { mem.write(addr, &(d.w0 & !(1 << 31)).to_le_bytes())?; }
+                if wrback { mem.write(addr, &(d.w0 & !(1 << 31)).to_le_bytes())?; }
+                Ok(d)
+            };
+            let Ok(d) = read() else {
+                data.truncate(start);
+                return Err(data);
+            };
             if self.dbg { eprintln!("[dma2d] out{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} -> {} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
             c.desc = d.next;
             c.raise(OUT_DONE);
@@ -187,12 +194,13 @@ impl Dma2d {
                 return Ok(Gathered { data, marked_eof });
             }
         }
-        Err(Fault::Unmapped)
+        Err(data)
     }
 
     /// Write a byte stream down an RX chain. The descriptor holding the last byte gets SUC_EOF
     /// and (1D) the received length; owner is handed back to the CPU on each one used.
-    fn scatter(&mut self, ch: usize, data: &[u8], block: Option<Block>, mem: &mut impl SdmmcMemory) -> Result<bool, Fault> {
+    /// A TX fault can end the available bytes before RX reaches a completion boundary.
+    fn scatter(&mut self, ch: usize, data: &[u8], block: Option<Block>, complete: bool, mem: &mut impl SdmmcMemory) -> Result<bool, Fault> {
         let mut addr = self.inp[ch].desc;
         let mut pos = 0;
         for _ in 0..STEP_BUDGET {
@@ -205,10 +213,7 @@ impl Dma2d {
                 d.w1 = (d.w1 & 0x0fff_ffff) | pbyte << 28;
             }
             if self.inp[ch].conf0() >> 4 & 1 != 0 && !d.owner() { return Err(Fault::Prohibited); }
-            let mut w0 = d.w0 & !(3 << 30);
-            if self.inp[ch].conf0() & 1 == 0 && self.inp[ch].regs[0x3c / 4] & 7 == PERI_JPEG {
-                w0 &= !RX_ERR_EOF;
-            }
+            let start = pos;
             if d.d2() {
                 let (start, row, stride, rows) = d.rows().ok_or(Fault::Unmapped)?;
                 for r in 0..rows {
@@ -217,19 +222,36 @@ impl Dma2d {
                     mem.write(start.wrapping_add((r * stride) as u32), &data[pos..pos + n])?;
                     pos += n;
                 }
-                if block.is_some() { mem.write(addr.wrapping_add(4), &d.w1.to_le_bytes())?; }
-                mem.write(addr, &(w0 | if pos >= data.len() { 1 << 30 } else { 0 }).to_le_bytes())?;
             } else {
                 let n = d.size().min(data.len() - pos);
                 mem.write(d.buf, &data[pos..pos + n])?;
                 pos += n;
-                w0 = (w0 & !(0x3fff << 14)) | ((n as u32 & 0x3fff) << 14);
-                if pos >= data.len() { w0 |= 1 << 30; }
+            }
+
+            let last = pos >= data.len();
+            if last && !complete {
+                // The synchronous transfer stops at this RX descriptor, with no RX EOF or writeback.
+                let c = &mut self.inp[ch];
+                c.desc = addr;
+                c.running = false;
+                return Ok(false);
+            }
+            let mut w0 = d.w0 & !(3 << 30);
+            if self.inp[ch].conf0() & 1 == 0 && self.inp[ch].regs[0x3c / 4] & 7 == PERI_JPEG {
+                w0 &= !RX_ERR_EOF;
+            }
+            if last { w0 |= 1 << 30; }
+            if d.d2() {
+                if block.is_some() { mem.write(addr.wrapping_add(4), &d.w1.to_le_bytes())?; }
                 mem.write(addr, &w0.to_le_bytes())?;
-                mem.write(addr.wrapping_add(4), &((d.w1 & !(0x3fff << 14)) | ((n as u32 >> 14 & 0x3fff) << 14)).to_le_bytes())?;
+            } else {
+                let n = (pos - start) as u32;
+                w0 = (w0 & !(0x3fff << 14)) | ((n & 0x3fff) << 14);
+                mem.write(addr, &w0.to_le_bytes())?;
+                mem.write(addr.wrapping_add(4), &((d.w1 & !(0x3fff << 14)) | ((n >> 14 & 0x3fff) << 14)).to_le_bytes())?;
             }
             if self.dbg { eprintln!("[dma2d] in{ch} desc {addr:#010x} w0={:#010x} w1={:#010x} w2={:#010x} buf={:#010x} <- {pos}/{} bytes", d.w0, d.w1, d.w2, d.buf, data.len()); }
-            if pos >= data.len() {
+            if last {
                 let c = &mut self.inp[ch];
                 c.regs[0x28 / 4] = addr; c.desc = d.next; c.running = false;
                 c.raise(IN_DONE | IN_SUC_EOF);
@@ -388,7 +410,7 @@ impl Dma2d {
             jpeg.fail(DecodeError(1 << 15, "unsupported DMA2D JPEG RX color conversion"));
             return;
         };
-        if data.len() != output_len || !matches!(self.scatter(rx, &data, None, mem), Ok(true)) {
+        if data.len() != output_len || !matches!(self.scatter(rx, &data, None, true, mem), Ok(true)) {
             self.in_error(rx);
             return;
         }
@@ -412,17 +434,21 @@ impl Dma2d {
         // channel (peri_sel 4-7). TX and RX selection IDs are independent (dma2d_channel.h).
         while let Some(rx) = self.running_in(true, 0) {
             let Some(tx) = self.running_out(|p| p >= 4) else { break };
-            match self.gather(tx, false, mem) {
-                Ok(g) => {
-                    match self.convert(false, tx, g.data).and_then(|data| self.convert(true, rx, data)) {
-                        Ok(data) => {
-                            if self.scatter(rx, &data, None, mem).is_err() { self.in_error(rx); }
-                            self.transfers.0 += 1;
-                        }
-                        Err(r) => { refused.push(r); self.in_error(rx); }
-                    }
+            let (data, complete) = match self.gather(tx, false, mem) {
+                Ok(g) => (g.data, true),
+                Err(data) => {
+                    // TRM §6.4.9 reports the fault on TX. Bytes already sent still reach RX.
+                    self.out_error(tx);
+                    if data.is_empty() { self.inp[rx].running = false; continue; }
+                    (data, false)
                 }
-                Err(_) => { self.out_error(tx); self.in_error(rx); }
+            };
+            match self.convert(false, tx, data).and_then(|data| self.convert(true, rx, data)) {
+                Ok(data) => {
+                    if self.scatter(rx, &data, None, complete, mem).is_err() { self.in_error(rx); }
+                    if complete { self.transfers.0 += 1; }
+                }
+                Err(r) => { refused.push(r); self.in_error(rx); }
             }
         }
         // PPA operations wait for their channels.
@@ -459,7 +485,7 @@ impl Dma2d {
                     match result {
                         Ok((out, block)) => match self.convert(true, rx, out) {
                             Ok(out) => {
-                                if self.scatter(rx, &out, block, mem).is_err() { self.in_error(rx); }
+                                if self.scatter(rx, &out, block, true, mem).is_err() { self.in_error(rx); }
                                 self.transfers.1 += 1;
                             }
                             Err(r) => { refused.push(r); self.in_error(rx); }

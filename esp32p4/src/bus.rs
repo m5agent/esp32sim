@@ -1093,9 +1093,17 @@ mod tests {
         const RX2_STATUS: u32 = 1 << 5;
         let mut bus = SocBus::new(0x1000, [0; 6], (3, 0));
         let assert_rx2 = |bus: &mut SocBus| {
-            // Start M2M with a null TX descriptor to assert RX2's descriptor-error IRQ.
-            for (addr, value) in [(RX2, 1), (RX2 + 8, 1 << 3), (RX2 + 0x1c, 1 << 22),
-                                  (TX0 + 0x38, 4), (TX0 + 0x1c, 1 << 21)] {
+            // Feed valid TX data to a CPU-owned RX descriptor with CHECK_OWNER set.
+            let tx_desc = 0x4ff0_1000;
+            let rx_desc = 0x4ff0_1040;
+            for (i, word) in [0xc001_0004, 0, 0, 0x4ff0_2000, 0].into_iter().enumerate() {
+                bus.write32(tx_desc + i as u32 * 4, word).unwrap();
+            }
+            for (i, word) in [4, 0, 0, 0x4ff0_3000, 0].into_iter().enumerate() {
+                bus.write32(rx_desc + i as u32 * 4, word).unwrap();
+            }
+            for (addr, value) in [(RX2, 0x11), (RX2 + 8, 1 << 3), (RX2 + 0x20, rx_desc), (RX2 + 0x1c, 1 << 22),
+                                  (TX0 + 0x38, 4), (TX0 + 0x20, tx_desc), (TX0 + 0x1c, 1 << 21)] {
                 bus.periph.write32(addr, value);
             }
             bus.run_dma2d();
@@ -1613,6 +1621,49 @@ mod tests {
         b.write32(ppa + 0x1c, 2).unwrap();
         b.periph.refresh_lines();
         assert_eq!(b.periph.source_status()[3] & mask, 0);
+    }
+
+    #[test]
+    fn dma2d_m2m_keeps_completed_data_when_a_later_tx_descriptor_faults() {
+        let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+        let tx = 0x5008_8000;
+        let rx = 0x5008_8500;
+        let head = 0x4ff0_1000;
+        let tail = head + 24;
+        let dest = 0x4ff0_1040;
+        let src = 0x4ff0_2000;
+        let dst = 0x4ff0_3000;
+        b.write32(src, 0x1122_3344).unwrap();
+        b.write32(dst, 0xdead_beef).unwrap();
+        for (addr, desc) in [
+            (head, [0xc001_0004, 0, 0, src, tail]),
+            (tail, [0x0001_0004, 0, 0, src, 0]), // CPU-owned successor.
+            (dest, [0x8000_0004, 0, 0, dst, 0]),
+        ] {
+            for (i, word) in desc.into_iter().enumerate() {
+                b.write32(addr + i as u32 * 4, word).unwrap();
+            }
+        }
+        // TX auto writeback + owner check, RX M2M + owner check.
+        for (off, value) in [(0x00, 0x11), (0x08, 7), (0x38, 4), (0x20, head), (0x1c, 1 << 21)] {
+            b.write32(tx + off, value).unwrap();
+        }
+        for (off, value) in [(0x00, 0x11), (0x08, 0xf), (0x3c, 3), (0x20, dest), (0x1c, 1 << 22)] {
+            b.write32(rx + off, value).unwrap();
+        }
+        assert_eq!(b.read32(dst).unwrap(), 0x1122_3344, "completed TX data reaches RX");
+        assert_eq!(b.read32(tx + 0x04).unwrap(), 7); // OUT_DONE | OUT_EOF | OUT_DSCR_ERR.
+        assert_eq!(b.read32(tx + 0x28).unwrap(), head);
+        assert_eq!(b.read32(tx + 0x2c).unwrap(), tail);
+        assert_ne!(b.read32(tx + 0x1c).unwrap() & (1 << 23), 0); // TX parked.
+        assert_eq!(b.read32(head).unwrap(), 0x4001_0004);
+        assert_eq!(b.read32(tail).unwrap(), 0x0001_0004);
+        assert_eq!(b.read32(dest).unwrap(), 0x8000_0004);
+        assert_eq!(b.read32(rx + 0x04).unwrap(), 0);
+        b.periph.refresh_lines();
+        let tx_irq = 1 << (crate::periph::src::DMA2D_OUT_CH0 - 96);
+        let rx_irq = 1 << (crate::periph::src::DMA2D_IN_CH0 - 96);
+        assert_eq!(b.periph.source_status()[3] & (tx_irq | rx_irq), tx_irq);
     }
 
     #[test]
