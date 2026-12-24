@@ -64,6 +64,7 @@ impl I2cDevice for InternalPort {
     fn write(&mut self, byte: u8) -> bool { self.with(|d| d.write(byte)) }
     fn read(&mut self) -> u8 { self.with(|d| d.read()) }
     fn stop(&mut self) { self.with(|d| d.stop()); }
+    fn stretch_ns(&mut self) -> u64 { self.with(|d| d.stretch_ns()) }
 }
 
 pub struct CardputerAdv {
