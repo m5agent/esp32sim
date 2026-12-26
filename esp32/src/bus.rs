@@ -80,6 +80,7 @@ pub struct SocBus {
     pub(crate) clock_half: u64,
     pub(crate) pins_active: bool,
     pub ble: esp_soc::ble::vhci::Ble,
+    rwbt_reported: bool,
     pub(crate) deep_sleep: bool,
     pub(crate) light_sleep: bool,
     pub(crate) board_power: Option<bool>,
@@ -107,6 +108,7 @@ impl SocBus {
             irq_dirty: true,
             gpio_events: None,
             debug: Default::default(),
+            rwbt_reported: false,
             page_ver: vec![0; 0x10021],
             clock_half: 0,
             pins_active: false,
@@ -713,6 +715,16 @@ impl Bus for SocBus {
         if self.board_power == Some(false) { return u32::from(self.irq_dirty); }
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
+        if let Some(slot) = self.periph.rwbt.exchange.take() {
+            let bt = &mut self.periph.rwbt;
+            if bt.service(slot, &mut self.dram, self.debug.has("ble")) {
+                self.irq_dirty |= bt.irq_sources() != 0;
+                if !self.rwbt_reported {
+                    self.rwbt_reported = true;
+                    eprintln!("[rwbt] classic ESP32 controller model: startup, advertising TX and idle scan windows only. No radio peer, pairing, GATT or SPP transport.");
+                }
+            }
+        }
         if self.deep_sleep || self.light_sleep { self.timer_wake(); }
         self.i2s_step(elapsed);
         self.flush_rmt();

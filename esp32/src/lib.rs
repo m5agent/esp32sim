@@ -19,6 +19,7 @@ pub mod camera_fifo;
 mod camera_dma;
 pub mod ledc;
 pub mod rmt;
+mod rwbt;
 pub mod spi;
 
 pub mod crypto;
