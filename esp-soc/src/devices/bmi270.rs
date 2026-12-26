@@ -24,6 +24,7 @@
 //!
 //! The device is at rest, face up: accel (0, 0, +1 g), gyro 0. With the shared scripted motion
 //! (`ImuMotion` mode 1) the handling script is played in the board's screen frame instead.
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use esp_periph::i2c::I2cDevice;
@@ -45,6 +46,11 @@ const INT_STATUS_0: usize = 0x1c;
 const INT_STATUS_1: usize = 0x1d;
 const INTERNAL_STATUS: usize = 0x21;
 const TEMPERATURE: usize = 0x22;
+const FIFO_LENGTH: usize = 0x24;
+const FIFO_DATA: u8 = 0x26;
+const FIFO_DOWNS: usize = 0x45;
+const FIFO_CONFIG_0: usize = 0x48;
+const FIFO_CONFIG_1: usize = 0x49;
 const FEAT_PAGE: u8 = 0x2f;
 const FEATURES: u8 = 0x30;
 const ACC_CONF: usize = 0x40;
@@ -78,7 +84,38 @@ struct AnyMotion {
     next_sample: u64,
 }
 
+// BST-BMI270-DS000 §4.7. Headerless XYZ only. Keep whole frames until the last
+// byte is read: the host can restart a partial burst and get the same frame.
+const FIFO_FRAMES: usize = 2048 / 6;
+#[derive(Default)]
+struct AccelFifo {
+    frames: VecDeque<[u8; 6]>,
+    offset: usize,
+    cycle: u64,
+    phase: u128,
+    conversions: u64,
+    reading: bool,
+    overread: bool,
+}
+
+impl AccelFifo {
+    fn read(&mut self) -> u8 {
+        self.overread |= self.frames.is_empty();
+        let byte = match self.frames.front().filter(|_| !self.overread) {
+            Some(frame) => frame[self.offset],
+            None => [0, 0x80][self.offset % 2], // headerless overread
+        };
+        self.offset += 1;
+        if self.offset == 6 {
+            if !self.overread { self.frames.pop_front(); }
+            self.offset = 0;
+        }
+        byte
+    }
+}
+
 pub struct Bmi270 {
+    fifo: AccelFifo,
     regs: [u8; 256],
     /// Feature engine memory: 8 pages of 16 bytes behind 0x30-0x3F.
     pages: [[u8; 16]; 8],
@@ -103,7 +140,7 @@ pub struct Bmi270 {
 
 impl Bmi270 {
     pub fn new(motion: Arc<ImuMotion>, clock_hz: u64) -> Self {
-        let mut d = Bmi270 { regs: [0; 256], pages: [[0; 16]; 8], config: vec![0; BMI270_CONFIG_SIZE], config_bytes: 0,
+        let mut d = Bmi270 { fifo: AccelFifo::default(), regs: [0; 256], pages: [[0; 16]; 8], config: vec![0; BMI270_CONFIG_SIZE], config_bytes: 0,
                              ptr: 0, first: true, motion, aux: None, sampled_motion: None, sample: None, temperature_raw: 2 * 512, clock_hz, resets: 0, any_motion: false, motion_at: None, pulse_end: None };
         d.reset();
         d
@@ -158,6 +195,7 @@ impl Bmi270 {
                 self.motion_at = Some(self.motion.cycle.load(Relaxed).saturating_add(delay));
             }
         }
+        self.advance_fifo();
         self.sample = Some((accel, gyro));
         if let Some(field) = mag { self.set_mag_field(field); }
     }
@@ -175,6 +213,11 @@ impl Bmi270 {
         self.regs = [0; 256];
         self.regs[CHIP_ID] = BMI270_CHIP_ID;
         self.regs[STATUS] = 0x10;           // cmd_rdy
+        self.regs[FIFO_DOWNS] = 0x88;
+        self.regs[FIFO_CONFIG_0] = 0x02;
+        self.regs[FIFO_CONFIG_1] = 0x10;
+        self.flush_fifo();
+        self.fifo.conversions = 0;
         self.regs[ACC_CONF] = 0xa8;         // acc_odr 100 Hz, acc_bwp normal, perf mode
         self.regs[ACC_RANGE] = 0x02;        // +-8 g
         self.regs[GYR_CONF] = 0xa9;         // gyr_odr 200 Hz
@@ -222,8 +265,11 @@ impl Bmi270 {
     pub fn initialized(&self) -> bool { self.regs[INTERNAL_STATUS] & 0x0f == 0x01 }
     fn seconds(&self) -> f64 { self.motion.cycle.load(Relaxed) as f64 / self.clock_hz as f64 }
     fn current_sample(&self) -> ([f64; 3], [f64; 3]) {
+        self.sample_at(self.seconds())
+    }
+    fn sample_at(&self, seconds: f64) -> ([f64; 3], [f64; 3]) {
         self.sample.unwrap_or_else(|| {
-            if self.motion.mode.load(Relaxed) != 0 { motion_script_screen(self.seconds()) }
+            if self.motion.mode.load(Relaxed) != 0 { motion_script_screen(seconds) }
             else { ([0.0, 0.0, 1.0], [0.0; 3]) }
         })
     }
@@ -265,19 +311,98 @@ impl Bmi270 {
         }
     }
 
+    fn flush_fifo(&mut self) {
+        self.fifo.frames.clear();
+        self.fifo.phase = 0;
+        self.fifo.cycle = self.motion.cycle.load(Relaxed);
+    }
+
+    fn fifo_period(&self) -> Option<u128> {
+        if self.regs[FIFO_CONFIG_1] & 0xf0 != 0x40 || self.regs[PWR_CTRL] & 4 == 0 { return None; }
+        let downs = self.regs[FIFO_DOWNS];
+        let odr = if downs & 0x80 != 0 { self.regs[ACC_CONF] & 15 } else { 12 }; // pre-filter: 1600 Hz
+        if !(1..=12).contains(&odr) { return None; }
+        Some(u128::from(self.clock_hz.max(1)) << (12 - odr + ((downs >> 4) & 7)))
+    }
+
+    // Account for guest time on reads and *before* changes of input/configuration.
+    // Work is bounded by the FIFO depth, even across a long gap between reads.
+    fn advance_fifo(&mut self) {
+        let now = self.motion.cycle.load(Relaxed);
+        let elapsed = now.saturating_sub(self.fifo.cycle);
+        self.fifo.cycle = now;
+        let Some(period) = self.fifo_period() else { return; };
+        self.fifo.phase += u128::from(elapsed) * 1600;
+        let due = self.fifo.phase / period;
+        self.fifo.phase %= period;
+        let stream = self.regs[FIFO_CONFIG_0] & 1 == 0;
+        let stop = !stream || self.fifo.reading;
+        let room = if stop { FIFO_FRAMES - self.fifo.frames.len() } else { FIFO_FRAMES };
+        let count = due.min(room as u128);
+        // A streaming reader owns the tail until STOP. Drop new frames
+        // rather than splicing two conversions together during a slow read.
+        if self.fifo.reading && stream && count < due { self.regs[2] |= 0x40; }
+        let first = if stop { 0 } else { due - count };
+        for index in first..first + count {
+            let age = self.fifo.phase + (due - 1 - index) * period;
+            let at = (u128::from(now) * 1600).saturating_sub(age);
+            let mut accel = self.sample_at(at as f64 / (1600.0 * self.clock_hz.max(1) as f64)).0;
+            self.fifo_noise(&mut accel, self.fifo.conversions.wrapping_add(index as u64));
+            let frame = self.accel_bytes(accel);
+            if self.fifo.frames.len() == FIFO_FRAMES { self.fifo.frames.pop_front(); }
+            self.fifo.frames.push_back(frame);
+        }
+        self.fifo.conversions = self.fifo.conversions.wrapping_add(due as u64);
+    }
+
+    // BST-BMI270-DS000 table 8: typical normal-filter RMS noise in mg at
+    // 12.5..1600 Hz. Use the ±8 g figures as an approximation across ranges.
+    // Index by conversion, not read, so polling and discarded frames cannot
+    // perturb subsequent samples. No spectral or analog fidelity is implied.
+    fn fifo_noise(&self, accel: &mut [f64; 3], conversion: u64) {
+        let conf = self.regs[ACC_CONF];
+        if conf & 0x70 != 0x20 || self.regs[FIFO_DOWNS] & 0x80 == 0 { return; }
+        let rms = [0.38, 0.53, 0.75, 1.06, 1.51, 2.13, 2.96, 4.35];
+        let Some(mg) = rms.get(usize::from((conf & 15).wrapping_sub(5))) else { return; };
+        let mut seed = conversion;
+        for value in accel {
+            // SplitMix64. Three centered uniform variates sum to an RMS of 0.5.
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = seed;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            let sum = (x & 65535) + (x >> 16 & 65535) + (x >> 32 & 65535);
+            *value += (sum as f64 - 1.5 * 65535.0) * mg / (32768.0 * 1000.0);
+        }
+    }
+
+    fn accel_bytes(&self, accel: [f64; 3]) -> [u8; 6] {
+        let scale = f64::from(16384u32 >> (self.regs[ACC_RANGE] & 3));
+        let mut bytes = [0; 6];
+        for (pair, value) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(accel) {
+            pair.copy_from_slice(&((value * scale).round() as i16).to_le_bytes());
+        }
+        bytes
+    }
+
     /// Sample the outputs, sensortime and status for a read.
     fn latch(&mut self) {
         let (accel, gyro) = self.current_sample();
         let pwr = self.regs[PWR_CTRL];
         // ACC_RANGE bits 1:0: +-2/4/8/16 g -> 16384 >> range LSB/g; GYR_RANGE bits 2:0:
         // +-2000/1000/500/250/125 dps -> 16.4 << range LSB/dps (datasheet 5.2, ACC_RANGE/GYR_RANGE).
-        let acc_lsb = f64::from(16384u32 >> (self.regs[ACC_RANGE] & 3));
+        self.advance_fifo();
+        self.fifo.offset = 0;
+        self.fifo.overread = false;
+        let len = (self.fifo.frames.len() * 6) as u16;
+        self.regs[FIFO_LENGTH..FIFO_LENGTH + 2].copy_from_slice(&len.to_le_bytes());
+        let bytes = if pwr & 4 != 0 { self.accel_bytes(accel) } else { [0; 6] };
+        self.regs[DATA_ACC..DATA_ACC + 6].copy_from_slice(&bytes);
         let gyr_lsb = 16.384 * f64::from(1u32 << (self.regs[GYR_RANGE] & 7).min(4));
         let q = |v: f64| { let r = if v < 0.0 { v - 0.5 } else { v + 0.5 }; (r.clamp(-32768.0, 32767.0) as i32 as i16).to_le_bytes() };
         for axis in 0..3 {
-            let a = if pwr & 4 != 0 { q(accel[axis] * acc_lsb) } else { [0; 2] };
             let g = if pwr & 2 != 0 { q(gyro[axis] * gyr_lsb) } else { [0; 2] };
-            self.regs[DATA_ACC + 2 * axis..DATA_ACC + 2 * axis + 2].copy_from_slice(&a);
             self.regs[DATA_ACC + 6 + 2 * axis..DATA_ACC + 8 + 2 * axis].copy_from_slice(&g);
         }
         self.regs[STATUS] = 0x10 | if pwr & 4 != 0 { 0x80 } else { 0 } | if pwr & 2 != 0 { 0x40 } else { 0 };
@@ -331,7 +456,11 @@ impl Bmi270 {
     fn store(&mut self, b: u8) {
         let page = (self.regs[FEAT_PAGE as usize] & 7) as usize;
         match self.ptr {
-            CMD => { if b == 0xb6 { self.reset(); self.resets += 1; } }
+            CMD => match b {
+                0xb0 => { self.advance_fifo(); self.flush_fifo(); }
+                0xb6 => { self.reset(); self.resets += 1; }
+                _ => {}
+            },
             INIT_DATA => {
                 // Word offset from INIT_ADDR, then advance it like the sensor does.
                 let word = usize::from(self.regs[INIT_ADDR_0] & 0x0f) | usize::from(self.regs[INIT_ADDR_1]) << 4;
@@ -360,7 +489,15 @@ impl Bmi270 {
             }
             r @ FEATURES..=0x3f => self.pages[page][usize::from(r - FEATURES)] = b,
             // Read-only: chip id, error, status, data, sensortime, events, internal status, temperature.
-            0x00..=0x23 => {}
+            0x00..=FIFO_DATA => {}
+            r if matches!(usize::from(r), ACC_CONF | ACC_RANGE | PWR_CTRL | FIFO_DOWNS | FIFO_CONFIG_0 | FIFO_CONFIG_1) => {
+                let reg = usize::from(r);
+                self.advance_fifo();
+                let period = self.fifo_period();
+                if reg == FIFO_CONFIG_1 && (self.regs[reg] ^ b) & 0xf0 != 0 { self.flush_fifo(); }
+                self.regs[reg] = b;
+                if period != self.fifo_period() { self.fifo.phase = 0; }
+            }
             r => {
                 let reg = usize::from(r);
                 self.regs[reg] = b;
@@ -373,8 +510,15 @@ impl Bmi270 {
 
 impl I2cDevice for Bmi270 {
     fn start(&mut self, read: bool) -> bool {
+        self.stop(); // repeated START ends the previous burst
         if read { self.latch(); } else { self.first = true; }
         true
+    }
+    fn stop(&mut self) {
+        if self.fifo.reading {
+            self.advance_fifo();
+            self.fifo.reading = false;
+        }
     }
     fn write(&mut self, b: u8) -> bool {
         if self.first {
@@ -387,6 +531,16 @@ impl I2cDevice for Bmi270 {
     }
     fn read(&mut self) -> u8 {
         let v = match self.ptr {
+            0x02 => {
+                let errors = self.regs[2];
+                self.regs[2] &= !0x40;
+                errors
+            }
+            FIFO_DATA if self.regs[FIFO_CONFIG_1] & 0xf0 == 0x40 => {
+                self.fifo.reading = true;
+                if matches!(self.fifo.offset, 0 | 5) { self.advance_fifo(); }
+                return self.fifo.read();
+            }
             0x1c if self.any_motion && self.regs[0x55] & 1 != 0 => {
                 let value = self.regs[0x1c];
                 self.regs[0x1c] &= !0x40;
@@ -420,6 +574,132 @@ mod tests {
             wr(d, INIT_DATA, &(0..32).map(|i| (chunk + i) as u8).collect::<Vec<_>>());
         }
         wr(d, INIT_CTRL, &[1]);
+    }
+
+    fn streaming() -> Bmi270 {
+        let mut d = Bmi270::new(Arc::default(), 1_000_000);
+        wr(&mut d, 0x7c, &[0, 4]);
+        wr(&mut d, 0x40, &[0xac, 1]);
+        wr(&mut d, 0x45, &[0x80]);
+        wr(&mut d, 0x48, &[0, 0x40]);
+        wr(&mut d, CMD, &[0xb0]);
+        d
+    }
+
+    #[test]
+    fn accel_fifo_guest_time_frames_and_bursts() {
+        let mut d = streaming();
+        wr(&mut d, 0x40, &[0x9c]); // outside normal filter, exact conversion codes
+        d.motion.cycle.store(624, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+        d.motion.cycle.store(625, Relaxed);
+        d.set_sample([-0.25, 0.5, 1.25], [0.0; 3], None);
+        d.motion.cycle.store(1250, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 5), [12, 0, 0, 0, 0]);
+        assert_eq!(rd(&mut d, 0x24, 2), [12, 0], "partial frame remains");
+        assert_eq!(rd(&mut d, 0x26, 6), [0, 0, 0, 0, 0, 32]);
+        assert_eq!(rd(&mut d, 0x24, 2), [6, 0]);
+        assert_eq!(rd(&mut d, 0x26, 10), [0, 248, 0, 16, 0, 40, 0, 128, 0, 128]);
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+    }
+
+    #[test]
+    fn normal_filter_noise_tracks_the_input_and_is_independent_of_polling() {
+        let mut d = streaming();
+        let mut slow = streaming();
+        let input = [-0.25, 0.0, 1.0];
+        for device in [&mut d, &mut slow] { device.set_sample(input, [0.0; 3], None); }
+        let mut mean = [0.0; 3];
+        let mut energy = [0.0; 3];
+        for n in 1..=1600 {
+            d.motion.cycle.store(n * 625, Relaxed);
+            let bytes = rd(&mut d, 0x26, 6);
+            for (axis, &pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                let noise = f64::from(i16::from_le_bytes(pair)) / 8192.0 - input[axis];
+                mean[axis] += noise;
+                energy[axis] += noise * noise;
+            }
+            if n == 1600 {
+                slow.motion.cycle.store(1_000_000, Relaxed);
+                let retained = rd(&mut slow, 0x26, FIFO_FRAMES * 6);
+                assert_eq!(bytes, retained[retained.len() - 6..]);
+            }
+        }
+        for axis in 0..3 {
+            assert!((mean[axis] / 1600.0).abs() < 0.0005);
+            assert!(((energy[axis] / 1600.0).sqrt() - 0.00435).abs() < 0.0004);
+        }
+    }
+
+    #[test]
+    fn accel_fifo_odr_downsampling_and_flush() {
+        let mut d = streaming();
+        wr(&mut d, 0x40, &[0xa8]); // 100 Hz
+        wr(&mut d, 0x45, &[0xa0]); // filtered, divide by four
+        d.motion.cycle.store(39_999, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+        d.motion.cycle.store(40_000, Relaxed);
+        wr(&mut d, 0x45, &[0x10]); // pre-filter, divide 1600 Hz by two
+        d.motion.cycle.store(50_000, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 2), [54, 0]);
+        wr(&mut d, CMD, &[0xb0]);
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+        wr(&mut d, 0x7d, &[0]);
+        d.motion.cycle.store(100_000, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+        wr(&mut d, 0x7d, &[4]);
+        d.motion.cycle.store(101_250, Relaxed);
+        assert_eq!(rd(&mut d, 0x24, 2), [6, 0]);
+        wr(&mut d, 0x49, &[0x50]); // change frame format
+        assert_eq!(rd(&mut d, 0x24, 2), [0, 0]);
+        wr(&mut d, CMD, &[0xb6]);
+        assert_eq!(rd(&mut d, 0x48, 2), [2, 16]);
+    }
+
+    #[test]
+    fn fifo_flush_without_a_preceding_read_counts_the_same_conversions() {
+        let mut a = streaming();
+        let mut b = streaming();
+        a.motion.cycle.store(10_000, Relaxed);
+        b.motion.cycle.store(10_000, Relaxed);
+        assert_eq!(rd(&mut a, 0x24, 2), [96, 0]);
+        for d in [&mut a, &mut b] {
+            d.start(false); d.write(CMD); d.write(0xb0); d.stop();
+            d.motion.cycle.store(10_625, Relaxed);
+        }
+        assert_eq!(rd(&mut a, 0x26, 6), rd(&mut b, 0x26, 6));
+    }
+
+    #[test]
+    fn fifo_slow_stream_read_protects_tail_and_reports_lost_input_once() {
+        let mut d = streaming();
+        wr(&mut d, 0x40, &[0x9c]);
+        d.motion.cycle.store(625, Relaxed);
+        d.set_sample([1.0, 0.0, 0.0], [0.0; 3], None);
+        d.start(false); d.write(0x26); d.start(true);
+        assert_eq!(d.read(), 0);
+        d.motion.cycle.store(250_000, Relaxed);
+        assert_eq!((0..5).map(|_| d.read()).collect::<Vec<_>>(), [0, 0, 0, 0, 32]);
+        d.stop();
+        assert_eq!(rd(&mut d, 2, 1), [0x40]);
+        assert_eq!(rd(&mut d, 2, 1), [0]);
+        assert_eq!(rd(&mut d, 0x26, 6), [0, 32, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn accel_fifo_full_retains_complete_oldest_or_newest_frames() {
+        for stop in [0, 1] {
+            let mut d = streaming();
+            wr(&mut d, 0x40, &[0x9c]);
+            wr(&mut d, 0x48, &[stop]);
+            d.motion.cycle.store(625, Relaxed);
+            d.set_sample([1.0, 0.0, 0.0], [0.0; 3], None);
+            d.motion.cycle.store(u64::MAX, Relaxed);
+            assert_eq!(rd(&mut d, 0x24, 2), [0xfe, 7]);
+            let first = if stop == 0 { [0, 32, 0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 32] };
+            assert_eq!(rd(&mut d, 0x26, 6), first);
+            assert_eq!(rd(&mut d, 0x26, 6), [0, 32, 0, 0, 0, 0]);
+        }
     }
 
     #[test]

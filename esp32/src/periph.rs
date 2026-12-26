@@ -7,6 +7,7 @@
 pub use crate::crypto::{ClassicAes, ClassicRsa, ClassicSha};
 use crate::{timers::{ClassicTimer, Frc2}, rmt::ClassicRmt, spi::ClassicGpSpi, ledc::ClassicLedc};
 use crate::adc::ClassicAdc;
+use crate::rwbt::{Rwbt, HALF_SLOT as RWBT_HALF_SLOT_CYCLES, SLOT as RWBT_SLOT_CYCLES};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{
     device_set, mmio, Device, DeviceSet, Dispatch, Gpio, Misc, RegRam, RtcCntl, SpiMem,
@@ -38,11 +39,12 @@ const BT_CONTROL_STROBES: u32 = BT_RESET | BT_ABORT;
 const RWBT_BASE_TIME: u32 = 0x3ff7_101c;
 const RWBT_FINE_TIME: u32 = 0x3ff7_1020;
 const RWBT_SAMPLE: u32 = 1 << 31;
-const RWBT_HALF_SLOT_CYCLES: u64 = CPU_HZ / 3200;
-const RWBT_SLOT_CYCLES: u64 = 2 * RWBT_HALF_SLOT_CYCLES;
 
 // ESP-IDF v5.5.4 components/soc/esp32/include/soc/interrupts.h:32-86.
 const SRC_WIFI_MAC: usize = 0;
+// ESP-IDF v5.5.5 components/soc/esp32/include/soc/interrupts.h:24-25.
+const SRC_RWBT: usize = 6;
+const SRC_RWBLE: usize = 7;
 const SRC_TG0_T0: usize = 14;
 const SRC_TG0_T1: usize = 15;
 const SRC_TG0_WDT: usize = 16;
@@ -886,6 +888,7 @@ pub struct Peripherals {
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
+    pub(crate) rwbt: Rwbt,
     rwbt_sample_cycles: u64,
     rwble_sample_cycles: u64,
     rwble_epoch_cycles: u64,
@@ -912,6 +915,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x6d "I2S1" (i2s[1]) => [33];
     0x46 "FE" (fe) => [];
     0x4e "I2C_MST" (analog) => [];
+    0x71 "RWBT" (rwbt) => [SRC_RWBT, SRC_RWBLE];
     0x73 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x74 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
     0x75 "WIFI_MAC" alias (wifi) delta 0x2000 => [];
@@ -991,6 +995,7 @@ impl Peripherals {
             spi_exec: false, mcpwm_on: false,
             clock: Self::new_clock(),
             apb_phase: 0,
+            rwbt: Rwbt::default(),
             rwbt_sample_cycles: 0,
             rwble_sample_cycles: 0,
             rwble_epoch_cycles: 0,
@@ -1007,6 +1012,9 @@ impl Peripherals {
         p.sync_crypto();
         p
     }
+    /// Last legacy advertising data transmitted through the classic RWBLE
+    /// exchange table, excluding the header and the advertiser address.
+    pub fn ble_advertising_data(&self) -> Option<&[u8]> { self.rwbt.advertising_data.as_deref() }
     pub fn uart_route(&self, port: usize) -> esp_soc::uart::UartRoute {
         esp_soc::uart::UartPins::ESP32.route(port, &self.gpio.gpio, &self.gpio.route_mux, self.uart[port].classic_baud())
     }
@@ -1083,12 +1091,17 @@ impl Peripherals {
         }
         match addr {
             RWBT_BASE_TIME => {
-                if v & RWBT_SAMPLE != 0 { self.rwbt_sample_cycles = self.clock.cycles(); }
+                if v & RWBT_SAMPLE != 0 { self.rwbt_sample_cycles = self.rwbt.link_cycles(); }
                 return;
             }
             RWBLE_BASE_TIME => {
                 if v & RWBT_SAMPLE != 0 { self.rwble_sample_cycles = self.clock.cycles() - self.rwble_epoch_cycles; }
                 return;
+            }
+            // Latch the BT LP clock selector and divider at sleep entry.
+            0x3ff7_1030 => {
+                self.rwbt.div = self.dport.ram.read(0xd4);
+                self.rwbt.frac = self.dport.ram.read(0xd8);
             }
             RWBT_CONTROL => v &= !BT_CONTROL_STROBES,
             RWBLE_CONTROL => {
@@ -1214,6 +1227,7 @@ impl Peripherals {
     pub fn tick(&mut self, cycles: u64) -> bool {
         let gpio_before = self.gpio.raw_status();
         let mut irq_changed = Dispatch::tick(self, cycles);
+        irq_changed |= self.rwbt.advance(cycles);
         let phase = self.apb_phase + cycles * (6 / self.apb_divider());
         self.apb_phase = phase % 6;
         let ticks = phase / 6;
@@ -1324,6 +1338,7 @@ impl Peripherals {
     }
     pub fn cycles_until_timer(&self) -> u32 {
         let mut best = self.rtc.next_deadline().map_or(u64::MAX, |t| t.saturating_sub(1) * 1600);
+        if let Some(t) = self.rwbt.next_deadline() { best = best.min(t); }
         for timer in &self.timg {
             if let Some(t) = timer.next_deadline() {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
