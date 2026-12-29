@@ -5,6 +5,7 @@
 // Routing is a matrix-level model; pad enable, IO_MUX and serial edges are not simulated here.
 use crate::gpio::Gpio;
 use crate::clocked_queue::ClockedQueue;
+use std::collections::VecDeque;
 
 /// Physical microphone wiring. PDM supplies already converted PCM, not raw bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,12 +21,29 @@ pub struct PcmSource {
     queue: ClockedQueue<[i16; 2]>,
     tone: Option<(f64, f64, f64)>,
     clip: Option<Box<Clip>>,
+    live: Option<Box<Live>>,
 }
 /// A whole recording played once at its own rate, then silence. A four-lane
 /// source uses ES7210 wire order ADC1, ADC3, ADC2, ADC4. Stereo keeps ADC1/2.
 struct Clip { frames: Vec<[i16; 4]>, rate: u32, pos: f64 }
+/// Host audio arriving in pieces (`stream`). The host's clock and the emulated one drift apart, so
+/// playing starts with `LIVE_START_MS` waiting, again after running dry, and at most `LIVE_MAX_MS` wait.
+struct Live { frames: VecDeque<[i16; 2]>, rate: u32, phase: u64, playing: bool }
+const LIVE_START_MS: u32 = 60;
+const LIVE_MAX_MS: u32 = 240;
+impl Live {
+    fn next(&mut self, rate: u32) -> [i16; 2] {
+        self.playing |= self.frames.len() >= (self.rate * LIVE_START_MS / 1000) as usize;
+        let Some(&frame) = self.frames.front().filter(|_| self.playing) else { self.playing = false; return [0; 2]; };
+        self.phase += u64::from(self.rate);
+        let used = (self.phase / u64::from(rate.max(1))) as usize;
+        self.phase %= u64::from(rate.max(1));
+        self.frames.drain(..used.min(self.frames.len()));
+        frame
+    }
+}
 impl Default for PcmSource {
-    fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None } }
+    fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None, live: None } }
 }
 impl PcmSource {
     pub fn new(rate: u32, pins: PcmPins) -> Result<Self, &'static str> {
@@ -35,13 +53,14 @@ impl PcmSource {
             PcmPins::Pdm { clk, data } => clk < 49 && data < 49 && clk != data,
         };
         if !valid { return Err("PCM source needs distinct GPIOs in 0..49"); }
-        Ok(Self { pins: Some(pins), queue: ClockedQueue::new(rate, [0; 2], false)?, tone: None, clip: None })
+        Ok(Self { pins: Some(pins), queue: ClockedQueue::new(rate, [0; 2], false)?, tone: None, clip: None, live: None })
     }
     pub fn queued_frames(&self) -> usize { self.queue.frames.len() }
     /// Routed sources retain the newest two seconds; per-port input accepts up to 65536 frames.
     pub fn push(&mut self, frames: &[[i16; 2]]) -> usize {
         self.tone = None;
         self.clip = None;
+        self.live = None;
         let n = if self.pins.is_none() { frames.len().min(65536 - self.queue.frames.len()) } else { frames.len() };
         self.queue.push(frames[..n].iter().copied());
         n
@@ -54,6 +73,7 @@ impl PcmSource {
         }
         self.queue.frames.clear();
         self.clip = None;
+        self.live = None;
         self.tone = Some((hz, amplitude, 0.0));
         Ok(())
     }
@@ -68,15 +88,38 @@ impl PcmSource {
         if !(1000..=192000).contains(&rate) { return Err("recording rate must be 1000..192000 Hz"); }
         self.queue.frames.clear();
         self.tone = None;
+        self.live = None;
         self.clip = Some(Box::new(Clip { frames, rate, pos: 0.0 }));
         Ok(())
     }
-    pub fn clear(&mut self) { self.queue.frames.clear(); self.tone = None; self.clip = None; }
+    /// Per-controller input only: append live audio, such as a host microphone, recorded at `rate` Hz.
+    /// Resampled like `play`. Silence while too little waits; the oldest frames go when too much does.
+    pub fn stream(&mut self, frames: &[[i16; 2]], rate: u32) -> Result<(), &'static str> {
+        if self.pins.is_some() { return Err("stream is only available on per-controller input; push frames to a routed source"); }
+        if !(8000..=96000).contains(&rate) { return Err("live audio rate must be 8000..96000 Hz"); }
+        self.queue.frames.clear();
+        self.tone = None;
+        self.clip = None;
+        let live = match self.live.take() {
+            Some(live) if live.rate == rate => live,
+            _ => Box::new(Live { frames: VecDeque::new(), rate, phase: 0, playing: false }),
+        };
+        let live = self.live.insert(live);
+        let most = (rate * LIVE_MAX_MS / 1000) as usize;
+        live.frames.extend(&frames[frames.len().saturating_sub(most)..]);
+        live.frames.drain(..live.frames.len().saturating_sub(most));
+        Ok(())
+    }
+    pub fn clear(&mut self) { self.queue.frames.clear(); self.tone = None; self.clip = None; self.live = None; }
     pub(super) fn next(&mut self, rate: u32) -> [i16; 2] {
         let [left, _, right, _] = self.next_four(rate);
         [left, right]
     }
     pub(super) fn next_four(&mut self, rate: u32) -> [i16; 4] {
+        if let Some(live) = &mut self.live {
+            let [left, right] = live.next(rate);
+            return [left, 0, right, 0];
+        }
         if let Some(clip) = &mut self.clip {
             let frame = clip.frames.get(clip.pos as usize).copied().unwrap_or([0; 4]);
             clip.pos += f64::from(clip.rate) / f64::from(rate.max(1));
@@ -228,6 +271,30 @@ mod tests {
         source.play_four(vec![[11, 33, 22, 44]; 2], 48000).unwrap();
         assert_eq!(source.next(48000), [11, 22]);
         assert_eq!(source.next_four(48000), [11, 33, 22, 44]);
+        source.stream(&[[101, 202]; 480], 8000).unwrap();
+        assert_eq!(source.next_four(8000), [101, 0, 202, 0]);
+        source.play_four(vec![[11, 33, 22, 44]], 48000).unwrap();
+        assert_eq!(source.next_four(48000), [11, 33, 22, 44]);
+    }
+
+    #[test]
+    fn live_audio_waits_for_a_start_resamples_and_stays_bounded() {
+        let mut source = PcmSource::default();
+        let ramp = |from: i16, n: i16| (from..from + n).map(|v| [v, -v]).collect::<Vec<_>>();
+        assert!(source.stream(&[[1; 2]], 7999).is_err() && source.stream(&[[1; 2]], 96001).is_err());
+        source.stream(&ramp(1, 479), 8000).unwrap();
+        assert_eq!(source.next(8000), [0; 2], "59.9 ms is too little to start on");
+        source.stream(&ramp(480, 1), 8000).unwrap();
+        assert_eq!([(); 4].map(|_| source.next(16000)), [[1, -1], [1, -1], [2, -2], [2, -2]]);
+        assert_eq!([source.next(4000), source.next(4000)], [[3, -3], [5, -5]]);
+        for n in 7..=480 { assert_eq!(source.next(8000), [n, -n]); }
+        assert_eq!(source.next(8000), [0; 2]);
+        source.stream(&ramp(1, 10), 8000).unwrap();
+        assert_eq!(source.next(8000), [0; 2], "ran dry: waits for a new start");
+        source.stream(&ramp(1, 5000), 8000).unwrap();
+        assert_eq!(source.next(8000), [5000 - 1920 + 1, -(5000 - 1920 + 1)], "the newest 240 ms");
+        source.play(vec![[9; 2]], 8000).unwrap();
+        assert_eq!(source.next(8000), [9; 2]);
     }
 
     #[test]
