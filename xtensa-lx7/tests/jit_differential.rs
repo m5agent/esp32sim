@@ -82,7 +82,7 @@ impl Rng {
     fn value(&mut self) -> u32 {
         match self.below(8) {
             0 => [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 0xffff, 0x8000, 31, 32][self.below(9) as usize],
-            1 | 2 => DATA + self.below(DATA_LEN as u32 + 16).wrapping_sub(8),
+            1 | 2 => DATA.wrapping_add(self.below(DATA_LEN as u32 + 16)).wrapping_sub(8),
             3 => self.below(64),
             4 => CODE + self.below(CODE_LEN as u32),
             _ => self.next() << 16 ^ self.next(),
