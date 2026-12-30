@@ -46,6 +46,12 @@ impl Entry { const EMPTY: Entry = Entry { pc: 1, start: 0, n: 0, chain: false, #
 
 #[cfg(not(target_arch = "wasm32"))] const ENTRIES: usize = 1 << 17;
 #[cfg(target_arch = "wasm32")] const ENTRIES: usize = 1 << 15;
+/// Victim slots after the `ENTRIES` direct-mapped ones: a valid block that a build at its slot
+/// displaces moves here, under a second hash, and a miss looks here before decoding again. Two hot
+/// blocks that share a slot otherwise rebuild each other on every pass (EX278). Native only: the
+/// WASM build is unmeasured and keeps the direct-mapped table alone.
+const VICTIM_BITS: u32 = 14;
+const VICTIMS: usize = if cfg!(target_arch = "wasm32") { 0 } else { 1 << VICTIM_BITS };
 /// Instructions per block. At most 3 bytes each, so a block spans at most two version pages.
 pub const MAX_LEN: usize = 32;
 /// EX172: interior alias slots (16 bytes each).
@@ -130,11 +136,37 @@ pub struct BlockCache {
     #[cfg(target_arch = "wasm32")]
     code: Option<Box<crate::jit::CodeCache>>,
     pub jit_enabled: bool,
+    /// EX277: entries into a block before native code compiles it (`XTENSA_JIT_HOT`); 0 compiles
+    /// every block as it is decoded. Always 0 where the backend's `jit::HOT` is (see `LAZY`)
+    #[cfg(not(target_arch = "wasm32"))]
+    hot: u16,
+    /// runs of each entry's block not yet compiled, up to `hot`; empty while `hot` is 0
+    #[cfg(not(target_arch = "wasm32"))]
+    runs: Vec<u16>,
+    /// a lazy compile found the code cache short: flush before the next block (not mid-block)
+    #[cfg(not(target_arch = "wasm32"))]
+    short: bool,
     /// A machine observer requires one callback for each individual block execution.
     pub observed: bool,
     pub compiled: u64,
     /// Instructions retired through compiled blocks (including their interpreter helpers).
     pub jit_instructions: u64,
+}
+
+/// EX277: the lazy path (count entries, compile at the `hot`-th) is compiled in only where the
+/// backend compiles lazily by default (x86-64). Elsewhere (AArch64) it is out of the build, so a
+/// block run pays no check for it: the two per-block tests cost about 3% on S3 hello there.
+#[cfg(not(target_arch = "wasm32"))]
+const LAZY: bool = crate::jit::HOT != 0;
+
+/// `XTENSA_JIT_HOT`, read once (docs/cli.md): the entries into a block before native code
+/// compiles it, the backend's `jit::HOT` when unset or not a number from 0 to 65535. Ignored
+/// where `LAZY` is false.
+#[cfg(not(target_arch = "wasm32"))]
+fn jit_hot() -> u16 {
+    if !LAZY { return 0; }
+    static HOT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *HOT.get_or_init(|| std::env::var("XTENSA_JIT_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::jit::HOT))
 }
 
 impl BlockCache {
@@ -153,11 +185,17 @@ impl BlockCache {
                      bridged: 0,
                      #[cfg(target_arch = "wasm32")]
                      memo: (1, 0, 0, 0, 1),
-                     entries: vec![Entry::EMPTY; ENTRIES], arena: Vec::with_capacity(ARENA_MAX + MAX_LEN), extras: Vec::new(), resume: (0, 0, 1), alias_pc: 1, alias_head: (1, 1), aliases: vec![(1, 0, 0, 0); if ALIAS { ALIASES } else { 0 }], builds: 0, flushes: 0,
+                     entries: vec![Entry::EMPTY; ENTRIES + VICTIMS], arena: Vec::with_capacity(ARENA_MAX + MAX_LEN), extras: Vec::new(), resume: (0, 0, 1), alias_pc: 1, alias_head: (1, 1), aliases: vec![(1, 0, 0, 0); if ALIAS { ALIASES } else { 0 }], builds: 0, flushes: 0,
                      #[cfg(feature = "wasm-jit-tests")]
                      alias_hits: 0,
                      #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
                      profile_entry: 0,
+                     #[cfg(not(target_arch = "wasm32"))]
+                     hot: jit_hot(),
+                     #[cfg(not(target_arch = "wasm32"))]
+                     runs: vec![0; if jit_hot() != 0 { ENTRIES + VICTIMS } else { 0 }],
+                     #[cfg(not(target_arch = "wasm32"))]
+                     short: false,
                      code, jit_enabled: crate::jit::AVAILABLE, observed: false, compiled: 0, jit_instructions: 0 }
     }
     pub fn flush(&mut self) {
@@ -222,8 +260,23 @@ impl BlockCache {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-tests"))]
     pub(crate) fn test_code(&self) -> &crate::jit::CodeCache { self.code.as_ref().unwrap() }
     pub fn jit_active(&self) -> bool { self.jit_enabled && self.code.is_some() }
+    /// EX277: compile a block at its `runs`-th entry (0: as it is decoded); overrides
+    /// `XTENSA_JIT_HOT`. Takes effect for blocks decoded from now on. No effect where the backend
+    /// compiles every block at once (`LAZY` false: AArch64), which keeps 0.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_jit_hot(&mut self, runs: u16) {
+        let runs = if LAZY { runs } else { 0 };
+        self.hot = runs;
+        if runs != 0 && self.runs.is_empty() { self.runs = vec![0; ENTRIES + VICTIMS]; }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn jit_hot(&self) -> u16 { self.hot }
     #[inline(always)]
     fn index(pc: u32) -> usize { ((pc >> 1) ^ (pc >> 16)) as usize & (ENTRIES - 1) }
+    /// A hash unrelated to `index`, so blocks that share a slot there rarely share one here. Only
+    /// valid when `VICTIMS != 0` (not on WASM).
+    #[inline(always)]
+    fn victim(pc: u32) -> usize { ENTRIES + (pc.wrapping_mul(0x9e37_79b1) >> (32 - VICTIM_BITS)) as usize }
     #[inline(always)]
     fn valid(e: &Entry, pv: &[u32]) -> bool {
         pv.get(e.vidx[0] as usize).copied().unwrap_or(0) == e.ver[0] && pv.get(e.vidx[1] as usize).copied().unwrap_or(0) == e.ver[1]
@@ -232,7 +285,9 @@ impl BlockCache {
 
 impl Default for BlockCache { fn default() -> Self { Self::new() } }
 /// A clone of a CPU starts with an empty cache; compiled code is tied to the original's arena.
-impl Clone for BlockCache { fn clone(&self) -> Self { let mut b = Self::new(); b.jit_enabled = self.jit_enabled; b.observed = self.observed; b } }
+impl Clone for BlockCache { fn clone(&self) -> Self { let mut b = Self::new(); b.jit_enabled = self.jit_enabled; b.observed = self.observed;
+    #[cfg(not(target_arch = "wasm32"))] b.set_jit_hot(self.hot);
+    b } }
 
 /// The instruction ends a block: control transfer, or a change to interrupt/timer/window state
 /// that the per-block checks depend on.
@@ -332,12 +387,12 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16)
 fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u32, u16)> {
     let mut bytes = bus.fetch(pc0).ok()?;
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "macos", target_os = "linux")
     ))]
     let code_short = cpu.blocks.jit_active() && cpu.blocks.code.as_ref().unwrap().remaining() < crate::jit::MAX_BLOCK_CODE;
     #[cfg(not(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "macos", target_os = "linux")
     )))]
     let code_short = false;
@@ -369,9 +424,25 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
     let pv = bus.page_versions();
     let ver = [pv.get(vidx0 as usize).copied().unwrap_or(0), pv.get(vidx1 as usize).copied().unwrap_or(0)];
     let ei = BlockCache::index(pc0);
+    // A valid block of another head in this slot moves to its victim slot, with its arena range
+    // and code (a flush above has left the slot empty).
+    let old = cpu.blocks.entries[ei];
+    if VICTIMS != 0 && old.pc != pc0 && old.pc != 1 && BlockCache::valid(&old, pv) {
+        // its EX277 run count goes with it
+        let vi = BlockCache::victim(old.pc);
+        cpu.blocks.entries[vi] = old;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !cpu.blocks.runs.is_empty() { cpu.blocks.runs[vi] = cpu.blocks.runs[ei]; }
+    }
     let mut code = crate::jit::NONE;
     let fast = bus.fast_mem().is_some();
-    if cpu.blocks.jit_active() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let eager = !LAZY || cpu.blocks.hot == 0;
+    #[cfg(target_arch = "wasm32")]
+    let eager = true;
+    #[cfg(not(target_arch = "wasm32"))]
+    if !eager { cpu.blocks.runs[ei] = 0; }
+    if eager && cpu.blocks.jit_active() {
         let b = &mut cpu.blocks;
         let (s, e) = (start as usize, start as usize + n as usize);
         if let Some(c) = crate::jit::compile(b.code.as_mut().unwrap(), &mut b.arena[s..e], pc0, fast) { code = c; b.compiled += 1; }
@@ -423,6 +494,9 @@ fn run_block_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Opt
     // memo-s2: the common no-interrupt case without the call and its returned Option
     if cpu.check_interrupts_pending() != 0 { if let Some(t) = cpu.check_interrupts() { return (1, Some(t)); } }
     if cpu.waiting { cpu.advance_ccount(cpu.approximate_cpi); return (1, None); }
+    // EX277: a lazy compile found the cache short; between blocks no arena index is in use
+    #[cfg(not(target_arch = "wasm32"))]
+    if LAZY && cpu.blocks.short { cpu.blocks.short = false; cpu.blocks.flush(); }
     #[cfg(target_arch = "wasm32")]
     {
         if cpu.blocks.memo.0 == cpu.pc {
@@ -525,6 +599,16 @@ fn head_lookup<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32) -> Option<(u32, u32,
     None
 }
 
+/// A block displaced from its slot by another one (`decode_block`), still valid. Out of line, so
+/// that `find_block`'s hit path stays as it was.
+#[cold]
+#[inline(never)]
+fn victim_lookup(cpu: &Cpu, pv: &[u32], pc: u32) -> Option<(u32, u32, u32)> {
+    let vi = BlockCache::victim(pc);
+    let e = &cpu.blocks.entries[vi];
+    (e.pc == pc && BlockCache::valid(e, pv)).then_some((vi as u32, e.start, e.start + e.n as u32))
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn find_block<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<(u32, u32, u32), Trap> {
     let pc = cpu.pc;
@@ -540,6 +624,7 @@ fn find_block<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<(u32, u32, u32), Tra
             let ei = BlockCache::index(pc);
             let e = &cpu.blocks.entries[ei];
             if e.pc == pc && BlockCache::valid(e, bus.page_versions()) { (ei as u32, e.start, e.start + e.n as u32) }
+            else if let Some(hit) = (VICTIMS != 0).then(|| victim_lookup(cpu, bus.page_versions(), pc)).flatten() { hit }
             else if let Some(hit) = (ALIAS && cpu.blocks.alias_pc == pc && !cpu.price_control && !cpu.blocks.observed
                 && cpu.boundary_bloom & pc_bit(pc) == 0).then(|| alias_lookup(cpu, bus.page_versions(), pc).or_else(|| head_lookup(cpu, bus, pc))).flatten() { hit }
             else { let (ei, s, n) = build(cpu, bus, pc)?; (ei, s, s + n as u32) }
@@ -678,6 +763,24 @@ fn retire<B: Bus>(cpu: &mut Cpu, bus: &mut B, r: u32, ei: u32, k: u32, end: u32)
     }
 }
 
+/// EX277: count an entry into a block without native code (a resumed continuation after a budget
+/// cut counts too); compile it at the `hot`-th. Results do not
+/// depend on when a block is compiled: native code and the interpreter agree bit for bit.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn warm<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: u32) {
+    let b = &mut cpu.blocks;
+    let runs = b.runs[ei as usize].saturating_add(1);
+    b.runs[ei as usize] = runs;
+    if runs < b.hot { return; }
+    let e = b.entries[ei as usize];
+    let (s, n) = (e.start as usize, e.n as usize);
+    match crate::jit::compile(b.code.as_mut().unwrap(), &mut b.arena[s..s + n], e.pc, bus.fast_mem().is_some()) {
+        Some(c) => { b.entries[ei as usize].code = c; b.compiled += 1; }
+        None => { b.runs[ei as usize] = 0; b.short = true; }   // count again after the flush
+    }
+}
+
 /// One block (or WASM wrapper chain). WASM also returns the next block to continue with.
 #[inline(always)]
 fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mut k: u32, end: u32) -> DecodedResult {
@@ -688,6 +791,8 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
     #[cfg(target_arch = "wasm32")]
     let mut limit = timer_limit(cpu, budget.min(0xffff));
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if LAZY && cpu.blocks.hot != 0 && cpu.blocks.entries[ei as usize].code == crate::jit::NONE && cpu.blocks.jit_active() { warm(cpu, bus, ei); }
     let code = cpu.blocks.entries[ei as usize].code;
     // Native code has no price collector or deferred-access guard. Keep its default
     // fast path, but execute opt-in pricing and deferred quanta in the interpreter.
@@ -887,5 +992,89 @@ mod retirement_tests {
         assert_eq!(retire(&mut cpu, &mut ram, result, 0, 0, 0), (1, Some(trap)));
         assert_eq!(cpu.insn_count, 1);
         assert_eq!(cpu.retired_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlatRam;
+
+    /// Two blocks whose heads share an entry slot, run in turn: the displaced one waits in the
+    /// victim slots instead of being decoded again on every pass, and still sees code changes.
+    #[test]
+    fn blocks_sharing_a_slot_are_decoded_once() {
+        const BASE: u32 = 0x4008_0000;
+        let mut ram = FlatRam::new(BASE, 1 << 20);
+        let a = BASE;
+        let b = (a + 2..BASE + (1 << 20) - 5).step_by(2)
+            .find(|&pc| BlockCache::index(pc) == BlockCache::index(a) && BlockCache::victim(pc) != BlockCache::victim(a))
+            .expect("a head sharing the slot");
+        // j self
+        for pc in [a, b] { let o = (pc - BASE) as usize; ram.mem[o..o + 3].copy_from_slice(&[0x06, 0xff, 0xff]); }
+        let mut cpu = Cpu::new(0);
+        cpu.ps = 0;
+        // compile as decoded, so that every pass after the first runs natively
+        cpu.blocks.set_jit_hot(0);
+        for pass in 0..10 {
+            let native = cpu.blocks.jit_instructions;
+            for pc in [a, b] { cpu.pc = pc; assert_eq!(run_block(&mut cpu, &mut ram, 1), (1, None)); assert_eq!(cpu.pc, pc); }
+            // the entry a victim hit names is the block's own, with its native code
+            if pass > 0 && cpu.blocks.jit_active() { assert_eq!(cpu.blocks.jit_instructions, native + 2, "both heads run natively"); }
+        }
+        assert_eq!(cpu.blocks.builds, 2, "each head decoded once");
+        // a now waits in the victim slots; a store into its code is seen there too.
+        // l32i.n a3, a4, 0; j self
+        cpu.set_ar(4, b + 0x100);
+        let o = (b + 0x100 - BASE) as usize; ram.mem[o..o + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        for (i, v) in [0x38, 0x04, 0x06, 0xff, 0xff].into_iter().enumerate() { ram.write8(a + i as u32, v).unwrap(); }
+        cpu.pc = a;
+        assert_eq!(run_block(&mut cpu, &mut ram, 1), (1, None));
+        assert_eq!((cpu.get_ar(3), cpu.blocks.builds), (0x1234_5678, 3), "the changed code is decoded again");
+    }
+
+    /// A head whose victim slot holds another head's block is decoded, not run as that block.
+    #[test]
+    fn a_victim_slot_serves_only_its_own_head() {
+        const BASE: u32 = 0x4008_0000;
+        let mut ram = FlatRam::new(BASE, 1 << 20);
+        let a = BASE;
+        let heads = (a + 2..BASE + (1 << 20) - 5).step_by(2);
+        let b = heads.clone().find(|&pc| BlockCache::index(pc) == BlockCache::index(a) && BlockCache::victim(pc) != BlockCache::victim(a))
+            .expect("a head sharing the slot");
+        let c = heads.filter(|&pc| pc.abs_diff(a) > 3 && pc.abs_diff(b) > 3)
+            .find(|&pc| BlockCache::victim(pc) == BlockCache::victim(a) && BlockCache::index(pc) != BlockCache::index(a))
+            .expect("a head sharing a's victim slot");
+        // j self
+        for pc in [a, b, c] { let o = (pc - BASE) as usize; ram.mem[o..o + 3].copy_from_slice(&[0x06, 0xff, 0xff]); }
+        let mut cpu = Cpu::new(0);
+        cpu.ps = 0;
+        // b displaces a into its victim slot
+        for pc in [a, b] { cpu.pc = pc; assert_eq!(run_block(&mut cpu, &mut ram, 1), (1, None)); }
+        cpu.pc = c;
+        assert_eq!(run_block(&mut cpu, &mut ram, 1), (1, None));
+        assert_eq!((cpu.pc, cpu.blocks.builds), (c, 3), "c decoded and run as itself");
+    }
+
+    /// EX277 with EX278: a block that waits in a victim slot keeps counting its runs there and is
+    /// compiled at the `hot`-th, like any other.
+    #[test]
+    fn a_displaced_block_is_compiled_after_its_runs() {
+        const BASE: u32 = 0x4008_0000;
+        let mut ram = FlatRam::new(BASE, 1 << 20);
+        let a = BASE;
+        let b = (a + 2..BASE + (1 << 20) - 5).step_by(2)
+            .find(|&pc| BlockCache::index(pc) == BlockCache::index(a) && BlockCache::victim(pc) != BlockCache::victim(a))
+            .expect("a head sharing the slot");
+        for pc in [a, b] { let o = (pc - BASE) as usize; ram.mem[o..o + 3].copy_from_slice(&[0x06, 0xff, 0xff]); }
+        let mut cpu = Cpu::new(0);
+        cpu.ps = 0;
+        cpu.blocks.set_jit_hot(3);
+        // three passes: the displaced block reaches its third run only if its count moved with it
+        for _ in 0..3 {
+            for pc in [a, b] { cpu.pc = pc; assert_eq!(run_block(&mut cpu, &mut ram, 1), (1, None)); }
+        }
+        assert_eq!(cpu.blocks.builds, 2, "each head decoded once");
+        if cpu.blocks.jit_active() { assert_eq!(cpu.blocks.compiled, 2, "both compiled, the displaced one in its victim slot"); }
     }
 }
