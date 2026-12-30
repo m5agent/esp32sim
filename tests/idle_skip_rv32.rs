@@ -109,6 +109,21 @@ fn a_uart_receive_timeout_in_a_long_skip_comes_at_its_cycle() {
     assert!(seen.woke[0] > 5 * 160_000 + 1000, "after the byte's own time and an idle line: {}", seen.woke[0]);
 }
 
+/// UART1 of a linked peer receives three bytes at 115200 baud. The timeout starts at the
+/// last stop bit, even when the receiving guest spends the entire slice in WFI.
+#[test]
+fn a_linked_uart1_wakes_the_cpu_after_the_last_byte() {
+    let seen = same(&|m| {
+        chip::route(&mut m.bus, chip::UART1, LINE);
+        for &(off, v) in chip::UART_TOUT { m.bus.write32(chip::LINK + off, v).unwrap(); }
+        m.bus.write32(chip::LINK + 0x0c, 1 << 8).unwrap();
+        assert_eq!(m.bus.uart_link_input(1, b"abc"), Some(3));
+        assert!(m.idle_chunk() > CHUNK);
+    }, [(chip::LINK + 0x10, 1 << 8), NO_ACK], 160_000, 1);
+    let due = 3 * (160_000_000 * 10 / 115_200) + (160_000_000u32 * 20).div_ceil(115_200);
+    assert!((due..due + 64).contains(&seen.woke[0]), "UART1 wake at {}", seen.woke[0]);
+}
+
 /// Drives GPIO 5 at the cycles it holds.
 struct Edges(Vec<esp_soc::board::BoardEdge>, u64);
 impl esp_soc::BoardModel for Edges {

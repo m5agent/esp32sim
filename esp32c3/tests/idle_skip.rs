@@ -2,11 +2,12 @@
 mod chip {
     use emu_core::Bus as _;
     pub use esp32c3::{bus::SocBus, machine, Machine, C3 as Chip};
-    pub use esp32c3::periph::src::{GPIO as GPIO_SRC, LEDC as LEDC_SRC, SYSTIMER_T0, UART0, USB_SERIAL_JTAG as USB_SRC};
+    pub use esp32c3::periph::src::{GPIO as GPIO_SRC, LEDC as LEDC_SRC, SYSTIMER_T0, UART0, UART1, USB_SERIAL_JTAG as USB_SRC};
     pub const WIFI_SRC: usize = 0;
     pub const RAM: u32 = 0x4038_0000;
     pub const DATA: u32 = 0x3fc9_0000;
     pub const SYSTIMER: u32 = 0x6002_3000;
+    pub const LINK: u32 = 0x6001_0000;
     pub const UART: u32 = 0x6000_0000;
     pub const GPIO: u32 = 0x6000_4000;
     pub const USB: u32 = 0x6004_3000;
