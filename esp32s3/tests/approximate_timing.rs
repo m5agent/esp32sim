@@ -147,3 +147,18 @@ fn guest_progress_excludes_machine_stub_returns() {
     assert_eq!(machine.cores[0].pc, pc + 4);
     assert_eq!(machine.guest_progress().get("cores"), before.get("cores"));
 }
+
+/// The price of a block is charged before the next block runs, also at CPI 1: the guest reads it
+/// in CCOUNT. A core that runs several blocks per call must not do so here.
+#[test]
+fn a_blocks_price_reaches_ccount_before_the_next_block_at_cpi_one() {
+    let mut machine = esp32s3::machine([0; 6]);
+    let pc = 0x4038_0000;
+    // j pc+4 ; (pad) ; rsr a2,ccount ; j .
+    esp_soc::SocBus::load_bytes(&mut machine.bus, pc, &[0x06, 0x00, 0x00, 0x00, 0x20, 0xea, 0x03, 0x06, 0xff, 0xff]).unwrap();
+    machine.cores[0].pc = pc;
+    machine.set_approximate_jit_timing(1, 64).unwrap();
+    for core in &mut machine.cores { xtensa_lx7::Core::set_jit(core, false); core.price_control = true; }
+    assert!(matches!(machine.run(64), esp_soc::Stop::MaxInsns));
+    assert_eq!(machine.cores[0].get_ar(2), 3, "one cycle and the taken jump's two");
+}
