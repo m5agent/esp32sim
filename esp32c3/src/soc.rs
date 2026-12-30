@@ -200,6 +200,11 @@ impl esp_soc::SocBus for SocBus {
         u.host_input_queued(data);
         self.irq_dirty |= before != u.irq();
     }
+    fn uart_link_input(&mut self, n: usize, data: &[u8]) -> Option<usize> {
+        let taken = self.periph.uart.get_mut(n)?.link_input(data);
+        self.uart_busy = true;
+        Some(taken)
+    }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {
         let offset = self.peripheral_clock_offset();
         self.periph.adc.analog.set(pin, src);

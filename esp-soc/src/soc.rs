@@ -238,6 +238,9 @@ pub trait SocBus: Bus {
     fn serial_input(&mut self, data: &[u8]);
     /// Bytes from the host into UART `n`'s receive FIFO (a terminal on the chip's UART0 pins).
     fn uart_input(&mut self, n: usize, data: &[u8]);
+    /// Bytes another chip's transmitter sent to UART `n` (`--uart1-link`): each arrives at the line rate and overflows a
+    /// full FIFO (`Uart::link_input`). How many were taken, or None where the chip has no such UART.
+    fn uart_link_input(&mut self, _n: usize, _data: &[u8]) -> Option<usize> { None }
     /// Release a host drive so the chip can resolve its pad pulls again.
     fn gpio_release_input(&mut self, _pin: u8) {}
     fn gpio_set_input(&mut self, pin: u8, level: bool);

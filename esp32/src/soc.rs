@@ -249,6 +249,7 @@ impl esp_soc::SocBus for SocBus {
         self.ext0_wake();
         self.irq_dirty = true;
     }
+    fn uart_link_input(&mut self, n: usize, data: &[u8]) -> Option<usize> { Some(self.periph.uart.get_mut(n)?.link_input(data)) }
     fn gpio_state(&self, pin: u8) -> Option<esp_soc::GpioState> {
         // IDF v5.5.4 soc_caps.h:182 excludes 24 and 28–31. GPIO20 is only
         // bonded on PICO-V3-02, not the D0WD model; GPIO23 (VSPI MOSI) is valid.
