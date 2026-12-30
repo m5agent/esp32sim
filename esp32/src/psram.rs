@@ -122,7 +122,7 @@ impl SocBus {
         if !matches!(bytes, 0 | 0x20_0000 | 0x40_0000 | 0x80_0000) {
             return Err("classic ESP32 PSRAM supports only 0, 2, 4 or 8 MiB".into());
         }
-        // Stopped-machine boundary only. Classic has no fast_mem or published backing pointer.
+        // Stopped-machine boundary only. No pointer into PSRAM is published by fast_mem.
         self.invalidate_psram_mmu();
         self.psram = vec![0; bytes];
         Ok(())
