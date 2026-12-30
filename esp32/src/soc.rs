@@ -138,6 +138,16 @@ impl esp_soc::SocBus for SocBus {
         if !self.pins_active { return timer; }
         timer.into_iter().chain(self.board.next_deadline().map(|n| self.cpu_cycles_for_bus(n.saturating_sub(self.cycles)).max(1))).min()
     }
+    /// EX274. `next_deadline` covers the timer groups, LEDC, RMT, queued UART input and
+    /// board deadlines. Light and deep sleep, VHCI callbacks, untimed UART input and the
+    /// remaining devices without deadlines keep the normal chunk while they run.
+    /// `cycles_until_timer` saturates at `u32::MAX` bus cycles and reads that as no timer, so the
+    /// skip stays below it.
+    fn idle_skip_limit(&self) -> u64 {
+        if self.deep_sleep || self.light_sleep || self.ble_enabled() || self.periph.untimed_activity() { return 0; }
+        if self.pins_active && self.board.uses_uart_pins() && self.board.next_deadline().is_none() { return 0; }
+        self.cpu_cycles_for_bus(u64::from(u32::MAX >> 1))
+    }
     fn irq_dirty(&mut self) -> &mut bool {
         &mut self.irq_dirty
     }
