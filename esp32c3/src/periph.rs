@@ -371,6 +371,17 @@ impl Peripherals {
         pin_block
     }
 
+    /// Whether a device advances with time and neither `cycles_until_timer` nor the bounds of
+    /// `idle_skip_limit` say when it next acts (EX283): a sleep request (RTC_CNTL_STATE0.SLEEP_EN); the RTC watchdog
+    /// (RTC_CNTL_WDTCONFIG0_REG 0x90, WDT_EN bit 31: IDF v5.5.5
+    /// components/soc/esp32c3/register/soc/rtc_cntl_reg.h, v4.4.8
+    /// components/soc/esp32c3/include/soc/rtc_cntl_reg.h); I2S RX, whose DMA is fed by the round; pending USB
+    /// packets; an LEDC interrupt other than a fade's end; and a queued BLE event.
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.rtc.ram.read(0x18) & (1 << 31) != 0 || self.rtc.ram.read(0x90) & (1 << 31) != 0 || self.i2s_rx || self.ledc.untimed_interrupt()
+            || !self.usb.rx_packets.is_empty() || self.ble_lc.event_queued()
+    }
+
     /// Recompute after MMIO or host AP configuration, not on idle scheduler rounds.
     pub fn refresh_work(&mut self) {
         self.wifi_irq = self.wifi.irq();
