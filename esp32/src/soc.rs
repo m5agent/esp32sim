@@ -129,6 +129,9 @@ impl esp_soc::SocBus for SocBus {
         if self.soc_power_off() {
             return self.board.next_deadline().map(|at| self.cpu_cycles_for_bus(at.saturating_sub(self.cycles)).max(1));
         }
+        // A held UART interrupt is released by re-derivations: an idle core advances one cycle per round meanwhile.
+        // Tested before timer collection, so the common case pays one compare and no extra `chain` (the idle loop asks every round).
+        if self.ena_hold != 0 { return Some(1); }
         let timer = match self.periph.cycles_until_timer() {
             u32::MAX => None,
             n => Some(self.cpu_cycles_for_bus(u64::from(n)).max(1)),
@@ -152,6 +155,13 @@ impl esp_soc::SocBus for SocBus {
         &mut self.irq_dirty
     }
     fn refresh_irq(&mut self) -> bool {
+        // A newly enabled UART interrupt (`ENA_HOLD`): keep the lines dirty, so the next step ends (after one
+        // instruction in the interpreter, at the next load, store or block end in the native JIT) and re-derives them,
+        // until the held bits are released.
+        if self.ena_hold != 0 {
+            self.ena_hold -= 1;
+            if self.ena_hold == 0 { for u in &mut self.periph.uart { u.release(); } } else { self.irq_dirty = true; }
+        }
         true
     }
     fn misc(&mut self) -> &mut Misc {
@@ -181,6 +191,7 @@ impl esp_soc::SocBus for SocBus {
             self.irq_dirty = true;
             return cause;
         }
+        self.ena_hold = 0; // The system reset below replaces the UARTs, unlike a CPU-only reset.
         self.invalidate_psram_mmu();
         if cause == esp_periph::RST_POWERON {
             self.psram.fill(0);
