@@ -330,6 +330,7 @@ impl esp_soc::SocBus for SocBus {
         let before = u.irq();
         u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
         self.irq_dirty |= before != u.irq();
+        self.uart_busy = true;
         self.refresh_tick_budget();
     }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {

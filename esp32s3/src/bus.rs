@@ -78,6 +78,10 @@ pub struct SocBus {
     pub irq_dirty: bool,
     /// A UART interrupt enable was written: its level is presented after the delivery latency (see `periph_write_inner`).
     ena_latency: esp_periph::uart::EnaLatency,
+    /// Some UART may need time (`Uart::needs_time`: queued host bytes or a receive timeout counting). Set where that can
+    /// start (host input, a UART register write, wire bytes) and recomputed by `pace_uart_input`, so a tick with no
+    /// UART in use tests one flag instead of every UART (as on the C3, C6, C5 and P4).
+    pub(crate) uart_busy: bool,
     /// GPIO edges for observers, while one wants them: (cycle, pin, level)
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
@@ -205,7 +209,7 @@ impl SocBus {
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
             cache_heap: vec![0; CACHE_HEAP_BYTES as usize], cache_heap_mapped: false,
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, debug: Default::default(), board_edges: true, board_rmt_clock_pin: None, board_ledc: false, board_power: None, power_on_reset: false,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), board_edges: true, board_rmt_clock_pin: None, board_ledc: false, board_power: None, power_on_reset: false,
             rtc_sleep: None, spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 8], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
@@ -678,6 +682,8 @@ impl SocBus {
         if let Some(port) = match a { 0x60000000 => Some(0), 0x60010000 => Some(1), 0x6002e000 => Some(2), _ => None } {
             if self.uart_pins { self.board.uart_tx(self.cycles, self.periph.uart_route(port), v as u8); }
         }
+        // A write that enables the receive timeout while bytes wait starts its count (`Uart::needs_time`).
+        if let Some(i) = UART_FIFOS.iter().position(|&f| f == a & !0xfff) { if self.periph.uart[i].needs_time() { self.uart_busy = true; } }
         self.complete_spi2_dma();
         self.deliver_spi2_transfer();
         self.complete_spi3_dma();
@@ -1069,16 +1075,15 @@ impl SocBus {
         }
         if let Some(deadline) = self.board.next_deadline().into_iter()
             .chain(self.periph.rmt.rx_deadline())
-            .chain(self.periph.uart.iter().filter_map(|u| u.rx_timeout_deadline()))
             .min() {
             let until_deadline = u64::from(self.tick_pending)
                 .saturating_add(deadline.saturating_sub(self.cycles))
                 .clamp(1, u64::from(cap));
             budget = budget.min(until_deadline as u32);
         }
-        // Queued host UART bytes are released at the line rate: flush by the next byte time (counted, like the UART's
-        // credit, from the last flush).
-        if self.periph.uart.iter().any(|u| u.has_queued()) {
+        // Queued host UART bytes are released at the line rate, and a receive timeout expires at its bit time: flush
+        // by then (counted, like the UART's credit and idle time, from the last flush).
+        if self.uart_busy {
             if let Some(due) = esp_periph::uart::input_deadline(self.periph.uart.iter().zip(self.uart_bauds()), crate::periph::CPU_HZ) {
                 budget = budget.min(due.clamp(1, u64::from(cap)) as u32);
             }
@@ -1100,12 +1105,13 @@ impl SocBus {
 
     /// Each UART's configured baud rate, for pacing queued host input.
     fn uart_bauds(&self) -> [Option<u32>; 3] { std::array::from_fn(|port| self.periph.uart_route(port).baud) }
-    /// Release host bytes queued by `uart_input` at the configured baud rate.
+    /// Release host bytes queued by `uart_input` at the configured baud rate, and count receive timeouts.
     #[cold]
     #[inline(never)]
     fn pace_uart_input(&mut self, cycles: u32) {
         let bauds = self.uart_bauds();
         self.irq_dirty |= esp_periph::uart::pace_input(self.periph.uart.iter_mut().zip(bauds), cycles as u64, crate::periph::CPU_HZ);
+        self.uart_busy = self.periph.uart.iter().any(|u| u.needs_time());
     }
 
     /// Bus cycles at which the current peripheral clock started (deferred ticks excluded).
@@ -1157,14 +1163,12 @@ impl SocBus {
             self.sync_board_power();
             if self.board_power_off() { return 1; }
         }
-        if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
+        if self.uart_busy { self.pace_uart_input(cycles); }
         if self.uart_pins {
             for input in self.board.uart_rx(self.cycles) {
                 self.periph.uart_pin_input(&input);
                 self.irq_dirty = true;
-            }
-            for uart in &mut self.periph.uart {
-                self.irq_dirty |= uart.tick_rx_timeout(self.cycles);
+                self.uart_busy = true;   // the receive timeout counts from these bytes
             }
         }
         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }

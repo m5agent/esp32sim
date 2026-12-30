@@ -641,12 +641,13 @@ impl ClassicUart {
         self.count_edges(data.len());
         self.0.wire_input(data);
     }
-    /// Release queued host bytes at the configured baud. Returns whether any moved.
+    /// Release queued host bytes and count the receive timeout at the configured baud. Returns whether the receive
+    /// interrupt level may have changed.
     pub fn advance(&mut self, cycles: u64, cpu_hz: u64) -> bool {
         let baud = self.0.classic_baud();
         self.0.advance(cycles, cpu_hz, baud)
     }
-    /// CPU cycles until the next queued byte is due, for the idle deadline.
+    /// CPU cycles until the next queued byte or the receive timeout is due, for the idle deadline.
     pub fn input_deadline(&self, cpu_hz: u64) -> Option<u64> { self.0.input_deadline(cpu_hz, self.0.classic_baud()) }
 }
 impl std::ops::Deref for ClassicUart {
@@ -965,6 +966,8 @@ impl Peripherals {
             autobaud_regs: 0,
             autobaud_clock_hz: 0,
             rs485_conf: None,
+            reg_update_in_id: false, // the classic chip has no UART_REG_UPDATE
+            rx_tout: Some(esp_periph::uart::ToutRegs::ESP32),
         };
         let mut gpio = ClassicGpio::new();
         gpio.gpio.strap = 0x13; // normal SPI-fast-flash boot, with ROM messages enabled
@@ -1257,11 +1260,11 @@ impl Peripherals {
                 irq_changed |= before != i2c.irq();
             }
         }
-        // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
-        // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
-        if self.uart.iter().any(|u| u.has_queued()) {
-            let cpu_hz = self.uart_pace_hz();
-            for uart in self.uart.iter_mut() { irq_changed |= uart.advance(cycles, cpu_hz); }
+        // Pace queued host bytes and count receive timeouts. Only when some UART has either (off the hot path).
+        // `cycles` are in the bus-time domain (`CPU_HZ`): the bus passes `cycles * cpu_scale_half() / 2`, whatever the CPU
+        // clock. (Counting them at the CPU clock ran the UART's line time 6x fast at 40 MHz and 1.5x at 160 MHz.)
+        if self.uart.iter().any(|u| u.needs_time()) {
+            for uart in self.uart.iter_mut() { irq_changed |= uart.advance(cycles, CPU_HZ); }
         }
         // MCPWM counts APB ticks like LEDC and RMT; its cached source follows the tick.
         if self.mcpwm_on {
@@ -1328,12 +1331,11 @@ impl Peripherals {
             *lines = self.dport.cpu_lines(core, &self.with_gpio_sources(core, &all));
         }
     }
-    /// The clock `tick`'s cycles run at for UART pacing (the current CPU clock).
-    fn uart_pace_hz(&self) -> u64 { 480_000_000 / self.cpu_scale_half().max(1) }
-    /// Cycles (of `tick`) until queued host UART input is due, so an idle core is not fast-forwarded past it.
+    /// Cycles (of `tick`) until queued host UART input or a receive timeout is due, so an idle core is not
+    /// fast-forwarded past it.
     pub fn uart_input_deadline(&self) -> Option<u64> {
-        if !self.uart.iter().any(|u| u.has_queued()) { return None; }
-        let hz = self.uart_pace_hz();
+        if !self.uart.iter().any(|u| u.needs_time()) { return None; }
+        let hz = CPU_HZ;
         self.uart.iter().filter_map(|u| u.input_deadline(hz)).min()
     }
     pub fn cycles_until_timer(&self) -> u32 {
@@ -1519,7 +1521,7 @@ mod tests {
         p.uart[0].host_input(&data);
         assert_eq!(p.uart[0].rx_pending(), 128, "what fits is there at once");
         let mut got = Vec::new();
-        let per_byte = 480_000_000 / p.cpu_scale_half() * 10 / 115_200; // at the clock tick() paces with
+        let per_byte = CPU_HZ * 10 / 115_200; // tick()'s cycles are in the bus-time domain, CPU_HZ
         p.tick(per_byte * 10); // ten byte times pass with the FIFO still full: nothing more can enter
         assert_eq!(p.uart[0].rx_pending(), 128);
         for _ in 0..128 { got.push(p.read32(uart0) as u8); }
@@ -1987,7 +1989,7 @@ mod tests {
         assert_ne!(p.read32(0x3ff0_00ec) & (1 << SRC_GPIO), 0);
 
         p.write32(0x3ff0_0104 + 4 * SRC_UART0 as u32, 8);
-        p.write32(0x3ff4_000c, 1 << 8);
+        p.write32(0x3ff4_000c, 1 << 0);   // RXFIFO_FULL: a received byte raises it at once (RXFIFO_TOUT waits for the idle line)
         p.uart[0].host_input(b"x");
         assert_ne!(p.cpu_lines(0) & (1 << 8), 0);
 
