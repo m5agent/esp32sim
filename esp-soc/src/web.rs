@@ -6,6 +6,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+/// Binary messages waiting for the emulator: pictures, and microphone pieces (type 7) of at most `MIC_PIECE` bytes.
+const PICTURES_WAITING: usize = 4;
+const MIC_WAITING: usize = 32;
+const MIC_PIECE: usize = 1 << 16;
+
 /// One connected browser: frames are queued and written by a dedicated thread so a slow or
 /// frozen tab can never block the emulator. When the queue is full, new frames are dropped.
 pub struct Client { reliable: bool, tx: std::sync::mpsc::SyncSender<Vec<u8>>, pub peer: Option<std::net::SocketAddr> }
@@ -29,6 +34,21 @@ pub struct Shared {
     pub incoming_bin: VecDeque<Vec<u8>>,
     pub web_dir: String,
     pub hello: Vec<Vec<u8>>,     // frames sent to every new client (board description etc.)
+}
+
+impl Shared {
+    /// Too many pictures: the new one is dropped. Too much audio: the oldest goes, so an emulator that stalled
+    /// goes on with the newest sound.
+    fn take_bin(&mut self, d: Vec<u8>) {
+        let mic = d.first() == Some(&7);
+        if mic && d.len() > MIC_PIECE { return; }
+        let same_kind = |old: &Vec<u8>| (old.first() == Some(&7)) == mic;
+        if self.incoming_bin.iter().filter(|old| same_kind(old)).count() >= if mic { MIC_WAITING } else { PICTURES_WAITING } {
+            if !mic { return; }
+            if let Some(oldest) = self.incoming_bin.iter().position(same_kind) { self.incoming_bin.remove(oldest); }
+        }
+        self.incoming_bin.push_back(d);
+    }
 }
 
 #[derive(Clone)]
@@ -143,7 +163,7 @@ impl WebServer {
     pub fn push_incoming_bin(&self, d: Vec<u8>) {
         let mut sh = self.shared.lock().unwrap();
         if d.first() == Some(&3) { sh.incoming_bin.retain(|old| old.first() != Some(&3)); }
-        if sh.incoming_bin.len() < 4 { sh.incoming_bin.push_back(d); }
+        sh.take_bin(d);
     }
     pub fn set_hello(&self, frames: Vec<Vec<u8>>) { self.shared.lock().unwrap().hello = frames; }
     /// Only socket clients replay a late-join snapshot; queued consumers use the live outbox.
@@ -277,7 +297,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) {
             8 => break,
             9 => { if tx.send(frame(10, &data)).is_err() { break; } }
             1 => { shared.lock().unwrap().incoming.push_back(String::from_utf8_lossy(&data).to_string()); }
-            2 => { let mut sh = shared.lock().unwrap(); if sh.incoming_bin.len() < 4 { sh.incoming_bin.push_back(data); } }
+            2 => shared.lock().unwrap().take_bin(data),
             _ => {}
         }
     }

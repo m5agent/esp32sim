@@ -129,6 +129,9 @@ impl esp_soc::SocBus for SocBus {
         if self.soc_power_off() {
             return self.board.next_deadline().map(|at| self.cpu_cycles_for_bus(at.saturating_sub(self.cycles)).max(1));
         }
+        // A held UART interrupt is released by re-derivations: an idle core advances one cycle per round meanwhile.
+        // Tested before timer collection, so the common case pays one compare and no extra `chain` (the idle loop asks every round).
+        if self.ena_hold != 0 { return Some(1); }
         let timer = match self.periph.cycles_until_timer() {
             u32::MAX => None,
             n => Some(self.cpu_cycles_for_bus(u64::from(n)).max(1)),
@@ -138,10 +141,27 @@ impl esp_soc::SocBus for SocBus {
         if !self.pins_active { return timer; }
         timer.into_iter().chain(self.board.next_deadline().map(|n| self.cpu_cycles_for_bus(n.saturating_sub(self.cycles)).max(1))).min()
     }
+    /// EX274. `next_deadline` covers the timer groups, LEDC, RMT, queued UART input and
+    /// board deadlines. Light and deep sleep, VHCI callbacks, untimed UART input and the
+    /// remaining devices without deadlines keep the normal chunk while they run.
+    /// `cycles_until_timer` saturates at `u32::MAX` bus cycles and reads that as no timer, so the
+    /// skip stays below it.
+    fn idle_skip_limit(&self) -> u64 {
+        if self.deep_sleep || self.light_sleep || self.ble_enabled() || self.periph.untimed_activity() { return 0; }
+        if self.pins_active && self.board.uses_uart_pins() && self.board.next_deadline().is_none() { return 0; }
+        self.cpu_cycles_for_bus(u64::from(u32::MAX >> 1))
+    }
     fn irq_dirty(&mut self) -> &mut bool {
         &mut self.irq_dirty
     }
     fn refresh_irq(&mut self) -> bool {
+        // A newly enabled UART interrupt (`ENA_HOLD`): keep the lines dirty, so the next step ends (after one
+        // instruction in the interpreter, at the next load, store or block end in the native JIT) and re-derives them,
+        // until the held bits are released.
+        if self.ena_hold != 0 {
+            self.ena_hold -= 1;
+            if self.ena_hold == 0 { for u in &mut self.periph.uart { u.release(); } } else { self.irq_dirty = true; }
+        }
         true
     }
     fn misc(&mut self) -> &mut Misc {
@@ -171,6 +191,7 @@ impl esp_soc::SocBus for SocBus {
             self.irq_dirty = true;
             return cause;
         }
+        self.ena_hold = 0; // The system reset below replaces the UARTs, unlike a CPU-only reset.
         self.invalidate_psram_mmu();
         if cause == esp_periph::RST_POWERON {
             self.psram.fill(0);
@@ -249,6 +270,7 @@ impl esp_soc::SocBus for SocBus {
         self.ext0_wake();
         self.irq_dirty = true;
     }
+    fn uart_link_input(&mut self, n: usize, data: &[u8]) -> Option<usize> { Some(self.periph.uart.get_mut(n)?.link_input(data)) }
     fn gpio_state(&self, pin: u8) -> Option<esp_soc::GpioState> {
         // IDF v5.5.4 soc_caps.h:182 excludes 24 and 28–31. GPIO20 is only
         // bonded on PICO-V3-02, not the D0WD model; GPIO23 (VSPI MOSI) is valid.
@@ -345,6 +367,8 @@ impl esp_soc::SocBus for SocBus {
     fn set_flash_size(&mut self, bytes: usize) {
         self.periph.wifi.link.flash_written(0, self.flash.len());
         self.flash = vec![0xff; bytes];
+        #[cfg(not(target_arch = "wasm32"))]
+        self.publish_flash();
         let cap = bytes.trailing_zeros() as u8;
         self.periph.spi0.0.jedec[2] = cap;
         self.periph.spi1.0.jedec[2] = cap;

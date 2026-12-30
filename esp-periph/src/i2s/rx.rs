@@ -78,7 +78,7 @@ impl I2s {
             rx.selected_source = 0;
         }
     }
-    /// Standard I2S frame rate, or S3 PDM-to-PCM output rate, with on-controller clock sharing.
+    /// Standard/TDM I2S frame rate, or S3 PDM-to-PCM output rate, with on-controller clock sharing.
     pub fn rx_rate(&self) -> Option<u32> {
         if self.v2 {
             // A full-duplex slave RX (IDF i2s_std.c: the later channel of a duplex pair) runs on
@@ -129,8 +129,8 @@ impl I2s {
         self.ram.write(0x38, div);
     }
     /// PCM at the DMA boundary, not a pin-level serializer or a PDM filter simulation.
-    /// Supports standard 16/24/32-bit mono/stereo and S3 I2S0 converted PDM16.
-    /// Raw PDM, TDM >2 slots, external slave clocks and endian/bit-order/companding do not advance.
+    /// Supports 16/24/32-bit standard and TDM (2..16 slots) and S3 I2S0 converted PDM16.
+    /// Raw PDM, external slave clocks, endian/bit-order/companding modes do not advance.
     pub fn receive(&mut self, cycles: u64, now: u64, pdm2pcm: bool,
         gpio: &crate::Gpio, signals: super::RxSignals, sources: Option<&mut super::PcmSources>) -> Vec<u8> {
         self.receive_with_lanes((cycles, now), pdm2pcm, gpio, signals, sources, [true; 2])
@@ -200,20 +200,22 @@ impl I2s {
         let mono = 1 << if self.v2 { 6 } else { 5 };
         let tdm = self.ram.read(0x50);
         let mask = tdm & 0xffff;
-        let slots = ((tdm >> 16) & 15) + 1;
         let pdm = self.rx_conf & (1 << 20) != 0;
-        let refused = (1 << 7) | (3 << 10) | (1 << 18);
+        // RX_TDM_TOT_CHAN_NUM (19:16) holds the slot count minus one, standard mode included.
+        let slots = if pdm { 2 } else { ((tdm >> 16) & 15) + 1 };
+        let refused = (1 << 7) | (3 << 10) | (1 << 18) | if pdm { 1 << 3 } else { 0 };
         let supported = self.rx_running()
             && [16, 24, 32].contains(&bits)
             && mask != 0
-            && mask < (1 << if pdm { 2 } else { slots })
+            && mask >> slots == 0
             && self.rx_conf & refused == 0
             && if pdm {
                 !self.v2 &&
                 pdm2pcm && bits == 16 && self.rx_conf & (1 << 21) != 0
-            } else {
-                slots == 2 || (self.v2 && LANES == 4 && slots == 4)
-            };
+            } else if LANES == 4 {
+                // Tab5's ES7210 has four independently gated ADC slots.
+                slots == 2 || (self.v2 && slots == 4)
+            } else { slots >= 2 };
         let Some(rate) = self.rx_rate().filter(|_| supported) else {
             self.reset_rx_phase();
             return Vec::new();
@@ -232,10 +234,12 @@ impl I2s {
         for n in 1..=frames {
             let offset = (n * cpu_hz - previous).div_ceil(u64::from(rate));
             let frame = next_frame(offset);
-            for (lane, sample) in frame.into_iter().enumerate() {
-                if mask & (1 << lane) == 0 {
+            for slot in 0..slots {
+                if mask & (1 << slot) == 0 {
                     continue;
                 }
+                // Generic stereo repeats on even/odd slots. Four-lane ES7210 captures keep the wire order.
+                let sample = frame[slot as usize % LANES];
                 // Left-aligned: the sample is the top 16 bits of every container.
                 if bits == 16 {
                     bytes.extend_from_slice(&sample.to_le_bytes());
@@ -330,11 +334,47 @@ mod tests {
             i.write(0x20, 4);
             assert_eq!(i.receive(20000, 20000, true, &crate::Gpio::new(), SIG, None), [17, 0, 237, 255]);
         }
-        for (off, value) in [(0x28, (24 << 7) | (7 << 13) | (15 << 18)), (0x50, 0x10000), (0x50, 0x10004), (0x50, 0x20003), (0x30, 0)] {
+        for (off, value) in [(0x28, (24 << 7) | (7 << 13) | (15 << 18)), (0x50, 0x10000), (0x50, 0x10004), (0x50, 0x20008), (0x50, 3), (0x30, 0)] {
             let mut i = receiver();
             i.write(off, value);
             assert!(i.receive(20000, 20000, true, &crate::Gpio::new(), SIG, None).is_empty());
         }
+    }
+
+    #[test]
+    fn tdm_repeats_the_stereo_pair_over_the_enabled_slots() {
+        let mut i = receiver();
+        i.write(0x28, (24 << 7) | (15 << 13) | (31 << 18));              // four 16-bit slots
+        i.write(0x50, (3 << 16) | 0xf);
+        assert_eq!(i.rx_rate(), Some(4000));
+        i.rx_input().push(&[[1, 2], [3, 4], [5, 6]]);
+        let take = |i: &mut I2s| i.receive(40000, 40000, true, &crate::Gpio::new(), SIG, None);
+        assert_eq!(take(&mut i), [1, 0, 2, 0, 1, 0, 2, 0]);
+        i.write(0x50, (3 << 16) | 0b0110);                                // inactive slots write nothing
+        assert_eq!(take(&mut i), [4, 0, 3, 0]);
+        i.write(0x20, 4 | (1 << 5));                                      // mono: the first active slot
+        assert_eq!(take(&mut i), [6, 0]);
+        i.write(0x20, 4);
+        i.write(0x50, (15 << 16) | 0xffff);
+        assert_eq!(take(&mut i).len(), 32);
+    }
+
+    #[test]
+    fn duplex_slave_runs_on_the_looped_back_tx_clock() {
+        let mut i = I2s::new(160_000_000);
+        i.write(0x34, (1 << 26) | (2 << 27) | 25);                        // TX: 160 MHz / 25 / 25 / 64 = 4 kHz
+        i.write(0x2c, (24 << 7) | (15 << 13) | (31 << 18));
+        i.write(0x28, (15 << 13) | (31 << 18));                           // RX: no clock of its own
+        i.write(0x50, (3 << 16) | 0xf);
+        i.write(0x20, 4 | (1 << 3) | (1 << 19));
+        i.rx_input().push(&[[7, -1]]);
+        assert_eq!(i.rx_rate(), None, "an external clock is not modelled");
+        assert!(i.receive(40000, 40000, true, &crate::Gpio::new(), SIG, None).is_empty());
+        i.write(0x24, 1 << 27);                                           // SIG_LOOPBACK
+        assert_eq!(i.rx_rate(), Some(4000));
+        assert_eq!(i.receive(40000, 40000, true, &crate::Gpio::new(), SIG, None), [7, 0, 255, 255, 7, 0, 255, 255]);
+        i.write(0x20, 4 | (1 << 3) | (1 << 20) | (1 << 21));              // no slave PDM
+        assert!(i.receive(40000, 40000, true, &crate::Gpio::new(), SIG, None).is_empty());
     }
 
     #[test]

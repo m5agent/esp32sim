@@ -587,9 +587,11 @@ impl Device for ClassicGpio {
 /// `.1` is the autobaud edge count: edges the detector has measured since it was enabled. Latched like the
 /// silicon's counters: it keeps its value after the ROM's receive interrupt has drained the FIFO, and clears when the
 /// detector is disabled. `.2` is set while software has cleared TX_DONE and nothing has been transmitted since.
+/// `.3` holds newly enabled INT_ENA bits: INT_ST shows them, the CPU line not until the bus releases them
+/// (`bus::ENA_HOLD`).
 /// Host bytes that do not fit the 128-byte FIFO wait in the shared `Uart`'s queue (`Uart::host_input_queued`).
 /// (A tuple struct, so existing `uart.0` callers keep working.)
-pub struct ClassicUart(pub Uart, u32, bool);
+pub struct ClassicUart(pub Uart, u32, bool, u32);
 impl ClassicUart {
     const MEM_RX_STATUS: u32 = 0x60;
     // The UART's baud-rate auto-detector, which the mask ROM's download boot depends on. `UartConnCheck` calls
@@ -624,8 +626,11 @@ impl ClassicUart {
         (80_000_000 / baud).saturating_sub(9) as u32
     }
     fn new(layout: UartLayout) -> Self {
-        Self(Uart::new(layout), 0, false)
+        Self(Uart::new(layout), 0, false, 0)
     }
+    /// Keep newly enabled interrupt bits off the CPU line until `release`.
+    pub(crate) fn hold(&mut self, bits: u32) { self.3 |= bits; }
+    pub(crate) fn release(&mut self) { self.3 = 0; }
     /// While the autobaud detector is enabled, received bytes are also what it "measures".
     fn count_edges(&mut self, n: usize) {
         if self.0.read(Self::AUTOBAUD) & 1 != 0 { self.1 = self.1.saturating_add(9 * n as u32).min(1023); }
@@ -641,12 +646,19 @@ impl ClassicUart {
         self.count_edges(data.len());
         self.0.wire_input(data);
     }
-    /// Release queued host bytes at the configured baud. Returns whether any moved.
+    /// Bytes another chip sent on the wire, released at the baud rate by `advance` (`Uart::link_input`).
+    pub fn link_input(&mut self, data: &[u8]) -> usize {
+        let taken = self.0.link_input(data);
+        self.count_edges(taken);
+        taken
+    }
+    /// Release queued host bytes and count the receive timeout at the configured baud. Returns whether the receive
+    /// interrupt level may have changed.
     pub fn advance(&mut self, cycles: u64, cpu_hz: u64) -> bool {
         let baud = self.0.classic_baud();
         self.0.advance(cycles, cpu_hz, baud)
     }
-    /// CPU cycles until the next queued byte is due, for the idle deadline.
+    /// CPU cycles until the next queued byte or the receive timeout is due, for the idle deadline.
     pub fn input_deadline(&self, cpu_hz: u64) -> Option<u64> { self.0.input_deadline(cpu_hz, self.0.classic_baud()) }
 }
 impl std::ops::Deref for ClassicUart {
@@ -678,7 +690,7 @@ impl Device for ClassicUart {
         WriteEffect::NONE
     }
     fn irq_sources(&self) -> u64 {
-        (self.0.int_raw & self.tx_done_mask() & self.0.int_ena != 0) as u64
+        (self.0.int_raw & self.tx_done_mask() & self.0.int_ena & !self.3 != 0) as u64
     }
 }
 
@@ -965,6 +977,8 @@ impl Peripherals {
             autobaud_regs: 0,
             autobaud_clock_hz: 0,
             rs485_conf: None,
+            reg_update_in_id: false, // the classic chip has no UART_REG_UPDATE
+            rx_tout: Some(esp_periph::uart::ToutRegs::ESP32),
         };
         let mut gpio = ClassicGpio::new();
         gpio.gpio.strap = 0x13; // normal SPI-fast-flash boot, with ROM messages enabled
@@ -1257,11 +1271,11 @@ impl Peripherals {
                 irq_changed |= before != i2c.irq();
             }
         }
-        // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
-        // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
-        if self.uart.iter().any(|u| u.has_queued()) {
-            let cpu_hz = self.uart_pace_hz();
-            for uart in self.uart.iter_mut() { irq_changed |= uart.advance(cycles, cpu_hz); }
+        // Pace queued host bytes and count receive timeouts. Only when some UART has either (off the hot path).
+        // `cycles` are in the bus-time domain (`CPU_HZ`): the bus passes `cycles * cpu_scale_half() / 2`, whatever the CPU
+        // clock. (Counting them at the CPU clock ran the UART's line time 6x fast at 40 MHz and 1.5x at 160 MHz.)
+        if self.uart.iter().any(|u| u.needs_time()) {
+            for uart in self.uart.iter_mut() { irq_changed |= uart.advance(cycles, CPU_HZ); }
         }
         // MCPWM counts APB ticks like LEDC and RMT; its cached source follows the tick.
         if self.mcpwm_on {
@@ -1328,13 +1342,25 @@ impl Peripherals {
             *lines = self.dport.cpu_lines(core, &self.with_gpio_sources(core, &all));
         }
     }
-    /// The clock `tick`'s cycles run at for UART pacing (the current CPU clock).
-    fn uart_pace_hz(&self) -> u64 { 480_000_000 / self.cpu_scale_half().max(1) }
-    /// Cycles (of `tick`) until queued host UART input is due, so an idle core is not fast-forwarded past it.
+    /// Cycles (of `tick`) until queued host UART input or a receive timeout is due, so an idle core is not
+    /// fast-forwarded past it.
     pub fn uart_input_deadline(&self) -> Option<u64> {
-        if !self.uart.iter().any(|u| u.has_queued()) { return None; }
-        let hz = self.uart_pace_hz();
+        if !self.uart.iter().any(|u| u.needs_time()) { return None; }
+        let hz = CPU_HZ;
         self.uart.iter().filter_map(|u| u.input_deadline(hz)).min()
+    }
+    /// Whether a device advances with time without a deadline in `cycles_until_timer` (EX274): I2S
+    /// DMA, MCPWM, the Wi-Fi MAC with something on the air side (an image that starts Wi-Fi with no
+    /// network or station attached has nothing to receive), or the RTC watchdog (RTC_CNTL_WDTCONFIG0_REG
+    /// 0x8c, WDT_EN bit 31: IDF v5.5.5 soc/esp32/register/soc/rtc_cntl_reg.h:1615-1618, the same in
+    /// v4.4.8 soc/esp32/include/soc/rtc_cntl_reg.h:1632-1635). An app disables it at start unless
+    /// CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE (IDF v5.5.5 esp_system/startup_funcs.c:180-189,
+    /// v4.4.8 esp_system/startup.c:456-461), which Arduino-ESP32 2.0.17 and 3.3.4 leave unset. The
+    /// M5 fork also schedules I2C FIFO, FRC2 and Bluetooth through cycles_until_timer.
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.mcpwm_on || (self.wifi.clock_enabled && !self.wifi.link.detached())
+            || self.i2s.iter().any(|i2s| i2s.streaming())
+            || self.rtc.0.ram.read(0x8c) & (1 << 31) != 0
     }
     pub fn cycles_until_timer(&self) -> u32 {
         let mut best = self.rtc.next_deadline().map_or(u64::MAX, |t| t.saturating_sub(1) * 1600);
@@ -1519,7 +1545,7 @@ mod tests {
         p.uart[0].host_input(&data);
         assert_eq!(p.uart[0].rx_pending(), 128, "what fits is there at once");
         let mut got = Vec::new();
-        let per_byte = 480_000_000 / p.cpu_scale_half() * 10 / 115_200; // at the clock tick() paces with
+        let per_byte = CPU_HZ * 10 / 115_200; // tick()'s cycles are in the bus-time domain, CPU_HZ
         p.tick(per_byte * 10); // ten byte times pass with the FIFO still full: nothing more can enter
         assert_eq!(p.uart[0].rx_pending(), 128);
         for _ in 0..128 { got.push(p.read32(uart0) as u8); }
@@ -1556,6 +1582,7 @@ mod tests {
         let uart0 = 0x3ff4_0000u32;
         b.write32(uart0 + 0x24, 1).unwrap();
         b.write32(uart0 + 0x0c, 1 | 0x4000).unwrap(); // RXFIFO_FULL and TX_DONE enabled
+        for _ in 0..crate::bus::ENA_HOLD { esp_soc::SocBus::refresh_irq(&mut b); } // past the INT_ENA hold
         b.write32(uart0 + 0x10, 0x4000).unwrap();     // TX_DONE cleared: only RX can hold the line
         esp_soc::SocBus::uart_input(&mut b, 0, b"ab");
         b.write8(uart0, b'Z').unwrap();               // a byte store to the TX FIFO must not pop 'a'
@@ -1987,7 +2014,7 @@ mod tests {
         assert_ne!(p.read32(0x3ff0_00ec) & (1 << SRC_GPIO), 0);
 
         p.write32(0x3ff0_0104 + 4 * SRC_UART0 as u32, 8);
-        p.write32(0x3ff4_000c, 1 << 8);
+        p.write32(0x3ff4_000c, 1 << 0);   // RXFIFO_FULL: a received byte raises it at once (RXFIFO_TOUT waits for the idle line)
         p.uart[0].host_input(b"x");
         assert_ne!(p.cpu_lines(0) & (1 << 8), 0);
 

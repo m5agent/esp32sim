@@ -682,10 +682,7 @@ impl Peripherals {
 
     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
-        let cycle = self.clock.cycles();
-        esp_soc::uart::uart_pin_input_with(&mut self.uart, input, &routes, |uart, data, baud| {
-            uart.wire_input_s3(data, cycle, CPU_HZ, baud);
-        });
+        esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
     }
 
     /// TinyUSB dwc2_type.h puts the data ports on separate 4 KiB pages after the core.
@@ -834,6 +831,8 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0xc0020 && v & (1 << 11) != 0 { self.ledc = Ledc::new(LedcLayout::S3); }
         if addr == PERIPH_BASE + 0xc0020 {
             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
+            // I2C_EXT0_RST / I2C_EXT1_RST: see `I2c::reset`.
+            for (bus, (bit, block)) in [(7, 0x13), (18, 0x27)].into_iter().enumerate() { if v & (1 << bit) != 0 { self.i2c[bus].reset(); self.refresh_optional(block); } }
         }
         // ESP-IDF v5.4.2 ESP32-S3 system_reg.h: PERIP_RST_EN0.TWAI_RST bit 19.
         if addr == 0x600c_0020 && v & (1 << 19) != 0 {

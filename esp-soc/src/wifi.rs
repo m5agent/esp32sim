@@ -963,6 +963,17 @@ impl StationLink {
         data
     }
 
+    /// True with nothing on the air side: no access point, virtual station, network or relay, and
+    /// no frame waiting. `next_rx` then has nothing to deliver and `net_step` nothing to do, at any
+    /// time, so the link keeps no time (EX274). The access point and the virtual station are what
+    /// a native run attaches (`--wifi`, `--wifi-sta`), and the classic chip's test pins both. The
+    /// other terms are belt and braces there: the network comes with an access point, the relay is
+    /// set by the browser, and frames wait in `eth_rx` only from one of those.
+    pub fn detached(&self) -> bool {
+        self.aps.is_empty() && self.sta.is_none() && self.espnow.is_none() && self.net.is_none()
+            && !self.relay && self.eth_rx.is_empty() && self.eth_tx.is_empty()
+    }
+
     /// True while the last received frame's airtime lasts: no frame is due, whatever the ring holds.
     pub fn in_rx_gap(&self, now_us: u64) -> bool { now_us.wrapping_sub(self.last_rx_us) < RX_GAP_US }
 
@@ -975,6 +986,29 @@ impl StationLink {
         self.in_rx_gap(now_us) || (self.sta.as_ref().is_none_or(|s| s.idle_at(now_us))
             && self.aps.iter().all(|ap| ap.idle_at(now_us)) && self.eth_rx.is_empty()
             && self.espnow.as_ref().is_none_or(|peer| !peer.pending()))
+    }
+
+    /// A NAT that is stepped has a flow or a listener (`Nat::engaged`): the host may answer at any
+    /// moment. A bus asks this first, as it is asked in every idle round for as long as that lasts.
+    #[inline]
+    pub fn host_may_answer(&self) -> bool {
+        !self.relay && self.net.as_ref().and_then(|net| net.nat.as_ref()).is_some_and(|nat| nat.engaged())
+    }
+
+    /// The first time (us) the link may have something to do by itself, if the guest sends nothing
+    /// before: a beacon or timer of the access points or the virtual station, or the NAT's next look
+    /// at the host. 0 while a frame waits for the ring, or the host for the guest: a NAT with a flow
+    /// or a `--hostfwd` listener runs on the host's clock, so idle time must not race ahead of it.
+    /// `u64::MAX` when only the guest can start something. It must follow every timer `next_rx` and
+    /// `net_step` have; what is due is still done by the first round that reaches it.
+    pub fn quiet_until(&self) -> u64 {
+        if !self.air { return u64::MAX; }
+        // without a NAT the virtual network only answers what the station sends (`VirtualNet::poll`)
+        let nat = self.net.as_ref().and_then(|net| net.nat.as_ref()).filter(|_| !self.relay);
+        if self.host_may_answer() { return 0; }
+        if !self.eth_rx.is_empty() || !self.eth_tx.is_empty() || self.espnow.is_some() || self.aps.iter().any(|ap| !ap.queue.is_empty()) { return 0; }
+        let nat = nat.map(|_| self.net_polled_us + NET_POLL_US);
+        self.aps.iter().map(|ap| ap.next_beacon_us).chain(self.sta.as_ref().map(|s| s.idle_until())).chain(nat).min().unwrap_or(u64::MAX)
     }
 
     /// The next frame for the station's receive ring, if one is due: the access point's beacons

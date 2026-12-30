@@ -1,7 +1,7 @@
 //! I2C master controller (I2C0/I2C1) and the `I2cDevice` trait the board's bus devices implement.
 //! The controller executes the command list (RSTART/WRITE/READ/STOP/END) written by the driver
 //! after `trans_start`, clocking bytes between the FIFOs and addressed devices, and raises the
-//! NACK / END_DETECT / TRANS_COMPLETE interrupts the IDF `i2c_master` driver waits for.
+//! NACK / END_DETECT / TRANS_COMPLETE / TIME_OUT interrupts the IDF `i2c_master` driver waits for.
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 use std::collections::VecDeque;
@@ -53,6 +53,15 @@ pub trait I2cDevice {
     /// One data byte to the master.
     fn read(&mut self) -> u8;
     fn stop(&mut self) {}
+    /// Nanoseconds the device holds SCL low after the byte just exchanged (address, write or read),
+    /// before the master's next clock. Asked after each of those callbacks by the scheduled controller
+    /// (S3/C3/C6/P4/S31); the classic ESP32 ignores it. Zero keeps the byte schedule.
+    fn stretch_ns(&mut self) -> u64 { 0 }
+    /// Nanoseconds the device holds SCL low after the eighth bit of the byte it just received (address or
+    /// write), before the ACK clock: the SCD30's stretch (Interface Description v1.0 §1.1). The ACK the
+    /// callback returned reaches the master after the hold. Asked after `start`/`write` by the scheduled
+    /// controller, before `stretch_ns`; not after a read, whose ACK is the master's. Zero keeps the byte schedule.
+    fn stretch_before_ack_ns(&mut self) -> u64 { 0 }
 }
 
 const INT_RXFIFO_FULL: u32 = 1 << 0;
@@ -93,6 +102,11 @@ struct Program<const N: usize> {
     nack_stop: bool,
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     external_clock_config: Option<u32>,
+    /// Ticks a device holds SCL low before the next step; `timed_out` when that step is TIME_OUT instead.
+    stretch: u64,
+    timed_out: bool,
+    /// The ACK of the byte just received, held while the device stretches before the ACK clock.
+    held_ack: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,7 +119,7 @@ impl I2c<16> { pub fn new_classic() -> Self { Self::with_slots() } }
 macro_rules! i2c_impl { ($n:literal) => {
 impl I2c<$n> {
     fn with_slots() -> Self {
-        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, nack_stop: false, external_clock_config: None }),
+        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, nack_stop: false, external_clock_config: None, stretch: 0, timed_out: false, held_ack: None }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
               command_index: 0, byte_index: 0 }
     }
@@ -147,6 +161,17 @@ impl I2c<$n> {
         self.devices.clear();
     }
     pub fn has_device(&self, addr: u8) -> bool { self.devices.iter().any(|(attached, _)| *attached == addr) }
+    /// The block's reset line (SYSTEM_PERIP_RST_EN0.I2C_EXT0_RST bit 7, S3 also I2C_EXT1_RST bit 18; IDF
+    /// v5.5.4 system_reg.h S3:446-448 and :512-514, C3:465-467): stops a transaction, including one held
+    /// by a stretching device, and clears registers, FIFOs, commands and interrupts. Attached devices,
+    /// the pin route and an external (PCR) clock stay. Those chips define no SOC_I2C_SUPPORT_HW_FSM_RST
+    /// (soc_caps.h S3:215, C3:201), so i2c_master.c `s_i2c_hw_fsm_reset` (:117-153) pulses this after
+    /// a timeout instead of CTR.FSM_RST, then reprograms the block.
+    pub fn reset(&mut self) {
+        self.idle();
+        self.regs = RegRam::new(); self.tx.clear(); self.rx.clear(); self.int_raw = 0; self.int_ena = 0;
+        self.program.cmd = [0; $n]; self.nack = false; self.command_index = 0; self.byte_index = 0;
+    }
     #[inline(always)]
     pub fn is_active(&self) -> bool { self.remaining.is_some() }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
@@ -192,14 +217,7 @@ impl I2c<$n> {
                 let reset = v & reset_mask != 0;
                 let update_mask = if $n == 16 { 0 } else { 1 << 11 };
                 self.regs.write(off, v & !((1 << 5) | reset_mask | update_mask));
-                if reset {
-                    self.remaining = None;
-                    self.program.recovering = false;
-                    self.program.nack_stop = false;
-                    self.cur.clear();
-                    self.expect_addr = false;
-                    self.nack = false;
-                }
+                if reset { self.idle(); self.nack = false; }
                 if v & update_mask != 0 && !self.is_active() && self.regs.read(0x80) & 1 != 0 {
                     // IDF v5.5.4 ESP32-C6 i2c_reg.h SCL_SP_CONF (0x80)
                     // and i2c_ll_master_clr_bus: latch recovery on CONF_UPGATE.
@@ -242,12 +260,13 @@ impl I2c<$n> {
     // nominal 20 MHz RC clock; this model does not reproduce oscillator calibration.
     fn clock_ticks(&self, cycles: u64) -> u64 {
         let c = self.program.external_clock_config.unwrap_or_else(|| self.regs.read(0x54));
-        let a = u64::from((c >> 8) & 63);
-        let b = u64::from((c >> 14) & 63);
+        let a = u128::from((c >> 8) & 63);
+        let b = u128::from((c >> 14) & 63);
         let denominator = a.max(1);
-        let divisor = (u64::from(c & 255) + 1) * denominator + if a > 0 { b } else { 0 };
+        let divisor = (u128::from(c & 255) + 1) * denominator + if a > 0 { b } else { 0 };
         let hz = if c & (1 << 20) != 0 { 17_500_000 } else { 40_000_000 };
-        (cycles * divisor * 80_000_000).div_ceil(hz * denominator).max(1)
+        // u128: a 2^31-cycle timeout through the largest divider overflows u64 before the division.
+        u64::try_from((u128::from(cycles) * divisor * 80_000_000).div_ceil(hz * denominator)).unwrap_or(u64::MAX).max(1)
     }
 
     // Inferred byte/ACK timing, not measured on hardware. IDF v5.5.4
@@ -284,13 +303,47 @@ impl I2c<$n> {
             }
             _ => 0,
         };
-        self.remaining = Some(if $n == 16 { u64::from(cycles.max(1)) } else { self.clock_ticks(cycles.into()) });
+        let ticks = if $n == 16 { u64::from(cycles.max(1)) } else { self.clock_ticks(cycles.into()) };
+        self.remaining = Some(if $n == 8 && self.program.stretch != 0 { self.stretched(ticks) } else { ticks });
+    }
+
+    // A device holding SCL low delays the next step by the hold. TO.TIME_OUT_VALUE is "2^tout in core
+    // clock cycle" (IDF v5.5.4 i2c_ll.h i2c_ll_set_tout, S3:359-369, C3:351-361, C6:325-335; v4.4.7 S3:309-312,
+    // C3:295-298), enabled by TIME_OUT_EN: bits 4:0 and 5 at 0xc in i2c_reg.h S3:232-247, C6:232-247, C3:177-189
+    // (C3 names the value field I2C_TIME_OUT_REG). The S3/C6 register prose says APB cycles; i2c_ll.h derives
+    // tout from I2C_SCLK half-periods (S3:110-112), which this follows. A hold past the timeout raises
+    // TIME_OUT_INT that many cycles into it; ending the command list there is inferred. A hold before the ACK
+    // replaces the byte's step with the hold (the byte's nine clocks already ran; on the bus the ninth follows
+    // the hold, so the byte still ends `stretch` late) and its SCL-low time began a clock period, ticks / 9, ago.
+    fn stretched(&mut self, ticks: u64) -> u64 {
+        let stretch = std::mem::take(&mut self.program.stretch);
+        let held = self.program.held_ack.is_some();
+        let to = self.regs.read(0x0c);
+        if to & (1 << 5) != 0 {
+            let limit = self.clock_ticks(1 << (to & 31));
+            if stretch > limit { self.program.timed_out = true; return if held { limit.saturating_sub(ticks / 9) } else { limit }; }
+        }
+        if held { stretch } else { ticks.saturating_add(stretch) }
+    }
+
+    /// Longest hold the selected devices ask for after the byte just exchanged, at 80 ticks a microsecond.
+    fn ask_stretch(&mut self) {
+        let mut ns = 0;
+        for &k in &self.cur { ns = ns.max(self.devices[k].1.stretch_ns()); }
+        self.program.stretch = ns.saturating_mul(80).div_ceil(1000);
+    }
+
+    fn idle(&mut self) {
+        self.remaining = None; self.cur.clear(); self.expect_addr = false;
+        self.program.recovering = false; self.program.nack_stop = false; self.program.fifo_wait = None;
+        self.program.stretch = 0; self.program.timed_out = false; self.program.held_ack = None;
     }
 
     fn run(&mut self) {
         if self.is_active() { return; }
         self.nack = false;
         self.program.nack_stop = false;
+        self.program.stretch = 0; self.program.timed_out = false;
         self.transactions += 1;
         self.command_index = 0;
         self.byte_index = 0;
@@ -369,43 +422,54 @@ impl I2c<$n> {
             self.remaining = None;
             return;
         }
+        // The FSM stops where the slave held SCL: no further callbacks, no STOP, command not done.
+        if $n == 8 && self.program.timed_out { self.idle(); self.int_raw |= INT_TIMEOUT; return; }
         let i = usize::from(self.command_index);
         let c = self.program.cmd[i];
         let n = c as u8;
         match self.op() {
             6 => self.expect_addr = true,
             1 if self.byte_index < n => {
-                let b = self.tx.pop_front().unwrap_or(0);
-                if $n == 16 { self.classic_tx_watermark(); }
-                let ack = if self.expect_addr {
-                    self.expect_addr = false;
-                    let addr = b >> 1; let rd = b & 1 != 0;
-                    self.cur.clear();
-                    for (k, (configured, device)) in self.devices.iter_mut().enumerate() {
-                        if (device.pins().is_none() || device.pins() == self.pins) && device.start_address(*configured, addr, rd) {
-                            self.cur.push(k);
+                // The second step of a byte held before its ACK: the device answered when the hold began.
+                let ack = if let Some(ack) = self.program.held_ack.take() { ack } else {
+                    let b = self.tx.pop_front().unwrap_or(0);
+                    if $n == 16 { self.classic_tx_watermark(); }
+                    let mut hold = 0;
+                    let ack = if self.expect_addr {
+                        self.expect_addr = false;
+                        let addr = b >> 1; let rd = b & 1 != 0;
+                        self.cur.clear();
+                        for (k, (configured, device)) in self.devices.iter_mut().enumerate() {
+                            if (device.pins().is_none() || device.pins() == self.pins) && device.start_address(*configured, addr, rd) {
+                                self.cur.push(k);
+                                if $n == 8 { hold = hold.max(device.stretch_before_ack_ns()); }
+                            }
                         }
-                    }
-                    if self.log { eprintln!("[i2c] start addr {addr:#04x} read={rd}"); }
-                    !self.cur.is_empty()
-                } else {
-                    if self.log { eprintln!("[i2c]   write {b:#04x}"); }
-                    let mut ack = false;
-                    for &k in &self.cur {
-                        if let Some(target) = self.devices[k].1.requested_address(b) {
-                            let segment = self.devices[k].1.address_segment();
-                            let occupied = self.devices.iter().enumerate().any(|(index, (configured, device))| {
-                                index != k
-                                    && (device.pins().is_none() || device.pins() == self.pins)
-                                    && segment.shares_bus(device.address_segment())
-                                    && device.address(*configured) == target
-                            });
-                            if occupied { continue; }
+                        if self.log { eprintln!("[i2c] start addr {addr:#04x} read={rd}"); }
+                        !self.cur.is_empty()
+                    } else {
+                        if self.log { eprintln!("[i2c]   write {b:#04x}"); }
+                        let mut ack = false;
+                        for &k in &self.cur {
+                            if let Some(target) = self.devices[k].1.requested_address(b) {
+                                let segment = self.devices[k].1.address_segment();
+                                let occupied = self.devices.iter().enumerate().any(|(index, (configured, device))| {
+                                    index != k
+                                        && (device.pins().is_none() || device.pins() == self.pins)
+                                        && segment.shares_bus(device.address_segment())
+                                        && device.address(*configured) == target
+                                });
+                                if occupied { continue; }
+                            }
+                            let (addr, device) = &mut self.devices[k];
+                            ack |= device.write(b);
+                            *addr = device.address(*addr);
+                            if $n == 8 { hold = hold.max(device.stretch_before_ack_ns()); }
                         }
-                        let (addr, device) = &mut self.devices[k];
-                        ack |= device.write(b);
-                        *addr = device.address(*addr);
-                    }
+                        ack
+                    };
+                    // The longest hold wins, as for `stretch_ns`; `stretch` is zero here (`schedule` took it).
+                    if hold != 0 { self.program.stretch = hold.saturating_mul(80).div_ceil(1000); self.program.held_ack = Some(ack); return; }
                     ack
                 };
                 if !ack && c & (1 << 8) != 0 {
@@ -418,6 +482,7 @@ impl I2c<$n> {
                     self.program.nack_stop = true;
                     return;
                 }
+                if $n == 8 { self.ask_stretch(); }
                 self.byte_index += 1;
                 if self.byte_index < n { return; }
             }
@@ -429,6 +494,7 @@ impl I2c<$n> {
                 if $n == 16 && self.rx.len() as u32 >= (self.regs.read(0x18) & 31).max(1) {
                     self.int_raw |= INT_RXFIFO_FULL;
                 }
+                if $n == 8 { self.ask_stretch(); }
                 self.byte_index += 1;
                 if self.byte_index < n { return; }
             }
@@ -622,5 +688,359 @@ mod tests {
         modern.advance(u64::MAX);
         assert_eq!(modern.read(0x94), 3 << 11);
         assert_ne!(modern.int_raw & INT_TRANS_COMPLETE, 0);
+    }
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    /// Answers 0xa5, NACKs 0xee, logs start (0x100 | read), written bytes, reads (0x200) and stop (0x300), and
+    /// after each exchanged byte holds SCL low for the next planned time (`pre`: before the ACK).
+    struct Stretcher { plan: VecDeque<u64>, log: Rc<RefCell<Vec<u32>>>, pre: VecDeque<u64> }
+    impl I2cDevice for Stretcher {
+        fn start(&mut self, read: bool) -> bool { self.log.borrow_mut().push(0x100 | read as u32); true }
+        fn write(&mut self, b: u8) -> bool { self.log.borrow_mut().push(b.into()); b != 0xee }
+        fn read(&mut self) -> u8 { self.log.borrow_mut().push(0x200); 0xa5 }
+        fn stop(&mut self) { self.log.borrow_mut().push(0x300); }
+        fn stretch_ns(&mut self) -> u64 { self.plan.pop_front().unwrap_or(0) }
+        fn stretch_before_ack_ns(&mut self) -> u64 { self.pre.pop_front().unwrap_or(0) }
+    }
+    // 40 MHz XTAL, divider 1: 2 ticks a cycle. RSTART/STOP 199 + 199 + 2 cycles; a byte 9 x (199 + 1 + 200).
+    const RSTART: u64 = 800; const BYTE: u64 = 7200; const STOP: u64 = 800; const BIT: u64 = BYTE / 9;
+    const READ_ONE: [u32; 4] = [6 << 11, (1 << 11) | (1 << 8) | 1, (3 << 11) | 1, 2 << 11];
+    const WRITE_TWO: [u32; 3] = [6 << 11, (1 << 11) | (1 << 8) | 3, 2 << 11];
+    fn bus(plan: &[u64], to: Option<u32>) -> (I2c, Rc<RefCell<Vec<u32>>>) { held_bus(&[], plan, to) }
+    fn held_bus(pre: &[u64], plan: &[u64], to: Option<u32>) -> (I2c, Rc<RefCell<Vec<u32>>>) {
+        let mut i = I2c::new();
+        timing(&mut i);
+        if let Some(to) = to { i.write(0x0c, to); }
+        let log = Rc::default();
+        i.attach(0x42, Box::new(Stretcher { plan: plan.iter().copied().collect(), log: Rc::clone(&log), pre: pre.iter().copied().collect() }));
+        (i, log)
+    }
+    fn timing(i: &mut I2c) {
+        for (off, value) in [(0, 199), (0x38, 200), (0x40, 199), (0x44, 199), (0x48, 199), (0x4c, 199)] { i.write(off, value); }
+    }
+    fn start(i: &mut I2c, tx: &[u8], cmds: &[u32]) {
+        for &b in tx { i.write(0x1c, b.into()); }
+        for (n, &cmd) in cmds.iter().enumerate() { i.write(0x58 + 4 * n as u32, cmd); }
+        i.write(4, 1 << 5);
+    }
+    fn rx_count(i: &mut I2c) -> u32 { i.read(8) >> 8 & 63 }
+
+    #[test]
+    fn non_stretching_device_keeps_byte_deadlines_and_interrupts() {
+        let (mut i, log) = bus(&[], Some((1 << 5) | 20));
+        start(&mut i, &[0x85], &READ_ONE);
+        assert_eq!(i.next_deadline(), Some(RSTART));
+        i.advance(RSTART);
+        assert_eq!(i.next_deadline(), Some(BYTE));
+        i.advance(2 * BYTE - 1);
+        assert_eq!(rx_count(&mut i), 0);
+        i.advance(1);
+        assert_eq!(i.read(0x1c), 0xa5);
+        i.advance(STOP - 1);
+        assert_eq!(i.int_raw, 0);
+        i.advance(1);
+        assert_eq!((i.int_raw, i.is_active()), (INT_TRANS_COMPLETE, false));
+        assert_eq!(*log.borrow(), [0x101, 0x200, 0x300]);
+    }
+
+    #[test]
+    fn stretch_after_address_delays_the_read_by_its_length() {
+        let (mut i, log) = bus(&[100_000], None);
+        start(&mut i, &[0x85], &READ_ONE);
+        // 100 us at 80 ticks a microsecond.
+        i.advance(RSTART + BYTE + 8000 + BYTE - 1);
+        assert_eq!((rx_count(&mut i), log.borrow().clone()), (0, vec![0x101]));
+        i.advance(1);
+        assert_eq!(i.read(0x1c), 0xa5);
+        i.advance(STOP);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+        assert_eq!(i.read(8) & 1, 1, "address ACKed");
+        assert_eq!(*log.borrow(), [0x101, 0x200, 0x300]);
+    }
+
+    #[test]
+    fn stretch_after_a_data_byte_delays_the_next_byte_and_keeps_acks() {
+        let (mut i, log) = bus(&[0, 50_000], None);
+        start(&mut i, &[0x84, 0x10, 0x20], &WRITE_TWO);
+        i.advance(RSTART + 2 * BYTE + 4000 + BYTE - 1);
+        assert_eq!(*log.borrow(), [0x100, 0x10]);
+        i.advance(1);
+        assert_eq!(*log.borrow(), [0x100, 0x10, 0x20]);
+        i.advance(STOP - 1);
+        assert_eq!(i.int_raw, 0);
+        i.advance(1);
+        assert_eq!((i.int_raw, i.read(8) & 1), (INT_TRANS_COMPLETE, 1));
+        assert_eq!(*log.borrow(), [0x100, 0x10, 0x20, 0x300]);
+    }
+
+    #[test]
+    fn stretch_within_the_timeout_completes() {
+        // TO = 20: 2^20 cycles = 2^21 ticks (26 ms); 1 ms = 80_000 ticks.
+        let (mut i, _) = bus(&[1_000_000], Some((1 << 5) | 20));
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + 2 * BYTE + 80_000 + STOP - 1);
+        assert_eq!(i.int_raw, 0);
+        i.advance(1);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+    }
+
+    #[test]
+    fn stretch_with_timeout_disabled_waits_for_the_device() {
+        let (mut i, _) = bus(&[30_000_000], Some(20));
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + 2 * BYTE + 2_400_000 + STOP - 1);
+        assert_eq!(i.int_raw, 0);
+        i.advance(1);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+    }
+
+    #[test]
+    fn stretch_beyond_the_timeout_raises_time_out_and_idles_the_fsm() {
+        let (mut i, log) = bus(&[30_000_000], Some((1 << 5) | 20));
+        i.write(0x28, INT_TIMEOUT);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + BYTE + (1 << 21) - 1);
+        assert_eq!((i.int_raw, i.is_active()), (0, true));
+        i.advance(1);
+        assert_eq!((i.int_raw, i.irq(), i.is_active()), (INT_TIMEOUT, true, false));
+        assert_eq!(i.read(8) >> 4 & 1, 0, "bus not busy");
+        assert_eq!(rx_count(&mut i), 0);
+        assert_eq!(i.read(0x60) >> 31, 0, "read command not done");
+        i.advance(u64::MAX);
+        assert_eq!(*log.borrow(), [0x101], "no read, no STOP");
+        // The driver clears the interrupt, resets the FSM and retries; the device has stopped stretching.
+        i.write(0x24, INT_TIMEOUT);
+        i.write(4, 1 << 10);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + 2 * BYTE + STOP);
+        assert_eq!((i.int_raw, i.read(0x1c)), (INT_TRANS_COMPLETE, 0xa5));
+    }
+
+    #[test]
+    fn fsm_reset_drops_a_pending_stretch_and_timeout() {
+        let (mut i, _) = bus(&[30_000_000], Some((1 << 5) | 20));
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + BYTE);
+        i.write(4, 1 << 10);
+        assert!(!i.is_active());
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + 2 * BYTE + STOP);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+    }
+
+    #[test]
+    fn extreme_guest_timeout_divider_and_stretch_do_not_panic() {
+        let (mut i, _) = bus(&[u64::MAX], Some(u32::MAX));
+        i.write(0x54, u32::MAX);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(u64::MAX);
+        assert_eq!(i.int_raw, INT_TIMEOUT);
+        let (mut i, _) = bus(&[u64::MAX, u64::MAX], None);
+        i.write(0x54, u32::MAX);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(u64::MAX);
+        i.advance(u64::MAX);
+        // Before the ACK: the shortest timeout, under one bit of the slowest clock, and no timeout.
+        for (to, clk) in [(Some(u32::MAX), u32::MAX), (Some(1 << 5), u32::MAX), (Some(1 << 5), 0), (None, u32::MAX)] {
+            let (mut i, _) = held_bus(&[u64::MAX; 3], &[u64::MAX; 3], to);
+            i.write(0x54, clk);
+            start(&mut i, &[0x84, 0x10, 0x20], &WRITE_TWO);
+            for _ in 0..8 { i.advance(u64::MAX); }
+        }
+    }
+
+    #[test]
+    fn classic_controller_ignores_stretch() {
+        let mut i = I2c::new_classic();
+        let log = Rc::default();
+        i.attach(0x42, Box::new(Stretcher { plan: [u64::MAX; 4].into(), log: Rc::clone(&log), pre: [u64::MAX; 4].into() }));
+        i.write(0x0c, (1 << 5) | 1);
+        i.write(0x1c, 0x85);
+        for (n, cmd) in [0, (1 << 11) | (1 << 8) | 1, (2 << 11) | 1, 3 << 11].into_iter().enumerate() { i.write(0x58 + 4 * n as u32, cmd); }
+        i.write(4, 1 << 5);
+        assert_eq!((i.int_raw, i.read(0x1c)), (INT_TRANS_START | INT_TRANS_COMPLETE | INT_TXFIFO_EMPTY | INT_RXFIFO_FULL, 0xa5));
+        assert_eq!(*log.borrow(), [0x101, 0x200, 0x300]);
+    }
+
+    #[test]
+    fn scl_reset_pulses_self_clear() {
+        let mut i = I2c::new();
+        i.write(0x80, (9 << 1) | 1);
+        i.write(4, 1 << 11); // CONF_UPGATE latches the programmed recovery clocks.
+        i.advance(u64::MAX);
+        assert_eq!(i.read(0x80), 9 << 1);
+    }
+
+    /// The S3/C3 recovery from a timeout: the block's reset line, not FSM_RST, ends a hold.
+    #[test]
+    fn block_reset_ends_a_hold_and_a_retry_completes() {
+        let (mut i, log) = bus(&[30_000_000], Some((1 << 5) | 20));
+        i.write(0x28, INT_TIMEOUT);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + BYTE + 1000);
+        assert!(i.is_active(), "held");
+        i.reset();
+        assert_eq!((i.is_active(), i.read(8), i.int_raw, i.int_ena, i.read(0x0c), i.read(0x5c)), (false, 1, 0, 0, 0, 0), "idle, FIFOs empty, registers cleared");
+        // The driver reprograms the block and retries; the device has stopped stretching.
+        timing(&mut i);
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + 2 * BYTE + STOP);
+        assert_eq!((i.int_raw, i.read(0x1c), rx_count(&mut i)), (INT_TRANS_COMPLETE, 0xa5, 0));
+        i.advance(u64::MAX);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+        assert_eq!(*log.borrow(), [0x101, 0x101, 0x200, 0x300], "the held transaction never resumes");
+    }
+
+    /// Two devices answer 0x42; the bus waits for the one holding SCL longest, in either attach order.
+    #[test]
+    fn longest_hold_of_two_devices_on_one_address_wins() {
+        struct Alias(Stretcher);
+        impl I2cDevice for Alias {
+            fn address(&self, _: u8) -> u8 { 0x42 }
+            fn start(&mut self, read: bool) -> bool { self.0.start(read) }
+            fn write(&mut self, b: u8) -> bool { self.0.write(b) }
+            fn read(&mut self) -> u8 { self.0.read() }
+            fn stretch_ns(&mut self) -> u64 { self.0.stretch_ns() }
+            fn stretch_before_ack_ns(&mut self) -> u64 { self.0.stretch_before_ack_ns() }
+        }
+        for (before_ack, plan) in [(false, [300_000, 100_000]), (false, [100_000, 300_000]), (true, [300_000, 100_000]), (true, [100_000, 300_000])] {
+            let (first, second) = if before_ack { (&[][..], &[plan[1]][..]) } else { (&[plan[1]][..], &[][..]) };
+            let (mut i, log) = if before_ack { held_bus(&[plan[0]], &[], None) } else { bus(&[plan[0]], None) };
+            i.attach(0x43, Box::new(Alias(Stretcher { plan: first.iter().copied().collect(), log: Rc::clone(&log), pre: second.iter().copied().collect() })));
+            start(&mut i, &[0x85], &READ_ONE);
+            // 300 us at 80 ticks a microsecond.
+            i.advance(RSTART + BYTE + 24_000 + BYTE - 1);
+            assert_eq!(rx_count(&mut i), 0, "{plan:?}");
+            i.advance(1);
+            assert_eq!(rx_count(&mut i), 1, "{plan:?}");
+            assert_eq!(*log.borrow(), [0x101, 0x101, 0x200, 0x200]);
+        }
+        // Before a write data byte's ACK: the second data byte waits for the longer hold.
+        for plan in [[300_000, 100_000], [100_000, 300_000]] {
+            let (mut i, log) = held_bus(&[0, plan[0]], &[], None);
+            i.attach(0x43, Box::new(Alias(Stretcher { plan: [].into(), log: Rc::clone(&log), pre: [0, plan[1]].into() })));
+            start(&mut i, &[0x84, 0x10, 0x20], &WRITE_TWO);
+            i.advance(RSTART + 2 * BYTE + 24_000 + BYTE - 1);
+            assert_eq!(log.borrow().len(), 4, "{plan:?}");
+            i.advance(1);
+            assert_eq!(*log.borrow(), [0x100, 0x100, 0x10, 0x10, 0x20, 0x20], "{plan:?}");
+        }
+    }
+
+    /// The SCD30 case: the slave holds SCL after the address byte's eighth bit; its ACK, and the read, follow the hold.
+    #[test]
+    fn hold_before_ack_on_the_address_byte_delays_the_ack() {
+        // A second planned hold would delay the read byte if a read's ACK were held too.
+        let (mut i, log) = held_bus(&[100_000, 100_000], &[], Some((1 << 5) | 20));
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + BYTE);
+        assert_eq!((log.borrow().clone(), i.is_active(), i.read(0x5c) >> 31), (vec![0x101], true, 0), "address seen, ACK held");
+        // 100 us at 80 ticks a microsecond, before the ACK clock; the byte then completes.
+        i.advance(8000 + BYTE - 1);
+        assert_eq!((rx_count(&mut i), i.read(0x5c) >> 31), (0, 1));
+        i.advance(1);
+        assert_eq!(i.read(0x1c), 0xa5);
+        i.advance(STOP - 1);
+        assert_eq!(i.int_raw, 0);
+        i.advance(1);
+        assert_eq!((i.int_raw, i.read(8) & 1), (INT_TRANS_COMPLETE, 1));
+        assert_eq!(*log.borrow(), [0x101, 0x200, 0x300]);
+    }
+
+    #[test]
+    fn hold_before_ack_on_a_write_byte_completes_within_the_timeout() {
+        // TO = 20: 2^21 ticks (26 ms); 1 ms = 80_000 ticks held before the first data byte's ACK.
+        let (mut i, log) = held_bus(&[0, 1_000_000], &[], Some((1 << 5) | 20));
+        start(&mut i, &[0x84, 0x10, 0x20], &WRITE_TWO);
+        i.advance(RSTART + 2 * BYTE + 80_000 + BYTE - 1);
+        assert_eq!((log.borrow().clone(), i.int_raw), (vec![0x100, 0x10], 0));
+        i.advance(1);
+        assert_eq!(*log.borrow(), [0x100, 0x10, 0x20]);
+        i.advance(STOP);
+        assert_eq!((i.int_raw, i.read(8) & 1), (INT_TRANS_COMPLETE, 1));
+        assert_eq!(*log.borrow(), [0x100, 0x10, 0x20, 0x300]);
+    }
+
+    /// A NACK the device decided on reaches the master after the hold, not before.
+    #[test]
+    fn nack_after_a_hold_before_ack_arrives_when_the_hold_ends() {
+        let (mut i, log) = held_bus(&[0, 50_000], &[], None);
+        start(&mut i, &[0x84, 0xee, 0x20], &WRITE_TWO);
+        i.advance(RSTART + 2 * BYTE + 4000 - 1);
+        assert_eq!((i.int_raw, i.is_active()), (0, true));
+        i.advance(1);
+        assert_eq!((i.int_raw, i.is_active(), i.read(8) & 1), (INT_NACK, true, 0));
+        assert_eq!(*log.borrow(), [0x100, 0xee]);
+        // A checked NACK still generates the STOP at the programmed deadline.
+        i.advance(STOP - 1);
+        assert_eq!(i.int_raw, INT_NACK);
+        i.advance(1);
+        assert_eq!((i.int_raw, i.is_active()), (INT_NACK | INT_TRANS_COMPLETE, false));
+        assert_eq!(*log.borrow(), [0x100, 0xee, 0x300]);
+    }
+
+    /// TIME_OUT_INT fires 2^tout cycles after SCL went low at the eighth bit; no ACK, NACK or further callback.
+    #[test]
+    fn hold_before_ack_beyond_the_timeout_raises_time_out_and_idles() {
+        for (pre, tx, cmds, done_at, held) in [
+            (&[30_000_000][..], &[0x85][..], &READ_ONE[..], RSTART + BYTE, vec![0x101]),
+            (&[0, 30_000_000][..], &[0x84, 0x10, 0x20][..], &WRITE_TWO[..], RSTART + 2 * BYTE, vec![0x100, 0x10]),
+        ] {
+            let (mut i, log) = held_bus(pre, &[], Some((1 << 5) | 20));
+            i.write(0x28, INT_TIMEOUT);
+            start(&mut i, tx, cmds);
+            i.advance(done_at - BIT + (1 << 21) - 1);
+            assert_eq!((i.int_raw, i.is_active()), (0, true));
+            i.advance(1);
+            assert_eq!((i.int_raw, i.irq(), i.is_active(), i.read(8) >> 4 & 1), (INT_TIMEOUT, true, false, 0), "{held:x?}");
+            assert_eq!(i.read(0x5c) >> 31, 0, "write command not done");
+            i.advance(u64::MAX);
+            assert_eq!(*log.borrow(), held, "no further byte, no STOP");
+            // The driver clears the interrupt, resets the FSM and FIFOs and retries; the device has stopped stretching.
+            i.write(0x24, INT_TIMEOUT);
+            i.write(4, 1 << 10);
+            i.write(0x18, 3 << 12);
+            start(&mut i, &[0x85], &READ_ONE);
+            i.advance(RSTART + 2 * BYTE + STOP);
+            assert_eq!((i.int_raw, i.read(0x1c)), (INT_TRANS_COMPLETE, 0xa5));
+        }
+    }
+
+    /// FSM_RST (C6/P4/S31) or the block reset (S3/C3) during the hold drops the held ACK: the retry's address
+    /// byte reaches the device and the old transaction never resumes.
+    #[test]
+    fn fsm_or_block_reset_during_a_hold_before_ack_ends_it() {
+        for block in [false, true] {
+            let (mut i, log) = held_bus(&[30_000_000], &[], Some((1 << 5) | 20));
+            start(&mut i, &[0x85], &READ_ONE);
+            i.advance(RSTART + BYTE + 1000);
+            assert!(i.is_active(), "held");
+            if block { i.reset(); timing(&mut i); } else { i.write(4, 1 << 10); }
+            assert!(!i.is_active());
+            start(&mut i, &[0x85], &READ_ONE);
+            i.advance(RSTART + 2 * BYTE + STOP);
+            assert_eq!((i.int_raw, i.read(0x1c), rx_count(&mut i)), (INT_TRANS_COMPLETE, 0xa5, 0), "block reset {block}");
+            i.advance(u64::MAX);
+            assert_eq!(*log.borrow(), [0x101, 0x101, 0x200, 0x300], "block reset {block}");
+        }
+    }
+
+    /// Holds before and after one ACK add up; the timeout applies to each SCL-low period on its own.
+    #[test]
+    fn holds_before_and_after_one_ack_add_up() {
+        // TO = 13: 2^14 ticks (205 us); each hold is 150 us (12_000 ticks), together 300 us.
+        let (mut i, log) = held_bus(&[150_000], &[150_000], Some((1 << 5) | 13));
+        start(&mut i, &[0x85], &READ_ONE);
+        i.advance(RSTART + BYTE + 24_000 + BYTE - 1);
+        assert_eq!((rx_count(&mut i), i.int_raw), (0, 0));
+        i.advance(1);
+        assert_eq!(i.read(0x1c), 0xa5);
+        i.advance(STOP);
+        assert_eq!(i.int_raw, INT_TRANS_COMPLETE);
+        assert_eq!(*log.borrow(), [0x101, 0x200, 0x300]);
     }
 }

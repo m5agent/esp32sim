@@ -83,6 +83,15 @@ Binary frame type 6 carries a PCM16 WAV up to 2 MiB into the board's I2S
 microphone input. The reply confirms the source was loaded. The guest still
 must configure and start the I2S receiver.
 
+Binary frame type 7 streams live PCM to an I2S controller. The header after the type
+byte contains the controller index (u8), the channel count (u8, 1 or 2) and the
+sample rate (u32le, 8000–96000 Hz). Send complete signed 16-bit little-endian
+frames, up to 64 KiB per message including the header. Mono feeds both channels.
+Only the newest 32 messages wait for the emulator. Playback uses zero-order hold,
+starts after 60 ms of buffered audio and retains up to 240 ms. Valid input replaces
+the controller's WAV or tone. Use a WAV for repeatable tests. The stock UI does
+not request microphone access or send this message.
+
 ## Sending is never blocking
 
 Each client has a writer thread with a bounded queue; when a tab is frozen or slow, frames

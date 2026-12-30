@@ -104,6 +104,7 @@ with `ESP32SIM_ROM_DIR`, and a FAT32 image with `CORE_SD_SEED`.
 | `--inject DATA`, `--inject-on TEXT` (both repeatable) | DATA into UART0's receive FIFO, with `\n`, `\r`, `\t`, `\\` and `\xNN` (00 to 7f) for control characters. The first `--inject-on` pairs with the first `--inject`, and so on, and holds it back until UART0 has printed TEXT; an `--inject` left without a trigger goes in at the start. They are action-script steps (`waituart0` without a timeout, then `uart0`), so the triggered pairs form one chain: each trigger is looked for after the previous payload went in, as the prompts of a dialogue come in turn. `--inject-on` is not available with `--script`, whose actions its waits would hold back: put `waituart0` and `uart0` lines in the script instead; a plain `--inject` goes in at the start alongside the script. TEXT is taken as written |
 | `--uart-tcp HOST:PORT` | UART0's bytes both ways over a TCP socket, raw, to one client at a time: esptool and espefuse connect with `--port socket://HOST:PORT` (below). Port 0 picks a free port; the address is printed as `[emu] UART0 on tcp ...`. A second client waits until the first closes; without a client UART0's output is dropped. UART0 no longer goes to stdout, the USB-Serial/JTAG console still does. Implies `--realtime`, whose pacing step polls the socket |
 | `--uart1-tcp HOST:PORT` | the same for UART1: a host script plays a serial device (a GPS, a modem) wired to the firmware's UART1, while UART0 stays on stdout (checked with IDF's `peripherals/uart/uart_echo` on the C3) |
+| `--uart1-link listen:HOST:PORT\|connect:HOST:PORT` | Connect two emulators over UART1 in 1 ms slices. Use loopback on a trusted host. The socket has no authentication. Port 0 selects a free listening port. Each guest receives at its configured line rate. Unavailable with `--service-fd`, `--uart1-tcp`, `--usb-host`, `--cooja` or `--coproc`. |
 | `--console usb\|uart0\|both\|all\|none`, `--console-prefix` | which consoles to print |
 | `--realtime` | pace to wall time without the UI. Standalone CLI runs without this mode advance as fast as the host can execute. |
 | `--web PORT [--web-dir DIR]` | browser UI (implies real time). With `--wifi` the page gets a Network panel: the station's Ethernet frames live (time, ↑ sent / ↓ received, a dissection summary from [dpkt-js](https://www.npmjs.com/package/dpkt-js) 0.1.0, vendored under web/vendor/dpkt-js and loaded when the panel is first opened or a row clicked; until then, length and hex), a filter, pause, clear, the dissection tree of a clicked frame and a pcap download of the frames the page received. They arrive as binary WebSocket messages `[5][dir: 0 sent, 1 received][emulated µs, u64 LE][frame]`, only while a page is connected; at most 512 frames or 1 MiB wait between pushes, the rest are dropped |
@@ -582,13 +583,23 @@ applies a touch at time zero. `adc` and `adcwave` also support classic ADC pads.
 
 ## I2S microphone input
 
-Standard I2S RX supports 16/24/32-bit mono or stereo on S3 controllers 0/1,
-C3/C6 controller 0 and S31 controllers 0/1 (through the AHB-GDMA, also as the
-full-duplex slave RX that runs on the TX clock, as ESP-IDF sets it up when TX and
-RX share a port). S3 controller 0 also accepts PDM-to-PCM RX at 16 bits.
+Standard I2S RX supports 16/24/32-bit mono or stereo, and TDM RX up to 16 slots (the S3, C3 and C6
+allow 128 bits in a frame, `I2S_LL_SLOT_FRAME_BIT_MAX` in IDF v5.5.4's `i2s_ll.h`: 8 slots of 16 bits), on
+S3 controllers 0/1, C3/C6 controller 0 and S31 controllers 0/1 (through the AHB-GDMA).
+S3, C3 and S31 also run the full-duplex slave RX on the TX clock, as ESP-IDF sets it
+up when TX and RX share a port. S3 controller 0 also accepts PDM-to-PCM RX at 16 bits.
 `--i2s-tone 0:1000:0.5` supplies a continuous 1 kHz sine at half full scale;
 `--mic-wav 0:speech.wav` plays a recording once; omit both for silence. The
 source survives software resets.
+
+For generic TDM input the stereo pair repeats over the slots: left on slots 0, 2, 4..., right on 1, 3, 5....
+An ES7210 sends MIC1, MIC3, MIC2, MIC4 in slots 0 to 3, so on a board that wires the
+speaker reference to MIC3 the left channel is the voice and the right one the echo
+reference. Give such a board a stereo file with a silent right channel: a mono file
+puts the voice on the reference too, and the echo canceller removes it.
+On Tab5 the ES7210 model keeps four independent ADC lanes in MIC1, MIC3, MIC2, MIC4
+order. Mono or stereo input there uses MIC1 and MIC2, with MIC3 and MIC4 silent.
+A four-channel recording retains the individual samples in wire order.
 
 Rust hosts use `SocBus::i2s_input(port)` to access `PcmInput`. `push(&[[left, right]])`
 queues signed 16-bit stereo frames at the firmware's programmed sample rate.
@@ -603,7 +614,7 @@ pads each sample to 4 bytes. An unprogrammed RX_EOF_NUM uses the hardware reset 
 
 Input attaches to a controller at the PCM/DMA boundary. It does not simulate GPIO
 wiring, serial bit timing, or PDM filter response. Raw PDM, external slave clocks,
-more than two slots, companding, and reversed bit/byte order are unsupported.
+companding, and reversed bit/byte order are unsupported.
 C3/C6 and S3 controller 1 have no hardware PDM-to-PCM converter, so their raw PDM
 mode does not consume this PCM source. Existing I2S TX capture is unchanged.
 

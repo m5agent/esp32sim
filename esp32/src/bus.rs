@@ -42,14 +42,14 @@ pub const DBUS_LOW: u32 = 0x3f40_0000;
 pub const DBUS_HIGH: u32 = 0x3f80_0000;
 pub const IBUS_LOW: u32 = 0x400d_0000;
 pub const IBUS_HIGH: u32 = 0x4040_0000;
-const RTC_FAST_D: u32 = 0x3ff8_0000;
-const RTC_FAST_I: u32 = 0x400c_0000;
+pub(crate) const RTC_FAST_D: u32 = 0x3ff8_0000;
+pub(crate) const RTC_FAST_I: u32 = 0x400c_0000;
 const RTC_SLOW: u32 = 0x5000_0000;
 // DPORT cache-MMU tables: 64 KiB flash pages, bit 8 marks an invalid entry.
 const MMU_PRO: u32 = 0x3ff1_0000;
 const MMU_APP: u32 = 0x3ff1_2000;
 const MMU_INVALID: u32 = 1 << 8;
-const PAGE: usize = 0x1_0000;
+pub(crate) const PAGE: usize = 0x1_0000;
 const WDEV_RND: u32 = 0x3ff7_5144;
 
 fn merge(old: u32, value: u32, addr: u32, size: u32) -> u32 {
@@ -75,7 +75,12 @@ pub struct SocBus {
     pub irq_dirty: bool,
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
-    page_ver: Vec<u32>,
+    pub(crate) page_ver: Vec<u32>,
+    /// What compiled code reaches without a helper (`fast_mem.rs`). It holds pointers into the memory buffers above:
+    /// replace the flash only with `set_flash_size`, and the others not at all. Change a flash entry of `mmu[0]` only
+    /// by a register write, which publishes the page again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fast_map: crate::fast_mem::FastMap,
     // Preserve the half reference tick at 160 MHz across batches/clock changes.
     pub(crate) clock_half: u64,
     pub(crate) pins_active: bool,
@@ -86,11 +91,28 @@ pub struct SocBus {
     pub(crate) board_power: Option<bool>,
     // One allocation shared by CPU translation and the command adapter (no flat CPU window).
     pub(crate) psram: Vec<u8>,
+    /// Line re-derivations left before newly enabled UART interrupt bits reach the core (see `periph_write`).
+    pub(crate) ena_hold: u8,
 }
+
+/// Re-derivations of the interrupt lines (`refresh_irq`) a newly enabled UART interrupt waits for. The first is the
+/// boundary of the writing step itself. While the hold lasts the lines stay dirty, so the interpreter re-derives them
+/// after every instruction and the native JIT at the next load, store or block end; a scheduling-round boundary inside
+/// the hold uses up two or three re-derivations without an instruction. (Device ticks, which the other chips'
+/// `EnaLatency` counts, come only at the end of a round, up to a whole quantum later.) On two ESP32-D0WDQ6 v1.0 boards
+/// the interrupt arrives 8 or 9 instructions after the INT_ENA store at 40 and 80 MHz, 12 to 15 at 160 and 240 MHz
+/// (upstream #440, docs/evidence/classic-uart-int-ena-latency). On the same probe nine re-derivations give 8 or 9 in most runs at
+/// every clock, fewer where a round boundary falls inside the hold: down to 6 with `run`, 2 with `run_until_cycle`,
+/// which bounds rounds by `next_deadline`. The count is shared by the three UARTs (an enable on one restarts it, and
+/// the release frees every held bit) and by the two cores: while it lasts a busy core 1 also re-derives after every
+/// instruction, so if core 0's enabling store ends its quantum, core 1 can use up the hold and core 0 takes the
+/// interrupt at its next instruction, as without the hold. The download ROM holds core 1 in reset.
+pub const ENA_HOLD: u8 = 9;
 
 impl SocBus {
     pub fn new(flash_size: usize, mac: [u8; 6]) -> Self {
-        Self {
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut bus = Self {
             dram: vec![0; (DRAM_HIGH - ROM_DRAM_LOW) as usize],
             iram: vec![0; (IRAM_HIGH - IRAM_LOW) as usize],
             cache_ram: vec![0; 0x1_0000],
@@ -110,13 +132,19 @@ impl SocBus {
             debug: Default::default(),
             rwbt_reported: false,
             page_ver: vec![0; 0x10021],
+            #[cfg(not(target_arch = "wasm32"))]
+            fast_map: crate::fast_mem::FastMap::new(),
             clock_half: 0,
             pins_active: false,
             ble: Default::default(),
+            ena_hold: 0,
             deep_sleep: false, light_sleep: false,
             board_power: None,
             psram: Vec::new(),
-        }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        bus.publish_memory();
+        bus
     }
     fn load<const N: usize>(&mut self, a: u32) -> Result<[u8; N], Fault> {
         if Self::is_periph(a) {
@@ -167,7 +195,7 @@ impl SocBus {
         }
     }
     // 256-byte decode pages. RTC FAST's data and instruction windows share backing bytes.
-    fn version_page(addr: u32) -> usize {
+    pub(crate) fn version_page(addr: u32) -> usize {
         let addr = if (RTC_FAST_D..RTC_FAST_D + 0x2000).contains(&addr) { RTC_FAST_I + addr - RTC_FAST_D } else { addr };
         match addr {
             0x3f40_0000..=0x403f_ffff => ((addr - 0x3f40_0000) >> 8) as usize,
@@ -194,7 +222,7 @@ impl SocBus {
             }
         }
     }
-    fn mmu_address(slot: usize) -> Option<u32> {
+    pub(crate) fn mmu_address(slot: usize) -> Option<u32> {
         match slot {
             0..=63 => Some(DBUS_LOW + slot as u32 * PAGE as u32),
             77..=127 => Some(0x4000_0000 + (slot as u32 - 64) * PAGE as u32),
@@ -216,7 +244,7 @@ impl SocBus {
         let off = (entry as usize & 0xff) * PAGE + (addr as usize & 0xffff);
         (off < self.flash.len()).then_some(off)
     }
-    fn memory(&mut self, addr: u32) -> Option<(&mut Vec<u8>, usize, bool)> {
+    pub(crate) fn memory(&mut self, addr: u32) -> Option<(&mut Vec<u8>, usize, bool)> {
         match addr {
             IROM_MASK_LOW..=0x4006_ffff => {
                 Some((&mut self.irom, (addr - IROM_MASK_LOW) as usize, false))
@@ -290,6 +318,8 @@ impl SocBus {
         if let Some((cpu, n)) = Self::mmu_slot(addr) {
             self.mmu[cpu][n] = value & 0x1ff;
             if cpu == 0 { if let Some(addr) = Self::mmu_address(n) { self.written(addr, PAGE); } }
+            #[cfg(not(target_arch = "wasm32"))]
+            if cpu == 0 { self.publish_flash_page(n); }
             return;
         }
         let a = Self::ahb_to_apb(addr & !3).unwrap_or(addr & !3);
@@ -319,6 +349,11 @@ impl SocBus {
             self.board.invalidate_camera_frame_start();
         }
         if (0x3ff4_8800..=0x3ff4_88ff).contains(&a) { self.periph.adc.now_cycles = self.cycles; }
+        // UART_INT_ENA_REG(i) = REG_UART_BASE(i) + 0xC, bases 0x3ff4_0000, 0x3ff5_0000, 0x3ff6_e000: IDF v5.5.5
+        // components/soc/esp32/register/soc/uart_reg.h:12,285 and reg_base.h:13,29,58; the same in v4.4.7
+        // components/soc/esp32/include/soc/uart_reg.h:20,293 and soc.h:38,54,83.
+        let ena_port = if a & 0xfff == 0xc { [0x3ff4_000c, 0x3ff5_000c, 0x3ff6_e00c].iter().position(|&r| a == r) } else { None };
+        let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         self.periph.write32(a, v);
         // IDF v5.5.4 esp32/rtc_cntl_reg.h:2017-2039. Only a CRC START write
         // touches RTC memory; no new state or work in reads, ticks or instruction execution.
@@ -358,6 +393,16 @@ impl SocBus {
         if self.periph.i2s[0].camera.as_ref().is_some_and(|c| c.qualified())
             && self.camera_routed_frame().is_none() {
             self.periph.i2s[0].abort_camera_dma();
+        }
+        // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch (0x400093c0 in esp32_rev300_rom.elf)
+        // enables a UART's RXFIFO_FULL interrupt and stores which UART its handler serves in the very next instruction;
+        // an interrupt taken in between runs uart_rx_intr_handler for the other UART, which pops and discards the
+        // received bytes one by one. Newly enabled bits stay off the CPU line for `ENA_HOLD` re-derivations; a mask
+        // takes effect at once. Not much longer either: the ROM's RcvMsg polls the receive ring some 30 instructions
+        // later, and bytes the handler copies after that are dropped when the ROM switches to the other UART.
+        if let Some(i) = ena_port {
+            let new = self.periph.uart[i].int_ena & !old_ena;
+            if new != 0 { self.periph.uart[i].hold(new); self.ena_hold = ENA_HOLD; }
         }
         self.irq_dirty = true;
     }
@@ -703,6 +748,10 @@ impl Bus for SocBus {
     fn block_break(&self) -> bool {
         self.irq_dirty
     }
+    // Native only: the WASM backend's memory path on this bus is unmeasured (EX282).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn fast_mem(&mut self) -> Option<xtensa_lx7::bus::FastMem> { Some(self.published()) }
     fn tick(&mut self, cycles: u32) -> u32 {
         let half = u64::from(cycles) * self.periph.cpu_scale_half() + self.clock_half;
         self.clock_half = half & 1;
@@ -763,6 +812,77 @@ mod tests {
         assert!(b.irq_dirty);
     }
 
+    /// The mask ROM's uart_buff_switch enables RXFIFO_FULL one instruction before it stores which UART its handler
+    /// serves: a newly enabled UART interrupt reaches the CPU line at the `ENA_HOLD`th re-derivation after the write,
+    /// on the APB and the AHB address alike. INT_ST shows it at once; the lines stay dirty meanwhile, so every step ends
+    /// early and an idle core advances one cycle per round.
+    #[test]
+    fn uart_int_ena_is_presented_after_a_few_rederivations() {
+        for (port, ena) in [(0, 0x3ff4_000c), (0, 0x6000_000c), (1, 0x3ff5_000c), (2, 0x3ff6_e00c)] {
+            let base = ena - 0xc;
+            let mut b = SocBus::new(0, [0; 6]);
+            b.write32(base + 0x24, 1).unwrap();                     // CONF1 rxfifo_full_thrhd = 1
+            esp_soc::SocBus::uart_input(&mut b, port, b"x");
+            b.write32(ena, 1).unwrap();
+            assert_eq!(b.read32(base + 0x8).unwrap() & 1, 1, "{ena:#x}: INT_ST shows RXFIFO_FULL at once");
+            for n in 1..ENA_HOLD {
+                assert!(b.irq_dirty, "{ena:#x}: dirty before re-derivation {n}");
+                b.irq_dirty = false;
+                assert!(esp_soc::SocBus::refresh_irq(&mut b));
+                assert_eq!(b.periph.uart[port].irq_sources(), 0, "{ena:#x}: held at re-derivation {n}");
+                assert_eq!(esp_soc::SocBus::next_deadline(&b), Some(1), "{ena:#x}: an idle core stops for it");
+            }
+            assert!(b.irq_dirty);
+            b.irq_dirty = false;
+            assert!(esp_soc::SocBus::refresh_irq(&mut b));
+            assert_ne!(b.periph.uart[port].irq_sources(), 0, "{ena:#x}: released");
+            assert!(!b.irq_dirty, "{ena:#x}: and the lines are clean again");
+            assert_eq!(esp_soc::SocBus::next_deadline(&b), None, "{ena:#x}");
+        }
+    }
+
+    /// CPU-only resets preserve the peripheral state and let the hold finish. A system reset
+    /// replaces the UART, so even a reset mid-hold cannot leave a spurious one-cycle deadline.
+    #[test]
+    fn uart_int_ena_hold_tracks_the_uart_across_resets() {
+        use esp_soc::SocBus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        for n in 0..64 {
+            b.write32(0x3ff4_0024, 1).unwrap();
+            b.uart_input(0, b"x");
+            b.write32(0x3ff4_000c, 1).unwrap();
+            assert_eq!(b.ena_hold, ENA_HOLD);
+            b.periph.rtc.0.reset_cause = esp_periph::RST_SW_CPU;
+            b.reboot([0; 6]);
+            assert_eq!(b.next_deadline(), Some(1));
+            for _ in 0..ENA_HOLD { b.refresh_irq(); }
+            assert_ne!(b.periph.uart[0].irq_sources(), 0);
+            b.write32(0x3ff4_000c, 0).unwrap();
+            b.write32(0x3ff4_000c, 1).unwrap();
+            for _ in 0..n % ENA_HOLD { b.refresh_irq(); }
+            b.periph.rtc.0.reset_cause = if n % 2 == 0 { esp_periph::RST_SW_SYS } else { esp_periph::RST_POWERON };
+            b.reboot([0; 6]);
+            assert_eq!(b.ena_hold, 0);
+            assert_eq!(b.periph.uart[0].irq_sources(), 0);
+            assert_eq!(b.next_deadline(), None);
+        }
+    }
+
+    /// Masking a UART interrupt, or rewriting the bits already enabled, reaches the line at once and holds nothing.
+    #[test]
+    fn uart_int_ena_mask_is_presented_at_once() {
+        let mut b = SocBus::new(0, [0; 6]);
+        b.write32(0x3ff4_0024, 1).unwrap();
+        esp_soc::SocBus::uart_input(&mut b, 0, b"x");
+        b.write32(0x3ff4_000c, 1).unwrap();
+        for _ in 0..ENA_HOLD { esp_soc::SocBus::refresh_irq(&mut b); }
+        for v in [1, 0] {
+            b.write32(0x3ff4_000c, v).unwrap();
+            assert_eq!(b.periph.uart[0].irq_sources(), v as u64, "INT_ENA {v:#x} reaches the line on the next instruction");
+            assert_eq!(esp_soc::SocBus::next_deadline(&b), None, "and holds nothing");
+        }
+    }
+
     #[test]
     fn irq_events_timer_alarm_and_clear_keep_both_core_lines_live() {
         let mut b = SocBus::new(0, [0; 6]);
@@ -797,6 +917,7 @@ mod tests {
                 let mut b = SocBus::new(0, [0; 6]);
                 b.write32(base + 0x24, 1).unwrap();
                 b.write32(base + 0xc, 1).unwrap();
+                for _ in 0..ENA_HOLD { esp_soc::SocBus::refresh_irq(&mut b); } // past the INT_ENA hold
                 esp_soc::SocBus::uart_input(&mut b, port, b"xy");
                 assert_ne!(b.periph.uart[port].irq_sources(), 0);
                 b.irq_dirty = false;

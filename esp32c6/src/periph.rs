@@ -793,6 +793,14 @@ impl Peripherals {
 
     pub fn refresh_work(&mut self) { self.work_pending = self.spi_exec || self.optional.i2s0.active(); }
 
+    /// Whether a device advances with time and neither `cycles_until_timer` nor the bounds of
+    /// `idle_skip_limit` say when it next acts (EX283): a sleep request (PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ),
+    /// MCPWM with its clock on, I2S DMA, pending USB packets or an LEDC interrupt other than a fade's end.
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.misc.generic.get(&0xb0).is_some_and(|pmu| pmu.read(0x120) & (1 << 31) != 0)
+            || self.mcpwm.clock_enabled || self.optional.i2s0.active() || self.ledc.untimed_interrupt() || !self.usb.rx_packets.is_empty()
+    }
+
     /// PCR reset pulse for a peripheral modeled here; only ECC uses it so far.
     #[cold]
     #[inline(never)]

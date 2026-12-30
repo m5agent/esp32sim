@@ -93,7 +93,8 @@ impl Peripherals {
                 spi
             }),
             spi2: GpSpi::new(), gpio, hp_i2c: I2c::new(), usb: UsbSerialJtag::new(C61::CPU_HZ),
-            uart: std::array::from_fn(|_| Uart::new(UartLayout::C6)),
+            // C61 has no UART time source yet. Keep its immediate receive interrupt.
+            uart: std::array::from_fn(|_| Uart::new(UartLayout { rx_tout: None, ..UartLayout::C6 })),
             efuse, misc: Misc::new(), reset: None, reset_cause: 1, wifi: wifi::WifiMac::default(),
             systimer: Systimer::new(), timg: std::array::from_fn(|_| TimerGroup::new()),
             mux: RegRam::new(), pcr, lp_clkrst: RegRam::new(), cache: RegRam::new(),

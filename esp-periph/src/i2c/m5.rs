@@ -386,40 +386,6 @@ impl I2cDevice for M5pm1 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn first_external_drive_low_latches_irq_on_pulled_up_input() {
-        let mut pmic = M5pm1::new(Default::default());
-        let write = |pmic: &mut M5pm1, register, value| {
-            assert!(pmic.start(false));
-            assert!(pmic.write(register));
-            assert!(pmic.write(value));
-            pmic.stop();
-        };
-        let read = |pmic: &mut M5pm1, register| {
-            assert!(pmic.start(false));
-            assert!(pmic.write(register));
-            assert!(pmic.start(true));
-            let value = pmic.read();
-            pmic.stop();
-            value
-        };
-        write(&mut pmic, 0x14, 1 << 2); // GP1 pull-up.
-        write(&mut pmic, 0x43, 0); // Unmask GPIO IRQ.
-        assert_eq!(read(&mut pmic, 0x12) & 2, 2);
-        assert_eq!(read(&mut pmic, 0x40) & 2, 0);
-        pmic.gpio_input(1, false);
-        assert_eq!(read(&mut pmic, 0x12) & 2, 0);
-        assert_eq!(read(&mut pmic, 0x40) & 2, 2);
-        write(&mut pmic, 0x40, 0);
-        pmic.gpio_input(1, false);
-        assert_eq!(read(&mut pmic, 0x40) & 2, 0);
-    }
-}
-
 /// Driven-high StopWatch signals. Input or released open-drain pins are treated as low;
 /// external pulls and electrical behavior are not modeled.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,5 +523,39 @@ impl I2cDevice for M5ioe1 {
         } else { 0 };
         [regs[0x16], regs[0x17]] = raw.to_le_bytes();
         self.registers.read()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_external_drive_low_latches_irq_on_pulled_up_input() {
+        let mut pmic = M5pm1::new(Default::default());
+        let write = |pmic: &mut M5pm1, register, value| {
+            assert!(pmic.start(false));
+            assert!(pmic.write(register));
+            assert!(pmic.write(value));
+            pmic.stop();
+        };
+        let read = |pmic: &mut M5pm1, register| {
+            assert!(pmic.start(false));
+            assert!(pmic.write(register));
+            assert!(pmic.start(true));
+            let value = pmic.read();
+            pmic.stop();
+            value
+        };
+        write(&mut pmic, 0x14, 1 << 2); // GP1 pull-up.
+        write(&mut pmic, 0x43, 0); // Unmask GPIO IRQ.
+        assert_eq!(read(&mut pmic, 0x12) & 2, 2);
+        assert_eq!(read(&mut pmic, 0x40) & 2, 0);
+        pmic.gpio_input(1, false);
+        assert_eq!(read(&mut pmic, 0x12) & 2, 0);
+        assert_eq!(read(&mut pmic, 0x40) & 2, 2);
+        write(&mut pmic, 0x40, 0);
+        pmic.gpio_input(1, false);
+        assert_eq!(read(&mut pmic, 0x40) & 2, 0);
     }
 }

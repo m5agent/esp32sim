@@ -13,7 +13,8 @@ pub enum Stop {
     Unimplemented(u32, u32),
     /// a chip reset was requested (software, watchdog): `reboot()` and run again
     SwReset,
-    /// `simcall` — Xtensa semihosting
+    /// `simcall` — Xtensa semihosting. The address is where the run of blocks started, up to a scheduling
+    /// round before the `simcall`, which is at the core's `pc - 3`.
     Simcall(u32),
     /// `ebreak` with no handler installed — a panic or an assert in a RISC-V guest
     Ebreak(u32),
@@ -50,7 +51,8 @@ pub trait Soc: 'static {
     const ROM_ELF: &'static str;
     const CPU_HZ: u64;
     const CORES: usize;
-    /// How far time jumps when every core sleeps (at most; deadlines and limits cut it).
+    /// How far time jumps when every core sleeps (at most, unless the bus's `idle_skip_limit` allows
+    /// more; deadlines and limits cut it).
     const IDLE_CHUNK: u64;
     /// Whether a run boots from the mask ROM and shows UART0 unless told otherwise; the others
     /// default to `--boot app` and both consoles.
@@ -186,6 +188,12 @@ pub trait SocBus: Bus {
     fn cpu_cycles_for_bus(&self, cycles: u64) -> u64 { cycles }
     /// CPU cycles from the current device horizon to the next transition that may wake a core.
     fn next_deadline(&self) -> Option<u64> { None }
+    /// How many CPU cycles a machine whose cores all sleep may skip in one step, when that is more
+    /// than `Soc::IDLE_CHUNK`: nonzero only while `next_deadline` or the limit itself bounds every
+    /// timed change of the bus, and no further than they can see. The limit bounds what a round does
+    /// when it finds it due, in whole chunks (`esp_periph::whole_chunks_before`, EX283). 0 (the
+    /// default, for a bus nobody has audited) keeps the chunk.
+    fn idle_skip_limit(&self) -> u64 { 0 }
     fn irq_dirty(&mut self) -> &mut bool;
     /// Arm or disarm device-register deferral for a multi-quantum run (EX133); clears the flag.
     /// Whether `set_defer` is honoured; without it a multi-quantum run is never attempted.
@@ -238,6 +246,9 @@ pub trait SocBus: Bus {
     fn serial_input(&mut self, data: &[u8]);
     /// Bytes from the host into UART `n`'s receive FIFO (a terminal on the chip's UART0 pins).
     fn uart_input(&mut self, n: usize, data: &[u8]);
+    /// Bytes another chip's transmitter sent to UART `n` (`--uart1-link`): each arrives at the line rate and overflows a
+    /// full FIFO (`Uart::link_input`). How many were taken, or None where the chip has no such UART.
+    fn uart_link_input(&mut self, _n: usize, _data: &[u8]) -> Option<usize> { None }
     /// Release a host drive so the chip can resolve its pad pulls again.
     fn gpio_release_input(&mut self, _pin: u8) {}
     fn gpio_set_input(&mut self, pin: u8, level: bool);

@@ -939,6 +939,115 @@ fn short_ms_dlen_retires_an_overlong_eof_descriptor() {
 }
 
 #[test]
+fn spi2_dma_tx_fifo_keeps_snapshot_and_respects_eof_mode() {
+    for eof_on_pop in [false, true] {
+        let mut bus = dma_bus();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        bus.board = Box::new(ProbeBoard { events: events.clone() });
+        bus.write32(GDMA + 0x60, (1 << 2) | (u32::from(eof_on_pop) << 3)).unwrap();
+        let data = FIRST_DESC + 16;
+        bus.write32(data, 0x4433_2211).unwrap();
+        bus.write32(data + 4, 0x8877_6655).unwrap();
+        m2m_desc(&mut bus, FIRST_DESC, 8 | (8 << 12) | (1 << 30) | (1 << 31), data, 0);
+
+        start_dma(&mut bus, 32);
+
+        assert_eq!(bus.read32(FIRST_DESC).unwrap() >> 31, 0, "owner returned after prefetch");
+        assert_eq!(bus.read32(GDMA + 0x68).unwrap(), if eof_on_pop { 0x01 } else { 0x0b });
+        assert_eq!(bus.read32(GDMA + 0x88).unwrap(), FIRST_DESC);
+        bus.write32(data + 4, 0xdead_beef).unwrap();
+        bus.write32(GDMA + 0x74, u32::MAX).unwrap();
+
+        start_dma(&mut bus, 32);
+
+        assert_eq!(*events.lock().unwrap(), ["spi:2:[11, 22, 33, 44]:0", "spi:2:[55, 66, 77, 88]:0"]);
+        assert_eq!(bus.read32(GDMA + 0x68).unwrap(), if eof_on_pop { 0x0a } else { 0 });
+    }
+}
+
+#[test]
+fn spi2_dma_tx_fifo_is_discarded_on_out_reset_or_peripheral_rebind() {
+    for rebind in [false, true] {
+        let mut bus = dma_bus();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        bus.board = Box::new(ProbeBoard { events: events.clone() });
+        let data = FIRST_DESC + 16;
+        bus.write32(data, 0x4433_2211).unwrap();
+        m2m_desc(&mut bus, FIRST_DESC, 4 | (4 << 12) | (1 << 30) | (1 << 31), data, 0);
+        bus.write32(GDMA + 0x60, 1 << 3).unwrap();
+        start_dma(&mut bus, 16);
+        bus.write32(GDMA + 0x74, u32::MAX).unwrap();
+
+        if rebind {
+            bus.write32(GDMA + 0xa8, 1).unwrap();
+            bus.write32(GDMA + 0xa8, 0).unwrap();
+        } else {
+            bus.write32(GDMA + 0x60, (1 << 3) | 1).unwrap();
+        }
+        start_dma(&mut bus, 16);
+
+        assert_eq!(*events.lock().unwrap(), ["spi:2:[11, 22]:0"]);
+        assert_eq!(bus.read32(GDMA + 0x68).unwrap(), 0, "discarded bytes cannot raise EOF");
+    }
+}
+
+#[test]
+fn spi2_dma_outlink_start_keeps_fifo_ahead_of_new_descriptor() {
+    const SECOND_DESC: u32 = FIRST_DESC + 32;
+    let mut bus = dma_bus();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    bus.board = Box::new(ProbeBoard { events: events.clone() });
+    bus.write32(GDMA + 0x60, (1 << 3) | (1 << 2)).unwrap();
+    for (desc, word) in [(FIRST_DESC, 0x4433_2211), (SECOND_DESC, 0x8877_6655)] {
+        bus.write32(desc + 16, word).unwrap();
+        m2m_desc(&mut bus, desc, 4 | (4 << 12) | (1 << 30) | (1 << 31), desc + 16, 0);
+    }
+
+    start_dma(&mut bus, 16);
+    bus.write32(GDMA + 0x74, u32::MAX).unwrap();
+    bus.write32(GDMA + 0x80, (1 << 21) | (SECOND_DESC & 0xf_ffff)).unwrap();
+    start_dma(&mut bus, 16);
+
+    assert_eq!(*events.lock().unwrap(), ["spi:2:[11, 22]:0", "spi:2:[33, 44]:0"]);
+    assert_eq!(bus.read32(GDMA + 0x68).unwrap(), 0x0a);
+    assert_eq!(bus.read32(GDMA + 0x88).unwrap(), FIRST_DESC);
+    assert_eq!(bus.read32(SECOND_DESC).unwrap() >> 31, 1, "new descriptor has not been read");
+
+    bus.write32(GDMA + 0x74, u32::MAX).unwrap();
+    start_dma(&mut bus, 32);
+
+    assert_eq!(events.lock().unwrap().last().map(String::as_str), Some("spi:2:[55, 66, 77, 88]:0"));
+    assert_eq!(bus.read32(GDMA + 0x68).unwrap(), 0x0b);
+    assert_eq!(bus.read32(GDMA + 0x88).unwrap(), SECOND_DESC);
+}
+
+#[test]
+fn spi2_dma_tx_transfer_larger_than_fifo_preserves_byte_order() {
+    const LEN: u32 = 400;
+    let mut bus = dma_bus();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    bus.board = Box::new(ProbeBoard { events: events.clone() });
+    let data = FIRST_DESC + 16;
+    let bytes: Vec<_> = (0..LEN).map(|i| (i % 251) as u8).collect();
+    for (offset, &byte) in bytes.iter().enumerate() {
+        bus.write8(data + offset as u32, byte).unwrap();
+    }
+    m2m_desc(&mut bus, FIRST_DESC, LEN | (LEN << 12) | (1 << 30) | (1 << 31), data, 0);
+    bus.write32(GDMA + 0x60, (1 << 3) | (1 << 2)).unwrap();
+
+    let mut offset = 0;
+    for (count, raw) in [(4, 0), (200, 0), (196, 0x0b)] {
+        start_dma(&mut bus, count as u32 * 8);
+        let expected = format!("spi:2:{:02x?}:0", &bytes[offset..offset + count]);
+        assert_eq!(events.lock().unwrap().last(), Some(&expected));
+        offset += count;
+        assert_eq!(bus.read32(GDMA + 0x68).unwrap(), raw);
+        bus.write32(GDMA + 0x74, u32::MAX).unwrap();
+    }
+    assert_eq!(events.lock().unwrap().len(), 3);
+}
+
+#[test]
 fn narrow_mmio_writes_are_rejected_without_device_or_time_side_effects() {
     const USB: u32 = 0x6003_8000;
     let mut bus = SocBus::new(1024, 1024, [0; 6]);
@@ -1838,6 +1947,26 @@ fn unrelated_gdma_channel_does_not_stage_rmt() {
 }
 
 #[test]
+fn rmt_upper_ram_reaches_tx_and_raw_capture_through_the_s3_bus() {
+    let mut bus = dma_bus();
+    let pulse = 0x8000 | 2 | (2 << 16);
+    bus.periph.rmt.set_raw_tx_capture(383);
+    for w in 0..383 {
+        bus.write32(0x6001_6800 + w * 4, pulse).unwrap();
+    }
+    bus.write32(0x6001_6dfc, 2).unwrap();
+    bus.write32(0x6001_6020, (8 << 16) | (1 << 8) | 1).unwrap();
+    bus.periph.rmt.tick(10_000);
+    assert_eq!(bus.read32(0x6001_6050).unwrap() & 0x3ff, 0);
+    assert_eq!(bus.periph.rmt.done[0].1.len(), 384);
+    assert!(bus.periph.rmt.raw_tx_symbols(0, 384).is_none(), "reject truncated captures");
+    bus.periph.rmt.set_raw_tx_capture(384);
+    bus.write32(0x6001_6020, (8 << 16) | (1 << 8) | 1).unwrap();
+    bus.periph.rmt.tick(10_000);
+    assert_eq!(bus.periph.rmt.raw_tx_symbols(0, 384).unwrap()[383], 2);
+}
+
+#[test]
 fn rmt_dma_stages_symbols_and_returns_descriptors_without_a_tick_pump() {
     for auto in [0, 4] {
     let mut bus = dma_bus();
@@ -2063,6 +2192,33 @@ fn spi3_dma_reads_the_gdma_channel_of_trigger_1() {
     assert!(bus.periph.spi3.dma_tx_pending.is_none());
     assert_ne!(bus.periph.gdma.out[1].int_raw & (1 << 1), 0, "OUT_EOF on SPI3's channel");
     assert_eq!(bus.spi3_dma_fault, None);
+}
+
+#[test]
+fn spi2_and_spi3_keep_independent_gdma_fifo_snapshots() {
+    let mut bus = dma_bus();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    bus.board = Box::new(ProbeBoard { events: Arc::clone(&events) });
+    for (index, spi, word) in [(0, SPI2, 0x4433_2211), (1, SPI3, 0x8877_6655)] {
+        let desc = FIRST_DESC + index * 32;
+        let data = desc + 16;
+        bus.write32(data, word).unwrap();
+        m2m_desc(&mut bus, desc, 4 | (4 << 12) | (1 << 30) | (1 << 31), data, 0);
+        let out = &mut bus.periph.gdma.out[index as usize];
+        out.peri_sel = index;
+        out.desc = desc;
+        out.running = true;
+        bus.write32(spi + 0x30, 1 << 28).unwrap();
+        bus.write32(spi + 0x10, 1 << 27).unwrap();
+        bus.write32(spi + 0x1c, 15).unwrap();
+        bus.write32(spi, 1 << 24).unwrap();
+        bus.write32(data, 0).unwrap();
+    }
+    bus.write32(SPI3, 1 << 24).unwrap();
+    bus.write32(SPI2, 1 << 24).unwrap();
+    assert_eq!(*events.lock().unwrap(), [
+        "spi:2:[11, 22]:0", "spi:3:[55, 66]:0", "spi:3:[77, 88]:0", "spi:2:[33, 44]:0",
+    ]);
 }
 
 #[test]
@@ -2573,4 +2729,25 @@ fn cloud_egress_tracks_physical_flash_writes_and_rechecks_on_reset() {
     mapped.write32(MMU_TABLE, 0).unwrap();
     mapped.load_bytes(DBUS_LOW + protected as u32, &[0]).unwrap();
     assert_eq!(mapped.cloud_egress(), Some(false));
+}
+
+/// `uart_busy` keeps a tick with no UART in use to one flag test: it is set when host bytes arrive and cleared again
+/// once nothing is queued and no receive timeout counts, so a bus that has served a console line stops paying for it.
+#[test]
+fn uart_busy_clears_once_the_fifo_is_drained() {
+    use emu_core::Bus as _;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    assert!(!bus.uart_busy);
+    bus.write32(0x6001_0078, 3 << 20 | 1 << 12).unwrap();     // UART1: XTAL / 2
+    bus.write32(0x6001_0014, 2083 | 5 << 20).unwrap();        // 9600 baud
+    bus.write32(0x6001_0024, 120 | 1 << 23).unwrap();         // rxfifo_full_thrhd 120, rx_tout_en (thrhd 10 at reset)
+    esp_soc::SocBus::uart_input(&mut bus, 1, b"ab");
+    assert!(bus.uart_busy);
+    bus.tick(1);
+    assert!(bus.uart_busy, "the timeout counts");
+    bus.tick(10 * crate::periph::CPU_HZ as u32 / 9600 + 10);
+    assert_ne!(bus.read32(0x6001_0004).unwrap() & 1 << 8, 0, "RXFIFO_TOUT");
+    let _ = (bus.read32(0x6001_0000).unwrap(), bus.read32(0x6001_0000).unwrap());
+    bus.tick(1);
+    assert!(!bus.uart_busy, "drained and expired: nothing needs time");
 }
